@@ -1,0 +1,56 @@
+package dev.limitless.app.core
+
+/** Wire protocol v1 constants. Mirror of protocol/protocol.md. */
+object Proto {
+    const val MAGIC_HOST = 0x4C544D4C      // "LMTL"
+    const val MAGIC_DEV = 0x414B544C       // "LTKA"
+    const val MAGIC_VFRAME = 0x564D544C    // "LTMV" (LE bytes L T M V -> 0x564D544C)
+    const val VERSION = 1
+
+    const val CH_VIDEO = 1
+    const val CH_CONTROL = 2
+    const val CH_TELEMETRY = 3
+
+    const val HANDSHAKE_SIZE = 28
+    const val HANDSHAKE_ACK_SIZE = 12
+    const val VFRAME_HEADER_SIZE = 52
+
+    const val FLAG_KEY = 1
+    const val FLAG_CONFIG = 2
+    const val FLAG_INTRA_REFRESH = 4
+    const val FLAG_EOS = 8
+
+    // control message types (host -> device)
+    const val T_PING = 1
+    const val T_SET_MODE = 2
+    const val T_CURSOR = 3
+    const val T_TOUCH = 4
+    const val T_KEY = 5
+    const val T_ISLAND_CONFIG = 6
+    const val T_ISLAND_SUPPRESS = 7
+    const val T_DECK_RESULT = 8
+    const val T_HOTKEY = 9
+    const val T_DISPLAY_INFO = 10
+    const val T_REQUEST_STATS = 11
+
+    // control message types (device -> host)
+    const val T_PONG = 101
+    const val T_HELLO = 102
+    const val T_VSTATS = 103
+    const val T_REQUEST_IDR = 104
+    const val T_ISLAND_STATE = 105
+    const val T_DECK_EXEC = 106
+    const val T_MODE_CHANGED = 107
+    const val T_ACK = 108
+
+    // telemetry envelope types
+    const val T_PC_TELEMETRY = 1
+    const val T_TABLET_TELEMETRY = 2
+
+    const val MODE_SECONDARY = 0
+    const val MODE_SIXEYES = 1
+    const val MODE_DECK = 2
+    const val MODE_HYBRID = 3
+
+    const val VERSION_NAME = "0.1.0"
+}

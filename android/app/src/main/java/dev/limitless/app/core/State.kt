@@ -1,0 +1,65 @@
+package dev.limitless.app.core
+
+import android.view.Surface
+
+/** Live stream statistics shared between decoder threads, HUD and control channel. */
+class StreamStats {
+    @Volatile var decoded: Long = 0
+    @Volatile var presented: Long = 0
+    @Volatile var dropped: Long = 0
+    @Volatile var lastSeq: Long = -1
+    @Volatile var queueDepth: Int = 0
+    @Volatile var decodeAvgUs: Long = 0
+    @Volatile var e2eAvgUs: Long = 0
+    @Volatile var fpsPresented: Float = 0f
+    @Volatile var fpsDecoded: Float = 0f
+    @Volatile var bitrateKbps: Long = 0
+    @Volatile var width: Int = 0
+    @Volatile var height: Int = 0
+    @Volatile var codecName: String = "-"
+    @Volatile var codecMime: String = "-"
+    @Volatile var lowLatency: Boolean = false
+    @Volatile var awaitKey: Boolean = true
+    @Volatile var lastError: String? = null
+    @Volatile var bytesInWindow: Long = 0
+    @Volatile var lastCaptureUs: Long = 0
+    @Volatile var resets: Long = 0
+}
+
+object AppState {
+    val stats = StreamStats()
+
+    @Volatile var surface: Surface? = null
+    /** hostUs = devUs + clockOffsetUs */
+    @Volatile var clockOffsetUs: Long = 0
+    @Volatile var clockValid: Boolean = false
+    @Volatile var token: Int = 0
+    @Volatile var mode: Int = Proto.MODE_SECONDARY
+    @Volatile var refreshHz: Float = 0f
+    @Volatile var panelWidth: Int = 2560
+    @Volatile var panelHeight: Int = 1600
+    @Volatile var lastPcTelemetry: String = ""
+    @Volatile var hudVisible: Boolean = true
+    @Volatile var controlConnected: Boolean = false
+
+    fun nowUs(): Long = System.nanoTime() / 1000L
+
+    /** Resets per-session stream counters when a new video connection starts. */
+    fun resetStats() {
+        val s = stats
+        s.decoded = 0
+        s.presented = 0
+        s.dropped = 0
+        s.lastSeq = -1
+        s.queueDepth = 0
+        s.decodeAvgUs = 0
+        s.e2eAvgUs = 0
+        s.fpsPresented = 0f
+        s.fpsDecoded = 0f
+        s.bitrateKbps = 0
+        s.bytesInWindow = 0
+        s.resets = 0
+        s.awaitKey = true
+        s.lastError = null
+    }
+}

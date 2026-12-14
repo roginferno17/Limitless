@@ -1,0 +1,22 @@
+# THIRD_PARTY_NOTICES.md
+
+Limitless itself is the original work of this project. It uses/integrates the following third-party components:
+
+| Component | Version / Source | License | How used |
+|---|---|---|---|
+| Virtual-Display-Driver (VirtualDrivers/Virtual-Display-Driver, MikeTheTech et al.) | 26.12.x, github.com/VirtualDrivers/Virtual-Display-Driver | MIT | External **release-signed** IddCx virtual display driver, installed by user-approved setup; not modified |
+| FFmpeg nv-codec-headers (`nvEncodeAPI.h`, `dynlink_cuda.h`) | github.com/FFmpeg/nv-codec-headers | MIT | NVENC / CUDA driver API headers, dynamically loaded at runtime |
+| NVIDIA Video Codec SDK (API definitions via nv-codec-headers) | developer.nvidia.com/video-codec-sdk | NVIDIA SDK License (headers) | NVENC API definitions; runtime `nvEncodeAPI64.dll` from the installed NVIDIA driver |
+| Intel oneVPL / libvpl | github.com/intel/libvpl | MIT | Intel Quick Sync encoder API (dispatcher + headers) |
+| PresentMon (Intel) | github.com/GameTechDev/PresentMon | MIT | ETW-based FPS/frametime telemetry (helper/service where elevation is required) |
+| Android platform-tools (`adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`) | developer.android.com/tools/releases/platform-tools | Apache-2.0 | Device management / tunnel (system copy at `C:\Users\Vishu\platform-tools` used) |
+| AndroidX / Kotlin stdlib | Maven Central / Google Maven | Apache-2.0 | Android app runtime libraries |
+| LibreHardwareMonitor (optional, opt-in only) | github.com/LibreHardwareMonitor/LibreHardwareMonitor | MPL-2.0 | Optional sensor fallback; NOT used by default (kernel driver blocklist/HVCI concerns) |
+| scrcpy (reference) | github.com/Genymobile/scrcpy | Apache-2.0 | Architecture/input-protocol reference only — no code copied |
+| Moonlight / Sunshine (reference) | github.com/moonlight-stream, github.com/LizardByte/Sunshine | GPL-3.0 | Architecture reference only — no code copied/linked |
+
+## Notes
+
+- Driver binaries are not committed to this repository; `driver/` contains scripts/config only.
+- License texts of dependencies shipped in binaries will be included in the installer's `licenses/` folder at Phase 11.
+- All product names, trademarks belong to their respective owners.

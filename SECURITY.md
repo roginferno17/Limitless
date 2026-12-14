@@ -1,0 +1,42 @@
+# SECURITY.md
+
+## Scope & trust model
+
+Limitless connects a Windows host to one physically attached Android tablet over USB (ADB tunnel only).
+It runs no cloud services, no accounts, no telemetry uploads, no internet dependency.
+
+## Guarantees
+
+1. **Loopback only**: all Limitless sockets bind `127.0.0.1`; remote access is impossible except through the
+   local ADB daemon tunnel over the USB cable. No UPnP, no LAN broadcast, no Wi-Fi transport in v1.
+2. **Device guard**: every ADB invocation goes through `windows/src/adb/device_guard` which hard-codes
+   serial `dd5697a0` and verifies `ro.product.model=21051182G`, `ro.product.device=nabu`; refuses anything else.
+   The Samsung S23 is never a valid target.
+3. **Session token**: the Windows host generates a random 32-bit token per launch, passes it via
+   `am start --ei token`, and every socket handshake must present it. Mismatch → connection closed.
+4. **Control RPC whitelist**: the tablet can only invoke the enumerated Control Deck operations with typed JSON
+   arguments (length-limited, parsed, validated). There is **no** generic shell/command execution RPC.
+   Hotkeys are sent as `SendInput` virtual-key combos from a fixed allowlist (modifier + single key).
+5. **No code injection** into games or other processes; no DLL loading into foreign processes; no kernel driver
+   of our own. Hooks used by Island/cursor lock live only inside our process and only while needed.
+6. **Signed driver only**: Virtual Display Driver (release-signed). Secure Boot, driver signature enforcement,
+   HVCI, Defender stay enabled. No test-signing. No self-signed kernel driver.
+7. **No rooting / bootloader / ADB auth bypass / lock-screen bypass.**
+8. **Approvals**: installing the VDD driver, APK, optional telemetry helper/OBS integration are user-approved
+   (see AGENTS.md). Any additional permanent change requires fresh approval.
+9. **Failsafes**: cursor clip, mouse hooks and injected buttons are released on disconnect, mode switch, app exit,
+   crash watchdog; a forced down-state is synthesized if a button was held when capture ends.
+10. **Least privilege**: normal operation without admin. Admin is requested only for the one-time VDD
+    install/uninstall and optional ASUS ACPI / PresentMon helper features (clearly signaled).
+11. **Third-party**: all reused code is license-compatible and listed in THIRD_PARTY_NOTICES.md; GPL projects
+    (Sunshine/Moonlight) are architectural references only — no code copied.
+12. **Logging**: logs stay local in `%APPDATA%\Limitless\logs`; no secrets are written; session tokens are
+    ephemeral and never logged in full.
+
+## Threat notes
+
+- A malicious local process already running at the same user level could open the loopback ports; the session
+  token blocks unauthenticated connections, and the RPC whitelist limits impact to the enumerated PC controls.
+- The tablet is assumed trusted (developer device, USB debugging authorized by the owner).
+- `adb.exe` from Android platform-tools is used with explicit serial on every command; our process never runs
+  `adb kill-server` while the S23 tethering session depends on it (reconnect uses `adb reconnect offline`/forward refresh).

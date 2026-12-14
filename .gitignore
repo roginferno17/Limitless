@@ -1,0 +1,24 @@
+# build outputs
+windows/build/
+windows/out/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.exe
+*.dll
+*.obj
+*.pdb
+*.ilk
+*.log
+
+# IDE
+.vs/
+.idea/
+*.iml
+.vscode/
+
+# local caches / bench artifacts
+tools/out/
+bench_out/

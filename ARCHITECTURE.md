@@ -1,0 +1,129 @@
+# ARCHITECTURE.md — Limitless
+
+## 1. High-level
+
+```
+┌────────────────────────── Windows (C++20, single process, tray-resident) ───────────────────────────┐
+│  app/tray ─ ui (Direct2D) ─ settings/profiles                                                       │
+│  adb (device guard → dd5697a0) ── adb forward tcp:44001-44003 ──┐                                   │
+│  display (VDD config, topology, mode switch, Adaptive Power Sync)│                                   │
+│  capture (DXGI Desktop Duplication / WGC) → D3D11 texture        │                                   │
+│  encode (IVideoEncoder: NVENC | QSV) ── frame headers + Annex-B  │                                   │
+│  transport (framing, bounded queues, credits, clock sync) ───────┤                                   │
+│  input (touch/pen injection, cursor lock, Island intercept, pointer bridge)                         │
+│  telemetry (PresentMon ETW, NVML/NVAPI, PDH, ASUS WMI, battery, ping)                               │
+│  control (Control Deck RPC executor + macro engine)                                                 │
+└──────────────────────────────────────────────────────────────────┼──────────────────────────────────┘
+                                                                   │ USB 2.0 HS 480 Mbps (adb tunnel ~263 Mbps)
+┌────────────────────────── Android (Kotlin, custom Views, AGSL, no AndroidX) ─────────────────────────┐
+│ MainActivity (fullscreen, immersive, keep-screen-on, 120 Hz)                                         │
+│  ├ VideoSurfaceView (MediaCodec c2.qti.hevc.decoder → Surface, direct)                              │
+│  ├ Native UI layer: Six Eyes / Control Deck / Hybrid (custom Canvas + Choreographer)                │
+│  ├ Island overlay (AGSL RuntimeShader glass pill, invisible unless hovered)                         │
+│  └ Cursor overlay (host-driven, native 120 Hz)                                                       │
+│  net: video server 44001, control 44002 (duplex), telemetry 44003 (duplex) — loopback only           │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## 2. Modes
+
+| Mode | Video | Telemetry | Control | Notes |
+|---|---|---|---|---|
+| Secondary Display | live HEVC stream | minimal | input/cursor/island | default; cursor drawn natively from host coordinates |
+| Six Eyes | **suspended** (0 encode/decode) | full | pointer bridge + hotkeys | VDD kept alive by default |
+| Control Deck | suspended | light | full | same |
+| Hybrid | suspended | full | full | grid of widgets + controls |
+
+Mode switch: single Android Activity; video SurfaceView visibility toggled; host pauses capture/encode and
+requests fresh IDR on resume. VDD monitor stays alive → arrangement preserved. Cursor is parked on primary +
+clipped while suspended so it can't get stranded; tray/Island options: "move hidden windows to primary",
+"disconnect virtual monitor".
+
+## 3. Transport channels (all loopback, via `adb forward tcp:PORT tcp:PORT`)
+
+| Port | Channel | Direction | Content |
+|---|---|---|---|
+| 44001 | video | host → device | `VFrame` packets: seq, capture/encode timestamps, flags, HEVC/H.264 Annex-B payload |
+| 44002 | control | duplex | handshake/token, touch/pen/cursor input events, mode switch, island state/bounds, deck RPC + result, stats |
+| 44003 | telemetry | duplex | host PC metrics snapshots → tablet; tablet battery/thermal/stats → host (1–2 Hz) |
+
+Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and never blocks control/telemetry
+(separate TCP connections → no head-of-line blocking between channels).
+
+## 4. Video pipeline (host)
+
+1. **Capture** `IDXGIOutputDuplication` on the VDD monitor output → BGRA D3D11 texture (same adapter as VDD render adapter).
+2. **Convert** BGRA→NV12 on GPU (compute/pixel shader, same adapter).
+3. **Encode** NVENC (D3D11 registered NV12 texture, zero copy) or QSV (oneVPL D3D11 allocator on iGPU).
+   HEVC Main, ULTRA_LOW_LATENCY tuning, P1–P3, CBR, no B-frames, lookahead off, VBV = 1 frame,
+   repeatSPSPPS, intra-refresh (no periodic IDR except start/recovery), AUD off.
+4. **Packetize**: `[VFrameHeader | Annex-B AU]`; config (VPS/SPS/PPS) packet before start and before every IDR.
+5. **Pace/backpressure**: bounded frame ring; device replies `VStats` (consumed seq, decode/present queue depth)
+   every 250 ms; if backlog builds, host drops *new capture* before encoding (never compressed refs).
+   Decoder overflow ⇒ `REQUEST_IDR`.
+
+## 5. Android decode
+
+- `MediaCodec.createByCodecName("c2.qti.hevc.decoder")` (fallback: by type), async callback mode, Surface input.
+- Keys: `KEY_LOW_LATENCY=1`, `KEY_OPERATING_RATE=Integer.MAX_VALUE`, `KEY_PRIORITY=0`, `KEY_MAX_OUTPUT_BUFFERS`? minimal.
+- `SurfaceView` + `Surface.setFrameRate(120, FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)` (fallback:
+  `preferredDisplayModeId` for 120 Hz mode) + `FLAG_KEEP_SCREEN_ON`.
+- Stats: decoded, rendered (Choreographer), dropped, queued, latency (host clock synced via control channel).
+
+## 6. Display integration (Windows)
+
+- Driver: **VirtualDrivers/Virtual-Display-Driver** (signed, MIT). Config: `C:\VirtualDisplayDriver\vdd_settings.xml`.
+- Modes configured: 1920×1200@120/60 (default 120), 2560×1600@120/60, 1600×1000@120/60.
+- Monitor identified via `QueryDisplayConfig` device path; layout profile (position relative to primary, scaling 100%)
+  stored in `%APPDATA%\Limitless\profiles.json` and applied with `SetDisplayConfig`.
+- Mode switching (Adaptive Power Sync / settings): `ChangeDisplaySettingsEx` on the VDD monitor only
+  (same resolution, change Hz) — atomic, keeps arrangement.
+- Adaptive Power Sync: `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST`;
+  AC lost → 60 Hz VDD mode + 60 fps encode + Surface frame rate 60; AC restored → 120. Events, no polling.
+
+## 7. Input, cursor, Island
+
+- Cursor: host sends `CursorState{x,y,visible}` on control at 120 Hz in VDD-local px + `CursorShape` on change;
+  Android draws it natively above video → no encoded cursor, lowest latency.
+- Touch/pen: Android `MotionEvent` → `InputEvent` (normalized 0..65535) → host `InjectSyntheticPointerInput`
+  (touch + pen with pressure/tilt) for touch-aware apps; falls back to `SendInput` mouse for legacy.
+- Smart Cursor Lock: `ClipCursor` to display rect or window client rect; auto-lock via foreground window/process
+  matching (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`); Alt+Tab/focus loss unlocks; emergency `RegisterHotKey`;
+  release on USB loss/app exit/crash (watchdog).
+- Island: Android overlay view, AGSL `RuntimeShader` pill; state `HIDDEN→ARMED(hover 250 ms)→EXPANDED→COLLAPSING`.
+  Host knows activation zone + interactive rect (device reports after expand); while expanded host installs
+  `WH_MOUSE_LL` swallowing clicks in rect and forwarding as Island pointer events; never steals focus; unhooks on
+  collapse/dismiss/mode change/disconnect; releases held buttons.
+- Pointer Bridge (video suspended): host raw-input relative motion → Android-rendered cursor → synthetic touch on native UI.
+
+## 8. Telemetry (Six Eyes)
+
+Host sources: PresentMon ETW (foreground game FPS/avg/1% low/frametimes; via helper/elevation or N/A),
+NVML/NVAPI + PDH GPU Engine/Memory + NVENC stats (dGPU), PDH/IGCL (iGPU), ASUS ACPI (profiles/fan, else N/A),
+`GetSystemPowerStatus` (battery/AC), ICMP ping, stream stats. Tablet sources: BatteryManager/charge counter,
+thermal zones, stream decode/present stats. All rendered natively on Android; unavailable = `N/A`.
+
+## 9. Control Deck & Hybrid
+
+- RPC over control channel: `{id, op, args}` → `{id, ok, error}`; whitelist ops only.
+- Ops: launch app, open URL/folder, master/app volume (Core Audio COM), mic mute, audio output switch,
+  media keys, screenshot (WIC PNG), recording via OBS WebSocket (optional), Task Manager, cursor lock,
+  move window to display, display mode switch, brightness (WMI, laptop panel), power profile (powercfg),
+  ASUS profile, sleep/restart/shutdown (confirmed), hotkey combo (SendInput).
+- Macros: ordered steps + optional delay, cancel token, per-step error report. Destructive ops require confirm.
+- Hybrid: grid engine where cells are Six Eyes widgets or Deck controls; profiles stored as JSON on tablet.
+
+## 10. Startup & resilience
+
+- Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
+  (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
+- Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
+  re-forwards ports, relaunches activity if killed, restarts encoder session, requests IDR, restores mode.
+- Device guard: every ADB invocation is built from `DeviceGuard::tablet()` = `-s dd5697a0` only after verifying
+  `ro.product.model=21051182G` & `ro.product.device=nabu`.
+
+## 11. Source layout
+
+See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
+`windows/src/{app,ui,adb,display,capture,encode,transport,stream,input,telemetry,control,core,tools}`,
+`android/app/src/main/java/dev/limitless/{core,net,stream,sixeyes,deck,hybrid,island,cursor,settings}`.

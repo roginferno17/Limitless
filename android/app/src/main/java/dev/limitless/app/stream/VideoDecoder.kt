@@ -1,0 +1,311 @@
+﻿package dev.limitless.app.stream
+
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.view.Surface
+import dev.limitless.app.core.AppState
+import dev.limitless.app.core.Proto
+import dev.limitless.app.core.StreamStats
+import java.util.ArrayDeque
+
+/**
+ * Hardware decoder: MediaCodec (OMX.qcom.video.decoder.hevc / avc â€” the Qualcomm hardware codecs
+ * exposed by this HyperOS build) in async mode rendering directly to the SurfaceView surface.
+ *
+ * Backpressure: the video socket reader thread blocks when the pending queue is full, which closes
+ * the TCP window and throttles the host instead of dropping compressed reference frames.
+ */
+class VideoDecoder(
+    private val surface: Surface,
+    private val stats: StreamStats,
+    private val onNeedIdr: (Int) -> Unit
+) {
+    class Frame(
+        val seq: Long,
+        val captureUs: Long,
+        val flags: Int,
+        val width: Int,
+        val height: Int,
+        val codec: Int,
+        val data: ByteArray
+    )
+
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+    private val lock = java.lang.Object()
+    private val thread = HandlerThread("LimitlessDecoder", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+    private val handler = Handler(thread.looper)
+    private var codec: MediaCodec? = null
+    private var inputIdx: Int = -1
+    private var configData: ByteArray? = null
+    private var configDirty: Boolean = false
+    private val pending = ArrayDeque<Frame>()
+    private val frameMap = HashMap<Long, Frame>()
+    private val queuedMap = HashMap<Long, Long>()
+    @Volatile private var stopped = false
+
+    private val callback = object : MediaCodec.Callback() {
+        override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+            synchronized(lock) {
+                if (codec !== mc) return
+                inputIdx = index
+                pumpLocked()
+            }
+        }
+
+        override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            if (codec !== mc) return
+            try {
+                mc.releaseOutputBuffer(index, true)
+            } catch (t: Throwable) {
+                Log.w(TAG, "releaseOutputBuffer: $t")
+                return
+            }
+            synchronized(lock) {
+                // releaseOutputBuffer(index, true) hands the frame to SurfaceFlinger for presentation.
+                val nowDev = AppState.nowUs()
+                stats.decoded = stats.decoded + 1
+                stats.presented = stats.presented + 1
+                val seq = info.presentationTimeUs
+                val q = queuedMap.remove(seq)
+                if (q != null) {
+                    val d = nowDev - q
+                    if (d in 0..5_000_000) {
+                        stats.decodeAvgUs = if (stats.decodeAvgUs == 0L) d else (stats.decodeAvgUs * 15 + d) / 16
+                    }
+                }
+                val frame = frameMap.remove(seq)
+                if (frame != null && frame.captureUs > 0 && AppState.clockValid) {
+                    val lat = nowDev + AppState.clockOffsetUs - frame.captureUs
+                    if (lat in 0..2_000_000) {
+                        stats.e2eAvgUs = if (stats.e2eAvgUs == 0L) lat else (stats.e2eAvgUs * 15 + lat) / 16
+                    }
+                }
+            }
+        }
+
+        override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+            Log.e(TAG, "codec error: $e")
+            synchronized(lock) {
+                if (codec === mc) {
+                    stats.lastError = e.toString()
+                    failLocked()
+                }
+            }
+            onNeedIdr(2)
+        }
+
+        override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+            Log.i(TAG, "output format: $format")
+            try {
+                val w = format.getInteger(MediaFormat.KEY_WIDTH)
+                val h = format.getInteger(MediaFormat.KEY_HEIGHT)
+                if (stats.width == 0) stats.width = w
+                if (stats.height == 0) stats.height = h
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** Called from the video socket thread. Blocks (backpressure) when the decoder falls behind. */
+    fun submit(frame: Frame) {
+        synchronized(lock) {
+            if (stopped) return
+            stats.lastSeq = frame.seq
+            if (codec == null) {
+                if (!initCodecLocked(frame)) return
+            }
+            if ((frame.flags and Proto.FLAG_CONFIG) != 0) {
+                configData = frame.data
+                configDirty = true
+                stats.bytesInWindow += frame.data.size.toLong()
+                pumpLocked()
+                return
+            }
+            stats.bytesInWindow += frame.data.size.toLong()
+            stats.lastCaptureUs = frame.captureUs
+            var waitedMs = 0L
+            while (pending.size >= QUEUE_CAP && !stopped && codec != null && waitedMs < 400) {
+                val t0 = AppState.nowUs()
+                lock.wait(2)
+                waitedMs += (AppState.nowUs() - t0) / 1000
+            }
+            if (stopped || codec == null) return
+            if (pending.size >= QUEUE_CAP) {
+                // Real stall (> 400 ms without an input buffer): bounded recovery, request a fresh IDR.
+                Log.w(TAG, "decoder stall: pending=${pending.size} resets=${stats.resets + 1} seq=${frame.seq}")
+                stats.dropped = stats.dropped + pending.size + 1
+                pending.clear()
+                failLocked()
+                stats.resets = stats.resets + 1
+                onNeedIdr(1)
+                return
+            }
+            pending.addLast(frame)
+            pumpLocked()
+            stats.queueDepth = pending.size
+        }
+    }
+
+    private fun initCodecLocked(frame: Frame): Boolean {
+        val mime = if (frame.codec == 2) "video/avc" else "video/hevc"
+        // Hardware decoder entry points exposed by this HyperOS build (c2.qti.* names fail to initialize here).
+        val preferred = if (frame.codec == 2) "OMX.qcom.video.decoder.avc" else "OMX.qcom.video.decoder.hevc"
+        val c: MediaCodec = try {
+            MediaCodec.createByCodecName(preferred)
+        } catch (t: Throwable) {
+            Log.w(TAG, "createByCodecName($preferred) failed: $t")
+            try {
+                MediaCodec.createDecoderByType(mime)
+            } catch (t2: Throwable) {
+                stats.lastError = "decoder create failed: $t2"
+                return false
+            }
+        }
+        val fmt = MediaFormat.createVideoFormat(mime, frame.width, frame.height)
+        var ll = false
+        try {
+            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            ll = true
+            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Int.MAX_VALUE)
+        } catch (t: Throwable) {
+            Log.w(TAG, "format keys: $t")
+        }
+        try {
+            c.setCallback(callback, handler)
+            c.configure(fmt, surface, null, 0)
+            c.start()
+        } catch (t: Throwable) {
+            Log.e(TAG, "configure/start failed: $t")
+            stats.lastError = "decoder configure: $t"
+            try {
+                c.release()
+            } catch (_: Throwable) {
+            }
+            return false
+        }
+        codec = c
+        inputIdx = -1
+        configDirty = configData != null
+        stats.codecName = c.name
+        stats.codecMime = mime
+        stats.lowLatency = ll
+        stats.width = frame.width
+        stats.height = frame.height
+        stats.awaitKey = true
+        stats.lastError = null
+        Log.i(TAG, "decoder started ${c.name} ${frame.width}x${frame.height} mime=$mime lowLatency=$ll")
+        return true
+    }
+
+    private fun pumpLocked() {
+        val c = codec ?: return
+        if (inputIdx < 0) return
+        if (configDirty) {
+            val data = configData ?: return
+            val idx = inputIdx
+            inputIdx = -1
+            try {
+                val buf = c.getInputBuffer(idx)
+                if (buf == null) {
+                    inputIdx = idx
+                    return
+                }
+                buf.clear()
+                buf.put(data)
+                c.queueInputBuffer(idx, 0, data.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                configDirty = false
+            } catch (t: Throwable) {
+                Log.w(TAG, "queue config: $t")
+                codecFailedLocked()
+            }
+            return
+        }
+        while (pending.isNotEmpty()) {
+            val f = pending.first()
+            if (stats.awaitKey && (f.flags and Proto.FLAG_KEY) == 0) {
+                pending.removeFirst()
+                stats.dropped = stats.dropped + 1
+                continue
+            }
+            pending.removeFirst()
+            val idx = inputIdx
+            inputIdx = -1
+            try {
+                val buf = c.getInputBuffer(idx)
+                if (buf == null) {
+                    pending.addFirst(f)
+                    inputIdx = idx
+                    return
+                }
+                buf.clear()
+                buf.put(f.data)
+                val flags = if ((f.flags and Proto.FLAG_KEY) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                val now = AppState.nowUs()
+                if (stats.awaitKey) stats.awaitKey = false
+                frameMap[f.seq] = f
+                queuedMap[f.seq] = now
+                c.queueInputBuffer(idx, 0, f.data.size, f.seq, flags)
+                synchronized(lock) { lock.notifyAll() }
+            } catch (t: Throwable) {
+                Log.w(TAG, "queue frame: $t")
+                codecFailedLocked()
+            }
+            break
+        }
+        stats.queueDepth = pending.size
+        synchronized(lock) { lock.notifyAll() }
+    }
+
+    private fun codecFailedLocked() {
+        Log.w(TAG, "codecFailedLocked: pending=${pending.size} inputIdx=$inputIdx configDirty=$configDirty")
+        failLocked()
+        stats.resets = stats.resets + 1
+        onNeedIdr(2)
+    }
+
+    /** Releases the codec, keeps config for re-init, drops pending frames (caller accounts dropped). */
+    private fun failLocked() {
+        releaseCodecLocked()
+        stats.awaitKey = true
+        configDirty = configData != null
+        pending.clear()
+        synchronized(lock) { lock.notifyAll() }
+    }
+
+    private fun releaseCodecLocked() {
+        val c = codec
+        codec = null
+        inputIdx = -1
+        frameMap.clear()
+        queuedMap.clear()
+        if (c != null) {
+            try {
+                c.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                c.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun stop() {
+        synchronized(lock) {
+            stopped = true
+            releaseCodecLocked()
+            pending.clear()
+            lock.notifyAll()
+        }
+        thread.quitSafely()
+    }
+
+    companion object {
+        private const val TAG = "LimitlessDec"
+        private const val QUEUE_CAP = 3
+    }
+}
