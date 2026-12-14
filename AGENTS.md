@@ -1,6 +1,6 @@
-﻿# AGENTS.md â€” Project Limitless operating rules
+# AGENTS.md — Project Limitless operating rules
 
-Project: **Limitless** â€” premium, ultra-lightweight wired secondary display + gaming telemetry dashboard +
+Project: **Limitless** — premium, ultra-lightweight wired secondary display + gaming telemetry dashboard +
 PC control deck for the Xiaomi Pad 5 (`dd5697a0`) driven by the ASUS TUF F15 FX507ZV4.
 Tagline: *Expand beyond the limits.*
 
@@ -8,7 +8,7 @@ Tagline: *Expand beyond the limits.*
 
 1. **Always target the tablet explicitly**: every ADB command must use `-s dd5697a0`
    (or go through our device guard that verifies serial `dd5697a0`, model `21051182G`, device `nabu`).
-   **Never issue any ADB command to the Samsung S23 (`RZCX82842FV`)** â€” it is on TB4 for tethering.
+   **Never issue any ADB command to the Samsung S23 (`RZCX82842FV`)** — it is on TB4 for tethering.
 2. **No rooting, no bootloader unlock, no ADB authorization bypass, no lock-screen bypass.**
 3. **No Secure Boot / driver-signature-enforcement / HVCI / Defender changes.** Only signed drivers
    (the release-signed Virtual Display Driver is approved; never test-sign ours).
@@ -38,7 +38,7 @@ Tagline: *Expand beyond the limits.*
 - Optional OBS WebSocket integration for recording control.
 - Benchmark/game runs on the laptop and charging tests on the tablet.
 - Use of recommended route everywhere: C++20 Win32 + Direct2D, signed VDD, Kotlin custom Views + AGSL,
-  NVENC + QSV evaluated, HEVC primary, 1920Ã—1200@120 default.
+  NVENC + QSV evaluated, HEVC primary, 1920×1200@120 default.
 
 ## Build commands
 

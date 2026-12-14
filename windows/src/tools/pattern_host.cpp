@@ -1,4 +1,4 @@
-﻿// Limitless â€” Phase 1 host tool: NVENC test-pattern streamer over the Limitless wire protocol.
+// Limitless — Phase 1 host tool: NVENC test-pattern streamer over the Limitless wire protocol.
 // Sends continuously-changing 120 fps content (frame counter + moving bar/band + noise patch)
 // to the tablet over adb forward tunnel and reports device-side stats received on the control channel.
 #include <winsock2.h>

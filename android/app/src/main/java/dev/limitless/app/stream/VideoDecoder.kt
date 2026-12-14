@@ -1,4 +1,4 @@
-﻿package dev.limitless.app.stream
+package dev.limitless.app.stream
 
 import android.media.MediaCodec
 import android.media.MediaFormat
@@ -12,7 +12,7 @@ import dev.limitless.app.core.StreamStats
 import java.util.ArrayDeque
 
 /**
- * Hardware decoder: MediaCodec (OMX.qcom.video.decoder.hevc / avc â€” the Qualcomm hardware codecs
+ * Hardware decoder: MediaCodec (OMX.qcom.video.decoder.hevc / avc — the Qualcomm hardware codecs
  * exposed by this HyperOS build) in async mode rendering directly to the SurfaceView surface.
  *
  * Backpressure: the video socket reader thread blocks when the pending queue is full, which closes
