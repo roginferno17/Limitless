@@ -13,7 +13,18 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
+
+/** Implemented by MainActivity to receive control events on the Android UI thread. */
+interface ControlListener {
+    fun onSetMode(mode: Int) {}
+    fun onCursor(x: Int, y: Int, visible: Boolean) {}
+    fun onHostTouch(action: Int, x: Int, y: Int) {}
+    fun onIslandConfig(hoverMs: Int, dismissMs: Int, animMs: Int) {}
+    fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {}
+    fun onHotkey(id: Int) {}
+}
 
 /** Control channel: duplex small messages on 127.0.0.1:44002. */
 class ControlChannel(private val port: Int, @Volatile var token: Int) {
@@ -21,9 +32,36 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     @Volatile private var out: OutputStream? = null
     @Volatile private var server: ServerSocket? = null
     private val writeLock = Any()
+    private val sendQueue = LinkedBlockingQueue<ByteArray>()
+    @Volatile private var writerStarted = false
+
+    @Volatile var listener: ControlListener? = null
 
     fun start() {
         thread(name = "LimitlessControl", isDaemon = true) { acceptLoop() }
+        if (!writerStarted) {
+            writerStarted = true
+            thread(name = "LimitlessControlTx", isDaemon = true) { writerLoop() }
+        }
+    }
+
+    private fun writerLoop() {
+        while (true) {
+            val pkt = try {
+                sendQueue.take()
+            } catch (e: InterruptedException) {
+                break
+            }
+            val o = out ?: continue
+            synchronized(writeLock) {
+                try {
+                    o.write(pkt)
+                    o.flush()
+                } catch (t: Throwable) {
+                    Log.d(TAG, "send failed: $t")
+                }
+            }
+        }
     }
 
     private fun acceptLoop() {
@@ -67,22 +105,50 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         val input = BufferedInputStream(s.getInputStream(), 4096)
         thread(name = "LimitlessControlStats", isDaemon = true) { statsLoop(s) }
         sendAdvertised()
+        sendCurrentMode()
         try {
             while (true) {
                 val msg = Net.readMsg(input) ?: break
+                val p = msg.payload
+                val bb = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
                 when (msg.type) {
-                    Proto.T_PING -> onPing(msg.payload)
+                    Proto.T_PING -> onPing(p)
                     Proto.T_SET_MODE -> {
-                        if (msg.payload.isNotEmpty()) {
-                            AppState.mode = msg.payload[0].toInt() and 0xFF
-                            sendModeChanged(AppState.mode)
+                        if (p.isNotEmpty()) {
+                            val mode = p[0].toInt() and 0xFF
+                            AppState.mode = mode
+                            listener?.onSetMode(mode)
+                            sendModeChanged(mode)
                         }
                     }
                     Proto.T_REQUEST_STATS -> sendVStats()
-                    Proto.T_CURSOR, Proto.T_TOUCH, Proto.T_KEY, Proto.T_ISLAND_CONFIG,
-                    Proto.T_ISLAND_SUPPRESS, Proto.T_DECK_RESULT, Proto.T_HOTKEY,
-                    Proto.T_DISPLAY_INFO, Proto.T_ACK -> { /* handled by later phases */ }
-                    else -> Log.d(TAG, "control msg type=${msg.type} len=${msg.payload.size}")
+                    Proto.T_CURSOR -> if (p.size >= 6) {
+                        val x = bb.getShort(0).toInt()
+                        val y = bb.getShort(2).toInt()
+                        val vis = (bb.get(4).toInt() and 0xFF) != 0
+                        listener?.onCursor(x, y, vis)
+                    }
+                    Proto.T_TOUCH -> if (p.size >= 8) {
+                        val action = bb.get(0).toInt() and 0xFF
+                        val x = bb.getShort(4).toInt()
+                        val y = bb.getShort(6).toInt()
+                        listener?.onHostTouch(action, x, y)
+                    }
+                    Proto.T_ISLAND_CONFIG -> if (p.size >= 12) {
+                        listener?.onIslandConfig(bb.getShort(6).toInt() and 0xFFFF, bb.getShort(8).toInt() and 0xFFFF, bb.getShort(10).toInt() and 0xFFFF)
+                    }
+                    Proto.T_DECK_RESULT -> if (p.size >= 8) {
+                        val reqId = bb.getInt(0)
+                        val ok = (bb.get(4).toInt() and 0xFF) != 0
+                        val len = bb.getShort(6).toInt() and 0xFFFF
+                        val msgLen = minOf(len, p.size - 8)
+                        val msg = String(p, 8, msgLen, Charsets.UTF_8)
+                        listener?.onDeckResult(reqId, ok, msg)
+                    }
+                    Proto.T_HOTKEY -> if (p.size >= 2) {
+                        listener?.onHotkey(bb.getShort(0).toInt() and 0xFFFF)
+                    }
+                    else -> Log.d(TAG, "control msg type=${msg.type} len=${p.size}")
                 }
             }
         } catch (t: Throwable) {
@@ -91,6 +157,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         if (current === s) {
             current = null
             out = null
+            sendQueue.clear()
             AppState.controlConnected = false
         }
         try {
@@ -163,12 +230,53 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         send(Proto.T_REQUEST_IDR, bb.array())
     }
 
-    private fun sendModeChanged(mode: Int) {
+    fun sendModeChanged(mode: Int) {
         send(Proto.T_MODE_CHANGED, byteArrayOf(mode.toByte(), 0, 0, 0))
     }
 
+    private fun sendCurrentMode() {
+        sendModeChanged(AppState.mode)
+    }
+
+    fun sendDeckExec(reqId: Int, op: String, argsJson: String) {
+        val opB = op.toByteArray(Charsets.UTF_8)
+        val argB = argsJson.toByteArray(Charsets.UTF_8)
+        val bb = ByteBuffer.allocate(8 + opB.size + argB.size).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(reqId)
+        bb.putShort(opB.size.toShort())
+        bb.putShort(argB.size.toShort())
+        bb.put(opB)
+        bb.put(argB)
+        send(Proto.T_DECK_EXEC, bb.array())
+    }
+
+    fun sendTouch(action: Int, pointerId: Int, tool: Int, buttons: Int, x: Int, y: Int, pressure: Int = 512) {
+        val bb = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put(action.toByte())
+        bb.put(pointerId.toByte())
+        bb.put(tool.toByte())
+        bb.put(buttons.toByte())
+        bb.putShort(x.toShort())
+        bb.putShort(y.toShort())
+        bb.putShort(pressure.toShort())
+        bb.putShort(0)
+        bb.putShort(0)
+        bb.putInt(0)
+        send(Proto.T_TOUCH, bb.array())
+    }
+
+    fun sendIslandState(state: Int, x: Int, y: Int, w: Int, h: Int) {
+        val bb = ByteBuffer.allocate(10).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put(state.toByte())
+        bb.put(0)
+        bb.putShort(x.toShort())
+        bb.putShort(y.toShort())
+        bb.putShort(w.toShort())
+        bb.putShort(h.toShort())
+        send(Proto.T_ISLAND_STATE, bb.array())
+    }
+
     private fun sendAdvertised() {
-        // Hello
         val bb = ByteBuffer.allocate(60).order(ByteOrder.LITTLE_ENDIAN)
         val model = Build.MODEL.toByteArray(Charsets.US_ASCII)
         val m = ByteArray(32)
@@ -182,9 +290,8 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         bb.putShort(AppState.panelHeight.toShort())
         bb.putShort(AppState.refreshHz.toInt().toShort())
         bb.putShort(0)
-        bb.putInt(0x1) // features: hardware HEVC decode
+        bb.putInt(0x3)
         send(Proto.T_HELLO, bb.array())
-        // Display info
         val d = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
         d.putShort(AppState.panelWidth.toShort())
         d.putShort(AppState.panelHeight.toShort())
@@ -195,16 +302,9 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     }
 
     fun send(type: Int, payload: ByteArray) {
-        val o = out ?: return
-        val packet = Net.encodeMsg(type, payload)
-        synchronized(writeLock) {
-            try {
-                o.write(packet)
-                o.flush()
-            } catch (t: Throwable) {
-                Log.d(TAG, "send failed: $t")
-            }
-        }
+        // Always called from arbitrary threads (including the UI thread): enqueue for the writer thread.
+        if (out == null) return
+        sendQueue.offer(Net.encodeMsg(type, payload))
     }
 
     fun stop() {

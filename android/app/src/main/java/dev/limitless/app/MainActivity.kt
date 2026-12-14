@@ -1,27 +1,40 @@
 package dev.limitless.app
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
 import android.graphics.Color
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import dev.limitless.app.core.AppState
+import dev.limitless.app.core.Proto
 import dev.limitless.app.net.ControlChannel
+import dev.limitless.app.net.ControlListener
 import dev.limitless.app.net.TelemetryChannel
 import dev.limitless.app.net.VideoServer
-import dev.limitless.app.ui.OverlayView
+import dev.limitless.app.ui.CursorView
+import dev.limitless.app.ui.DashboardView
+import dev.limitless.app.ui.IslandView
+import java.util.concurrent.atomic.AtomicInteger
 
-class MainActivity : Activity(), SurfaceHolder.Callback {
+class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, IslandView.Listener, DashboardView.Listener {
+    private lateinit var root: FrameLayout
     private lateinit var surfaceView: SurfaceView
-    private lateinit var overlay: OverlayView
+    private lateinit var dashboard: DashboardView
+    private lateinit var cursorView: CursorView
+    private lateinit var island: IslandView
     private var control: ControlChannel? = null
     private var telemetry: TelemetryChannel? = null
     private var video: VideoServer? = null
+    private val reqSeq = AtomicInteger(1000)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -30,20 +43,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyDisplayMode()
 
-        val root = FrameLayout(this)
+        root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
-        overlay = OverlayView(this)
-        root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        dashboard = DashboardView(this)
+        dashboard.listener = this
+        dashboard.visibility = View.GONE
+        root.addView(dashboard, FrameLayout.LayoutParams(-1, -1))
+        cursorView = CursorView(this)
+        root.addView(cursorView, FrameLayout.LayoutParams(-1, -1))
+        island = IslandView(this)
+        island.listener = this
+        island.modeProvider = { AppState.mode }
+        root.addView(island, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         hideSystemBars()
         startChannels(token)
+        applyMode(AppState.mode)
     }
 
     private fun startChannels(token: Int) {
         val ctl = ControlChannel(PORT_CONTROL, token)
+        ctl.listener = this
         control = ctl
         val tel = TelemetryChannel(PORT_TELEMETRY, token, applicationContext)
         telemetry = tel
@@ -54,7 +77,157 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         vid.start()
     }
 
-    override fun onNewIntent(intent: android.content.Intent) {
+    private fun applyMode(mode: Int) {
+        AppState.mode = mode
+        val secondary = mode == Proto.MODE_SECONDARY
+        surfaceView.visibility = if (secondary) View.VISIBLE else View.INVISIBLE
+        dashboard.visibility = if (secondary) View.GONE else View.VISIBLE
+        dashboard.mode = mode
+        dashboard.invalidate()
+        cursorView.visibility = if (secondary) View.VISIBLE else View.GONE
+        if (!secondary) cursorView.updateCursor(-100f, -100f, false)
+    }
+
+    private fun setMode(mode: Int, notifyHost: Boolean) {
+        applyMode(mode)
+        if (notifyHost) control?.sendModeChanged(mode)
+    }
+
+    private fun streamSize(): Pair<Float, Float> {
+        val w = AppState.stats.width.takeIf { it > 100 } ?: 1920
+        val h = AppState.stats.height.takeIf { it > 100 } ?: 1200
+        return w.toFloat() to h.toFloat()
+    }
+
+    // ------------------------------------------------------------ Activity touch → PC mouse (Secondary Display)
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (AppState.mode != Proto.MODE_SECONDARY) return super.onTouchEvent(event)
+        if (!AppState.controlConnected) return super.onTouchEvent(event)
+        val vw = surfaceView.width.coerceAtLeast(1).toFloat()
+        val vh = surfaceView.height.coerceAtLeast(1).toFloat()
+        val (sw, sh) = streamSize()
+        val sx = (event.x * sw / vw).toInt().coerceIn(0, sw.toInt() - 1)
+        val sy = (event.y * sh / vh).toInt().coerceIn(0, sh.toInt() - 1)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> control?.sendTouch(0, 0, 0, 0, sx, sy)
+            MotionEvent.ACTION_MOVE -> control?.sendTouch(1, 0, 0, 0, sx, sy)
+            MotionEvent.ACTION_UP -> control?.sendTouch(2, 0, 0, 0, sx, sy)
+            MotionEvent.ACTION_CANCEL -> control?.sendTouch(3, 0, 0, 0, sx, sy)
+            else -> return false
+        }
+        return true
+    }
+
+    // ------------------------------------------------------------ ControlListener (called on control thread)
+    override fun onSetMode(mode: Int) {
+        runOnUiThread { applyMode(mode) }
+    }
+
+    override fun onCursor(x: Int, y: Int, visible: Boolean) {
+        runOnUiThread {
+            if (AppState.mode != Proto.MODE_SECONDARY) return@runOnUiThread
+            val vw = root.width.coerceAtLeast(1).toFloat()
+            val vh = root.height.coerceAtLeast(1).toFloat()
+            val (sw, sh) = streamSize()
+            val vx = x * vw / sw
+            val vy = y * vh / sh
+            cursorView.updateCursor(vx, vy, visible)
+            island.onHostCursor(vx, vy, visible)
+        }
+    }
+
+    override fun onHostTouch(action: Int, x: Int, y: Int) {
+        runOnUiThread {
+            if (!island.isOpen()) return@runOnUiThread
+            val vw = root.width.coerceAtLeast(1).toFloat()
+            val vh = root.height.coerceAtLeast(1).toFloat()
+            val (sw, sh) = streamSize()
+            val vx = x * vw / sw
+            val vy = y * vh / sh
+            if (action == 0) island.pointerDown(vx, vy) else if (action == 2) island.pointerUp(vx, vy)
+        }
+    }
+
+    override fun onIslandConfig(hoverMs: Int, dismissMs: Int, animMs: Int) {
+        runOnUiThread { island.configure(hoverMs, dismissMs, animMs) }
+    }
+
+    override fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {
+        runOnUiThread { dashboard.setDeckResult(ok, msg) }
+    }
+
+    override fun onHotkey(id: Int) {
+        runOnUiThread {
+            when (id) {
+                1 -> island.forceToggle()
+                2 -> setMode((AppState.mode + 1) % 4, true)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ IslandView.Listener
+    override fun onIslandMode(mode: Int) {
+        Log.i(TAG, "island mode -> $mode")
+        setMode(mode, true)
+    }
+
+    override fun onIslandQuick(action: String) {
+        when (action) {
+            "vol_down" -> sendDeck("Volume -", "volume", "{\"delta\":-2}")
+            "vol_up" -> sendDeck("Volume +", "volume", "{\"delta\":2}")
+            "mic_mute" -> sendDeck("Mic Mute", "mic_mute", "{}")
+            "cursor_lock" -> sendDeck("Cursor Lock", "cursor_lock", "{}")
+            "disconnect" -> sendDeck("Disconnect stream", "stream_stop", "{}")
+        }
+    }
+
+    override fun onIslandExpanded(rectInView: RectF) {
+        val vw = root.width.coerceAtLeast(1).toFloat()
+        val vh = root.height.coerceAtLeast(1).toFloat()
+        val (sw, sh) = streamSize()
+        control?.sendIslandState(
+            2,
+            (rectInView.left * sw / vw).toInt(),
+            (rectInView.top * sh / vh).toInt(),
+            (rectInView.width() * sw / vw).toInt(),
+            (rectInView.height() * sh / vh).toInt()
+        )
+    }
+
+    override fun onIslandCollapsed() {
+        control?.sendIslandState(0, 0, 0, 0, 0)
+    }
+
+    // ------------------------------------------------------------ DashboardView.Listener
+    override fun onModeTab(mode: Int) {
+        setMode(mode, true)
+    }
+
+    override fun onDeck(label: String, op: String, argsJson: String, destructive: Boolean) {
+        if (destructive) {
+            AlertDialog.Builder(this)
+                .setTitle("$label?")
+                .setMessage("This will $label the PC. Continue?")
+                .setPositiveButton("Yes") { _, _ -> sendDeck(label, op, argsJson) }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } else {
+            sendDeck(label, op, argsJson)
+        }
+    }
+
+    private fun sendDeck(label: String, op: String, argsJson: String) {
+        if (!AppState.controlConnected) {
+            dashboard.setDeckResult(false, "$label - PC not connected")
+            return
+        }
+        val id = reqSeq.incrementAndGet()
+        control?.sendDeckExec(id, op, argsJson)
+        dashboard.setDeckResult(true, "$label sent")
+    }
+
+    // ------------------------------------------------------------ lifecycle / window
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         val token = intent.getIntExtra("token", 0)
@@ -95,6 +268,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun applyDisplayMode() {
         try {
+            @Suppress("DEPRECATION")
             val d = display ?: windowManager.defaultDisplay
             val modes = d.supportedModes
             val target = modes.filter { Math.abs(it.refreshRate - 120f) < 1.5f }
@@ -105,9 +279,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 lp.preferredDisplayModeId = target.modeId
                 window.attributes = lp
                 AppState.refreshHz = target.refreshRate
-                AppState.panelWidth = minOf(target.physicalWidth, target.physicalHeight).let { if (it > 2000) it else it }
-                AppState.panelHeight = if (target.physicalWidth > target.physicalHeight) target.physicalWidth else target.physicalHeight
                 AppState.panelWidth = minOf(target.physicalWidth, target.physicalHeight)
+                AppState.panelHeight = maxOf(target.physicalWidth, target.physicalHeight)
                 Log.i(TAG, "display mode ${target.modeId} ${target.physicalWidth}x${target.physicalHeight}@${target.refreshRate}")
             }
         } catch (t: Throwable) {

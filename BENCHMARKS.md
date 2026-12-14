@@ -93,7 +93,27 @@ continuous soak still pending (Phase 1 remaining item).
    accumulate in socket/adb buffers and latency grows unbounded while drops stay 0. Fix: device reports
    `renderedSeq`; host limits in-flight frames (~3) and skips *capture before encoding* when the device is behind.
 
-## 3. Phase 2 — capture/encode overhead (to fill)
-## 4. Phase 3 — extended display (to fill)
+## 3. Phase 2 — mirroring prototype (Limitless.exe, primary display → 1920×1200 letterbox, HEVC CBR 60 Mbps, 120 fps)
+
+Host pipeline per frame (instrumented, `%TEMP%\limitless_host_stats.log`): DXGI Desktop Duplication grab ≈ **2.4–2.5 ms**
+(staging readback), multithreaded 6-band BGRA→NV12 conversion ≈ **1.9 ms** (single-threaded was 7–12 ms → only 52–83 fps),
+CUDA upload + NVENC HEVC ULL P2 encode ≈ **3.9–4.0 ms**, socket send ≈ **0.1 ms** → total ≈ 8.3–8.5 ms/frame.
+
+| Metric | Value (desktop mirroring, static-ish desktop + terminal content) |
+|---|---|
+| Host sent fps | 118.6–120.1 (steady state; 1st second ramp ~97) |
+| Host bitrate | ~14 Mbps actual on light desktop content at 60 Mbps CBR target (static content → few bits; no filler insertion) |
+| Tablet presented fps (`VStats`) | 119.4–123.7 (avg over run ≈ 119) |
+| Dropped frames | 0 |
+| E2E latency (clock-synced, decode-complete EMA) | **14–33 ms typical**, occasional spikes to 70–100 ms on resume / when device queue is at cap (needs credit limiter) |
+| Decode avg | 6–9 ms |
+| Host CPU (one 12700H P-core ≈ 60–70 % across phases, 5 worker threads for conversion) | UI thread + worker + control/telemetry threads ≈ 1 core total |
+| Tablet battery during session | 63–66 %, charging at ~2.4 A (15 W port) |
+| NVML sample (RTX 4060, idle desktop) | util 5–22 %, 51–52 °C, 2250 MHz, 20–22 W, 1.5–1.6 / 8 GB VRAM |
+| Tablet→PC touch injection / Control Deck RPC round-trip | verified working (Screenshot PNG written to `Pictures\Limitless`, result echoed to tablet) |
+
+Not yet measured: QSV encode path, PresentMon gaming FPS impact, cold/warm startup timings (Phase 4 targets).
+
+## 4. Phase 3 — extended display (to fill; VDD install pending)
 ## 5. Phase 4 — startup timings (to fill)
 ## 6. Phase 10 — game FPS impact matrix (to fill)

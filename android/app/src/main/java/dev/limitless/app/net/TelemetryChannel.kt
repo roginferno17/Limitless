@@ -7,6 +7,7 @@ import android.os.BatteryManager
 import android.util.Log
 import dev.limitless.app.core.AppState
 import dev.limitless.app.core.Net
+import dev.limitless.app.core.PcTelemetryStore
 import dev.limitless.app.core.Proto
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -74,7 +75,9 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
             while (true) {
                 val msg = Net.readMsg(input) ?: break
                 if (msg.type == Proto.T_PC_TELEMETRY) {
-                    AppState.lastPcTelemetry = String(msg.payload, Charsets.UTF_8)
+                    val json = String(msg.payload, Charsets.UTF_8)
+                    AppState.lastPcTelemetry = json
+                    PcTelemetryStore.update(json)
                 }
             }
         } catch (t: Throwable) {
@@ -125,7 +128,10 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
                 val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
                 val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
                 val voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1)
-                battery.put("percent", if (scale > 0) level * 100 / scale else level)
+                val pct = if (scale > 0) level * 100 / scale else level
+                battery.put("percent", pct)
+                AppState.tabletBatteryPct = pct
+                AppState.tabletCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
                 battery.put("status", when (status) {
                     BatteryManager.BATTERY_STATUS_CHARGING -> "charging"
                     BatteryManager.BATTERY_STATUS_FULL -> "full"
@@ -133,14 +139,23 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
                     BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "not_charging"
                     else -> "unknown"
                 })
-                if (tempTenths != Int.MIN_VALUE) battery.put("tempC", tempTenths / 10.0)
+                if (tempTenths != Int.MIN_VALUE) {
+                    battery.put("tempC", tempTenths / 10.0)
+                    AppState.tabletTempC = tempTenths / 10f
+                }
                 if (voltageMv > 0) battery.put("voltageMv", voltageMv)
             }
             if (bm != null) {
                 val curUa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
                 val counterUah = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
-                if (curUa != Int.MIN_VALUE && curUa != 0) battery.put("currentUa", curUa)
-                if (counterUah != Int.MIN_VALUE) battery.put("chargeCounterUah", counterUah)
+                if (curUa != Int.MIN_VALUE && curUa != 0) {
+                    battery.put("currentUa", curUa)
+                    AppState.tabletCurrentUa = curUa
+                }
+                if (counterUah != Int.MIN_VALUE) {
+                    battery.put("chargeCounterUah", counterUah)
+                    AppState.tabletChargeCounterUah = counterUah
+                }
             }
         } catch (t: Throwable) {
             Log.d(TAG, "battery telemetry: $t")

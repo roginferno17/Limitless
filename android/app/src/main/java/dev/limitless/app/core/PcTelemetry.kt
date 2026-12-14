@@ -1,0 +1,106 @@
+package dev.limitless.app.core
+
+import org.json.JSONObject
+
+data class GpuInfo(
+    val name: String,
+    val util: Int?,
+    val tempC: Int?,
+    val clockMhz: Int?,
+    val powerW: Double?,
+    val memUsedMb: Int?,
+    val memTotalMb: Int?,
+    val fanRpm: Int?
+)
+
+data class PcTelemetry(
+    val gameFps: Double?,
+    val avgFps: Double?,
+    val low1Fps: Double?,
+    val cpuUtil: Double?,
+    val cpuTempC: Int?,
+    val cpuClockMhz: Int?,
+    val gpu: GpuInfo?,
+    val ramUsedMb: Int?,
+    val ramTotalMb: Int?,
+    val laptopBattery: Int?,
+    val laptopAc: Boolean?,
+    val pingMs: Double?,
+    val bitrateMbps: Double?,
+    val captureFps: Double?,
+    val encodeFps: Double?,
+    val sendFps: Double?,
+    val streamLatencyMs: Double?,
+    val streamDrops: Int?,
+    val inFlight: Int?,
+    val encoder: String?,
+    val activeApp: String?
+)
+
+object PcTelemetryStore {
+    @Volatile var latest: PcTelemetry? = null
+        private set
+    @Volatile var lastUpdateMs: Long = 0
+        private set
+
+    private fun JSONObject.num(key: String): Double? {
+        if (!has(key) || isNull(key)) return null
+        val v = optDouble(key, Double.NaN)
+        return if (v.isNaN()) null else v
+    }
+
+    private fun JSONObject.int(key: String): Int? {
+        if (!has(key) || isNull(key)) return null
+        val v = optDouble(key, Double.NaN)
+        return if (v.isNaN()) null else v.toInt()
+    }
+
+    private fun JSONObject.str(key: String): String? {
+        if (!has(key) || isNull(key)) return null
+        return optString(key, "").ifEmpty { null }
+    }
+
+    private fun JSONObject.bool(key: String): Boolean? {
+        if (!has(key) || isNull(key)) return null
+        return optBoolean(key)
+    }
+
+    fun update(raw: String) {
+        try {
+            val o = JSONObject(raw)
+            val fps = o.optJSONObject("fps")
+            val cpu = o.optJSONObject("cpu")
+            val ram = o.optJSONObject("ram")
+            val bat = o.optJSONObject("battery")
+            val ping = o.optJSONObject("ping")
+            val stream = o.optJSONObject("stream")
+            var gpuInfo: GpuInfo? = null
+            val arr = o.optJSONArray("gpu")
+            if (arr != null && arr.length() > 0) {
+                val g = arr.optJSONObject(0)
+                if (g != null) {
+                    gpuInfo = GpuInfo(
+                        g.str("name") ?: "GPU",
+                        g.int("util"), g.int("tempC"), g.int("clockMhz"), g.num("powerW"),
+                        g.int("memUsedMb"), g.int("memTotalMb"), g.int("fanRpm")
+                    )
+                }
+            }
+            latest = PcTelemetry(
+                gameFps = fps?.num("game"), avgFps = fps?.num("avg"), low1Fps = fps?.num("low1"),
+                cpuUtil = cpu?.num("util"), cpuTempC = cpu?.int("tempC"), cpuClockMhz = cpu?.int("clockMhz"),
+                gpu = gpuInfo,
+                ramUsedMb = ram?.int("usedMb"), ramTotalMb = ram?.int("totalMb"),
+                laptopBattery = bat?.int("percent"), laptopAc = bat?.bool("ac"),
+                pingMs = ping?.num("ms"),
+                bitrateMbps = stream?.num("bitrateMbps"), captureFps = stream?.num("captureFps"),
+                encodeFps = stream?.num("encodeFps"), sendFps = stream?.num("sendFps"),
+                streamLatencyMs = stream?.num("latencyMs"), streamDrops = stream?.int("dropped"),
+                inFlight = stream?.int("inFlight"), encoder = stream?.str("encoder"),
+                activeApp = o.str("activeApp")
+            )
+            lastUpdateMs = System.currentTimeMillis()
+        } catch (_: Throwable) {
+        }
+    }
+}

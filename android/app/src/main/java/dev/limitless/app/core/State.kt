@@ -41,6 +41,11 @@ object AppState {
     @Volatile var lastPcTelemetry: String = ""
     @Volatile var hudVisible: Boolean = true
     @Volatile var controlConnected: Boolean = false
+    @Volatile var tabletBatteryPct: Int = -1
+    @Volatile var tabletCharging: Boolean = false
+    @Volatile var tabletTempC: Float = 0f
+    @Volatile var tabletCurrentUa: Int = 0
+    @Volatile var tabletChargeCounterUah: Int = 0
 
     fun nowUs(): Long = System.nanoTime() / 1000L
 

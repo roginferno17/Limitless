@@ -1,0 +1,1941 @@
+// Limitless --- Windows host application (v0.2 MVP: native launcher UI, ADB guard/launch,
+// DXGI Desktop Duplication capture (primary display mirrored into 1920x1200@120 with letterbox),
+// CPU BGRA->NV12 conversion, NVENC HEVC ultra-low-latency encode, Limitless v1 transport,
+// control channel (touch->mouse, cursor sync, Island click interception, Control Deck RPCs),
+// telemetry channel (NVML/CPU/RAM/battery/ping/stream stats) and native Direct2D UI.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <windowsx.h>
+#include <knownfolders.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <powrprof.h>
+#include <iphlpapi.h>
+#include <icmpapi.h>
+#include <initguid.h>
+#include <wincodec.h>
+#include <mmsystem.h>
+#include <wrl/client.h>
+
+#include <ffnvcodec/nvEncodeAPI.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "powrprof.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "uuid.lib")
+
+using Microsoft::WRL::ComPtr;
+
+// ============================================================================ globals
+static const char* kSerial = "dd5697a0";
+static const int kPortVideo = 44001, kPortControl = 44002, kPortTelemetry = 44003;
+static const int kStreamW = 1920, kStreamH = 1200, kStreamFps = 120;
+static HWND g_hwnd = nullptr;
+static HINSTANCE g_inst = nullptr;
+
+struct AppState {
+    std::atomic<bool> running{true};
+    std::atomic<bool> connected{false};
+    std::atomic<bool> streaming{false};
+    std::atomic<int> mode{0};
+    std::atomic<int> bitrateMbps{60};
+    std::atomic<uint32_t> token{0};
+    std::atomic<bool> stopWorker{false};
+    std::atomic<bool> workerRunning{false};
+    std::mutex statusMu;
+    std::string status = "Starting...";
+    std::string error;
+    // host stream stats
+    std::atomic<uint32_t> captureFpsX100{0}, encodeFpsX100{0}, sendFpsX100{0};
+    std::atomic<uint32_t> mbpsX100{0};
+    std::atomic<uint32_t> inFlight{0};
+    std::atomic<uint32_t> hostDrops{0};
+    // device (from VStats)
+    std::atomic<uint32_t> devDecoded{0}, devPresented{0}, devDropped{0}, devQueue{0};
+    std::atomic<uint32_t> devDecodeAvgUs{0}, devE2eAvgUs{0}, devFpsX100{0};
+    std::atomic<int64_t> clockOffsetUs{0};
+    std::atomic<uint32_t> idrRequests{0};
+    std::atomic<bool> forceIdr{false};
+    // island
+    std::atomic<bool> islandExpanded{false};
+    std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
+    std::atomic<bool> cursorLocked{false};
+    std::string adbPath;
+    int tokenSeq = 0;
+} g_app;
+
+// control socket (for writes from any thread)
+static std::mutex g_ctrlWriteMu;
+static SOCKET g_ctrlSock = INVALID_SOCKET;
+static SOCKET g_videoSock = INVALID_SOCKET;
+static std::atomic<bool> g_ctrlStop{false};
+static std::thread g_ctrlThread, g_telThread, g_streamThread;
+
+// capture geometry (written by worker, read by control/telemetry/hook)
+struct Geometry {
+    std::atomic<int> capW{1920}, capH{1080}, activeH{1080}, barTop{60};
+    RECT capRect{0, 0, 1920, 1080};
+    std::mutex mu;
+} g_geo;
+
+static uint64_t nowUs() {
+    using namespace std::chrono;
+    static const auto start = steady_clock::now();
+    return (uint64_t)duration_cast<microseconds>(steady_clock::now() - start).count();
+}
+
+static void setStatus(const std::string& s, const std::string& err = "") {
+    std::lock_guard<std::mutex> lk(g_app.statusMu);
+    g_app.status = s;
+    g_app.error = err;
+}
+
+
+static void llog(const std::string& s) {
+    char p[MAX_PATH];
+    GetTempPathA(MAX_PATH, p);
+    strcat(p, "limitless_launch.log");
+    FILE* f = fopen(p, "a");
+    if (f) { fprintf(f, "[%llu] %s\n", (unsigned long long)GetTickCount64(), s.c_str()); fclose(f); }
+}
+
+// ============================================================================ socket helpers
+static bool sendAll(SOCKET s, const void* data, size_t len) {
+    const char* p = (const char*)data;
+    while (len > 0) {
+        int n = send(s, p, (int)(len > (1 << 20) ? (1 << 20) : len), 0);
+        if (n <= 0) return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+static bool recvAll(SOCKET s, void* data, size_t len) {
+    char* p = (char*)data;
+    while (len > 0) {
+        int n = recv(s, p, (int)len, 0);
+        if (n <= 0) return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+static void putU16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
+static void putU32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
+static void putU64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
+static uint16_t getU16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static uint32_t getU32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t getU64(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxAttempts) {
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return INVALID_SOCKET;
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((u_short)port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(s, (sockaddr*)&a, sizeof(a)) == 0) {
+            int one = 1;
+            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+            uint8_t hs[28] = {};
+            putU32(hs, 0x4C544D4Cu);
+            putU16(hs + 4, 1);
+            hs[6] = channel;
+            putU32(hs + 8, token);
+            memcpy(hs + 12, "0.2.0", 5);
+            uint8_t ack[12] = {};
+            if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) return s;
+            closesocket(s);
+        } else {
+            closesocket(s);
+        }
+        Sleep(60);
+    }
+    return INVALID_SOCKET;
+}
+
+static void sendCtrl(uint16_t type, const void* payload, uint32_t len) {
+    SOCKET s = g_ctrlSock;
+    if (s == INVALID_SOCKET) return;
+    std::vector<uint8_t> pkt(8 + len);
+    putU16(pkt.data(), type);
+    putU16(pkt.data() + 2, 0);
+    putU32(pkt.data() + 4, len);
+    if (len) memcpy(pkt.data() + 8, payload, len);
+    std::lock_guard<std::mutex> lk(g_ctrlWriteMu);
+    sendAll(s, pkt.data(), pkt.size());
+}
+
+
+static SOCKET g_telSock = INVALID_SOCKET;
+static std::mutex g_telWriteMu;
+static void sendTelemetry(const std::string& json) {
+    SOCKET s = g_telSock;
+    if (s == INVALID_SOCKET) return;
+    std::vector<uint8_t> pkt(8 + json.size());
+    putU16(pkt.data(), 1);
+    putU16(pkt.data() + 2, 0);
+    putU32(pkt.data() + 4, (uint32_t)json.size());
+    memcpy(pkt.data() + 8, json.data(), json.size());
+    std::lock_guard<std::mutex> lk(g_telWriteMu);
+    sendAll(s, pkt.data(), pkt.size());
+}
+
+// ============================================================================ ADB
+static bool runProcessCapture(const std::wstring& cmd, std::string& out, DWORD& exitCode) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring mutableCmd = cmd;
+    BOOL ok = CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(wr);
+    out.clear();
+    exitCode = (DWORD)-1;
+    if (!ok) {
+        CloseHandle(rd);
+        return false;
+    }
+    char buf[4096];
+    DWORD n = 0;
+    while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n > 0) out.append(buf, n);
+    WaitForSingleObject(pi.hProcess, 15000);
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(rd);
+    return true;
+}
+
+static std::string trim(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+    return s.substr(i);
+}
+
+static void findAdb() {
+    wchar_t buf[MAX_PATH];
+    DWORD n = SearchPathW(nullptr, L"adb.exe", nullptr, MAX_PATH, buf, nullptr);
+    if (n > 0 && n < MAX_PATH) {
+        char a[MAX_PATH * 2];
+        WideCharToMultiByte(CP_UTF8, 0, buf, -1, a, sizeof(a), nullptr, nullptr);
+        g_app.adbPath = a;
+        return;
+    }
+    const char* fallback = "C:\\Users\\Vishu\\platform-tools\\adb.exe";
+    if (GetFileAttributesA(fallback) != INVALID_FILE_ATTRIBUTES) g_app.adbPath = fallback;
+}
+
+static bool adb(const std::string& args, std::string& out, DWORD* code = nullptr) {
+    if (g_app.adbPath.empty()) findAdb();
+    if (g_app.adbPath.empty()) { out = "adb.exe not found"; return false; }
+    std::wstring wadb(g_app.adbPath.begin(), g_app.adbPath.end());
+    std::wstring wargs(args.begin(), args.end());
+    std::wstring cmd = L"\"" + wadb + L"\" " + wargs;
+    DWORD c = 0;
+    bool ok = runProcessCapture(cmd, out, c);
+    if (code) *code = c;
+    return ok && c == 0;
+}
+
+/** Device guard: every command goes to -s dd5697a0 only after verifying product device is nabu. */
+static bool adbTablet(const std::string& shellArgs, std::string& out, DWORD* code = nullptr) {
+    return adb(std::string("-s ") + kSerial + " " + shellArgs, out, code);
+}
+
+static bool verifyTablet(std::string& err) {
+    std::string out;
+    if (!adb(std::string("-s ") + kSerial + " get-state", out)) {
+        err = "Tablet dd5697a0 not found (USB debugging authorized?)";
+        return false;
+    }
+    if (trim(out) != "device") {
+        err = "Tablet state: " + trim(out);
+        return false;
+    }
+    if (!adbTablet("shell getprop ro.product.device", out) || trim(out) != "nabu") {
+        err = "Device guard mismatch (expected nabu, got '" + trim(out) + "')";
+        return false;
+    }
+    return true;
+}
+
+static bool ensureForwards() {
+    std::string out;
+    for (int p : {kPortVideo, kPortControl, kPortTelemetry}) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "forward tcp:%d tcp:%d", p, p);
+        if (!adb(std::string("-s ") + kSerial + " " + buf, out)) return false;
+    }
+    return true;
+}
+
+// ============================================================================ input: touch -> mouse + island hook
+static void screenToStream(int sx, int sy, int& ox, int& oy) {
+    int capW = g_geo.capW.load(), capH = g_geo.capH.load();
+    int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
+    int lx = sx - g_geo.capRect.left;
+    int ly = sy - g_geo.capRect.top;
+    ox = lx * kStreamW / (capW > 0 ? capW : 1);
+    int ay = (ly * activeH / (capH > 0 ? capH : 1));
+    oy = barTop + ay;
+}
+static bool streamToScreen(int x, int y, int& sx, int& sy) {
+    int capW = g_geo.capW.load(), capH = g_geo.capH.load();
+    int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
+    int ay = y - barTop;
+    if (ay < 0 || ay >= activeH) return false;
+    int lx = x * capW / kStreamW;
+    int ly = ay * capH / activeH;
+    sx = lx + g_geo.capRect.left;
+    sy = ly + g_geo.capRect.top;
+    return true;
+}
+
+static void keyTap(WORD vk) {
+    INPUT in[2] = {};
+    in[0].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = vk;
+    in[1].type = INPUT_KEYBOARD;
+    in[1].ki.wVk = vk;
+    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
+}
+
+static std::atomic<bool> g_touchDown{false};
+static void injectTouch(int action, int x, int y) {
+    int sx = 0, sy = 0;
+    if (!streamToScreen(x, y, sx, sy)) return;
+    SetCursorPos(sx, sy);
+    if (action == 0 && !g_touchDown.exchange(true)) {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        SendInput(1, &in, sizeof(INPUT));
+    } else if ((action == 2 || action == 3) && g_touchDown.exchange(false)) {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(1, &in, sizeof(INPUT));
+    }
+}
+
+static HHOOK g_mouseHook = nullptr;
+static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_app.islandExpanded.load() && wParam != WM_MOUSEMOVE) {
+        MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lParam;
+        if (wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONUP) {
+            int sx, sy;
+            screenToStream(ms->pt.x, ms->pt.y, sx, sy);
+            int l = g_app.islandRect[0].load(), t = g_app.islandRect[1].load();
+            int r = g_app.islandRect[2].load(), b = g_app.islandRect[3].load();
+            if (r > l && sx >= l && sx <= r && sy >= t && sy <= b) {
+                uint8_t payload[22] = {};
+                payload[0] = (wParam == WM_LBUTTONDOWN) ? 0 : 2;
+                putU16(payload + 4, (uint16_t)sx);
+                putU16(payload + 6, (uint16_t)sy);
+                putU16(payload + 8, 512);
+                sendCtrl(4, payload, 22);
+                return 1; // swallow so the click never reaches the windows/game below
+            }
+        }
+        return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+    }
+    return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+}
+static void updateIslandHookOnUi() {
+    bool want = g_app.streaming.load() && g_app.mode.load() == 0 && g_app.islandExpanded.load();
+    if (want && !g_mouseHook) {
+        g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, g_inst, 0);
+    } else if (!want && g_mouseHook) {
+        UnhookWindowsHookEx(g_mouseHook);
+        g_mouseHook = nullptr;
+    }
+}
+
+// ============================================================================ Control Deck ops
+static std::string jsonString(const std::string& json, const char* key) {
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = json.find(pat);
+    if (p == std::string::npos) return "";
+    p += pat.size();
+    std::string out;
+    while (p < json.size() && json[p] != '"') {
+        if (json[p] == '\\' && p + 1 < json.size()) { p++; }
+        out.push_back(json[p++]);
+    }
+    return out;
+}
+static double jsonNumber(const std::string& json, const char* key, double def = 0.0) {
+    std::string pat = std::string("\"") + key + "\":";
+    size_t p = json.find(pat);
+    if (p == std::string::npos) return def;
+    return atof(json.c_str() + p + pat.size());
+}
+static std::string expandEnv(const std::string& s) {
+    char buf[1024];
+    DWORD n = ExpandEnvironmentStringsA(s.c_str(), buf, sizeof(buf));
+    return (n > 0 && n < sizeof(buf)) ? std::string(buf) : s;
+}
+static bool setPrivilege(const char* name) {
+    HANDLE hTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok)) return false;
+    TOKEN_PRIVILEGES tp{};
+    tp.PrivilegeCount = 1;
+    if (!LookupPrivilegeValueA(nullptr, name, &tp.Privileges[0].Luid)) { CloseHandle(hTok); return false; }
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    BOOL ok = AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    CloseHandle(hTok);
+    return ok && GetLastError() == ERROR_SUCCESS;
+}
+
+static bool savePrimaryScreenshot(std::string& outPath, std::string& err) {
+    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) { err = "CreateDIBSection failed"; DeleteDC(mem); ReleaseDC(nullptr, screen); return false; }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+
+    PWSTR pics = nullptr;
+    SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pics);
+    std::wstring dir = pics ? pics : L".";
+    CoTaskMemFree(pics);
+    dir += L"\\Limitless";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t fn[64];
+    swprintf(fn, 64, L"Limitless_%04d%02d%02d_%02d%02d%02d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::wstring full = dir + L"\\" + fn;
+
+    bool ok = false;
+    {
+        ComPtr<IWICImagingFactory> fac;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac)))) {
+            ComPtr<IWICStream> stream;
+            ComPtr<IWICBitmapEncoder> enc;
+            ComPtr<IWICBitmapFrameEncode> frame;
+            if (SUCCEEDED(fac->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(full.c_str(), GENERIC_WRITE)) &&
+                SUCCEEDED(fac->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) && SUCCEEDED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+                SUCCEEDED(enc->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr))) {
+                frame->SetSize(w, h);
+                WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
+                frame->SetPixelFormat(&pf);
+                if (SUCCEEDED(frame->WritePixels(h, w * 4, w * h * 4, (BYTE*)bits)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(enc->Commit())) ok = true;
+            }
+        }
+    }
+    DeleteObject(bmp);
+    if (ok) {
+        char a[MAX_PATH * 2];
+        WideCharToMultiByte(CP_UTF8, 0, full.c_str(), -1, a, sizeof(a), nullptr, nullptr);
+        outPath = a;
+    } else {
+        err = "PNG encode failed";
+    }
+    return ok;
+}
+
+static void executeDeck(uint32_t reqId, const std::string& op, const std::string& args) {
+    bool ok = false;
+    std::string msg;
+    auto result = [&](bool success, const std::string& m) {
+        std::vector<uint8_t> p(8 + m.size());
+        putU32(p.data(), reqId);
+        p[4] = success ? 1 : 0;
+        p[5] = 0;
+        putU16(p.data() + 6, (uint16_t)m.size());
+        memcpy(p.data() + 8, m.data(), m.size());
+        sendCtrl(8, p.data(), (uint32_t)p.size());
+    };
+    if (op == "launch_app") {
+        std::string path = expandEnv(jsonString(args, "path"));
+        HINSTANCE r = ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ok = ((INT_PTR)r > 32);
+        msg = ok ? ("launched " + path) : ("launch failed: " + path);
+    } else if (op == "open_url") {
+        std::string url = jsonString(args, "url");
+        HINSTANCE r = ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ok = ((INT_PTR)r > 32);
+        msg = ok ? ("opened " + url) : "open_url failed";
+    } else if (op == "open_folder") {
+        std::string path = expandEnv(jsonString(args, "path"));
+        HINSTANCE r = ShellExecuteA(nullptr, "open", "explorer.exe", path.c_str(), nullptr, SW_SHOWNORMAL);
+        ok = ((INT_PTR)r > 32);
+        msg = ok ? ("opened " + path) : "open_folder failed";
+    } else if (op == "volume") {
+        int d = (int)jsonNumber(args, "delta", 0);
+        WORD vk = d >= 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN;
+        int n = abs(d);
+        if (n > 20) n = 20;
+        for (int i = 0; i < n; i++) { keyTap(vk); Sleep(20); }
+        ok = true;
+        msg = "volume " + std::to_string(d > 0 ? d : d);
+    } else if (op == "mute_toggle") {
+        keyTap(VK_VOLUME_MUTE);
+        ok = true;
+        msg = "mute toggled";
+    } else if (op == "media") {
+        std::string k = jsonString(args, "key");
+        WORD vk = VK_MEDIA_PLAY_PAUSE;
+        if (k == "next") vk = VK_MEDIA_NEXT_TRACK;
+        else if (k == "prev") vk = VK_MEDIA_PREV_TRACK;
+        else if (k == "stop") vk = VK_MEDIA_STOP;
+        keyTap(vk);
+        ok = true;
+        msg = "media " + k;
+    } else if (op == "task_manager") {
+        HINSTANCE r = ShellExecuteA(nullptr, "open", "taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        ok = ((INT_PTR)r > 32);
+        msg = ok ? "task manager opened" : "task_manager failed";
+    } else if (op == "screenshot") {
+        std::string path, err;
+        ok = savePrimaryScreenshot(path, err);
+        msg = ok ? ("saved " + path) : err;
+    } else if (op == "cursor_lock") {
+        if (!g_app.streaming.load()) { ok = false; msg = "stream not active"; }
+        else {
+            bool now = !g_app.cursorLocked.load();
+            g_app.cursorLocked.store(now);
+            if (now) {
+                RECT r = g_geo.capRect;
+                ClipCursor(&r);
+                msg = "cursor locked to display";
+            } else {
+                ClipCursor(nullptr);
+                msg = "cursor unlocked";
+            }
+            ok = true;
+        }
+    } else if (op == "move_window") {
+        HWND fg = GetForegroundWindow();
+        if (fg && fg != g_hwnd) {
+            RECT wr;
+            GetWindowRect(fg, &wr);
+            int w = wr.right - wr.left, h = wr.bottom - wr.top;
+            RECT cr = g_geo.capRect;
+            int x = cr.left + ((cr.right - cr.left) - w) / 2;
+            int y = cr.top + ((cr.bottom - cr.top) - h) / 2;
+            SetWindowPos(fg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            ok = true;
+            msg = "window moved";
+        } else {
+            msg = "no foreground window";
+        }
+    } else if (op == "power_profile") {
+        std::string p = jsonString(args, "profile");
+        GUID g = GUID_TYPICAL_POWER_SAVINGS;
+        if (p == "high") g = GUID_MIN_POWER_SAVINGS;
+        else if (p == "saver") g = GUID_MAX_POWER_SAVINGS;
+        ok = SUCCEEDED(PowerSetActiveScheme(nullptr, &g));
+        msg = ok ? ("power profile: " + p) : "power profile failed";
+    } else if (op == "sleep") {
+        setPrivilege(SE_SHUTDOWN_NAME);
+        ok = SetSuspendState(FALSE, FALSE, FALSE) != 0;
+        msg = ok ? "sleeping" : "sleep failed";
+    } else if (op == "restart") {
+        setPrivilege(SE_SHUTDOWN_NAME);
+        ok = ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, 0) != 0;
+        msg = ok ? "restarting" : "restart failed";
+    } else if (op == "shutdown") {
+        setPrivilege(SE_SHUTDOWN_NAME);
+        ok = ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG, 0) != 0;
+        msg = ok ? "shutting down" : "shutdown failed";
+    } else if (op == "mic_mute") {
+        msg = "N/A in this build";
+    } else if (op == "stream_stop") {
+        g_app.stopWorker.store(true);
+        ok = true;
+        msg = "stream stop requested";
+    } else if (op == "asus_profile") {
+        msg = "N/A (ASUS ACPI not enabled yet)";
+    } else {
+        msg = "unknown op: " + op;
+    }
+    result(ok, msg);
+}
+
+// ============================================================================ control channel reader
+static void controlReaderThread() {
+    std::vector<uint8_t> payload;
+    uint8_t hdr[8];
+    while (!g_ctrlStop.load()) {
+        if (!recvAll(g_ctrlSock, hdr, 8)) break;
+        uint16_t type = getU16(hdr);
+        uint32_t len = getU32(hdr + 4);
+        if (len > 4 * 1024 * 1024) break;
+        payload.resize(len);
+        if (len && !recvAll(g_ctrlSock, payload.data(), len)) break;
+        if (type == 101 && len >= 24) {
+            uint64_t t0 = getU64(payload.data());
+            uint64_t t1 = getU64(payload.data() + 8);
+            uint64_t t2 = getU64(payload.data() + 16);
+            uint64_t t3 = nowUs();
+            g_app.clockOffsetUs.store((int64_t)((t0 + t3) - (t1 + t2)) / 2);
+        } else if (type == 103 && len >= 40) {
+            g_app.devDecoded.store(getU32(payload.data() + 0));
+            g_app.devPresented.store(getU32(payload.data() + 4));
+            g_app.devDropped.store(getU32(payload.data() + 8));
+            g_app.devQueue.store(getU32(payload.data() + 16));
+            g_app.devDecodeAvgUs.store(getU32(payload.data() + 20));
+            g_app.devE2eAvgUs.store(getU32(payload.data() + 24));
+            g_app.devFpsX100.store(getU32(payload.data() + 28));
+        } else if (type == 104) {
+            g_app.idrRequests.fetch_add(1);
+            g_app.forceIdr.store(true);
+        } else if (type == 105 && len >= 10) {
+            uint8_t state = payload[0];
+            int x = (int16_t)getU16(payload.data() + 2);
+            int y = (int16_t)getU16(payload.data() + 4);
+            int w = (int16_t)getU16(payload.data() + 6);
+            int h = (int16_t)getU16(payload.data() + 8);
+            bool expanded = state == 2 && w > 0 && h > 0;
+            g_app.islandRect[0].store(x);
+            g_app.islandRect[1].store(y);
+            g_app.islandRect[2].store(x + w);
+            g_app.islandRect[3].store(y + h);
+            g_app.islandExpanded.store(expanded);
+            PostMessageW(g_hwnd, WM_APP + 10, 0, 0);
+        } else if (type == 106 && len >= 8) {
+            uint32_t reqId = getU32(payload.data());
+            uint16_t opLen = getU16(payload.data() + 4);
+            uint16_t argLen = getU16(payload.data() + 6);
+            if ((uint32_t)8 + opLen + argLen <= len) {
+                std::string op((const char*)payload.data() + 8, opLen);
+                std::string args((const char*)payload.data() + 8 + opLen, argLen);
+                std::thread([reqId, op, args]() { executeDeck(reqId, op, args); }).detach();
+            }
+        } else if (type == 4 && len >= 8) {
+            int action = payload[0];
+            int x = (int16_t)getU16(payload.data() + 4);
+            int y = (int16_t)getU16(payload.data() + 6);
+            if (g_app.streaming.load() && g_app.mode.load() == 0 && !g_app.islandExpanded.load()) injectTouch(action, x, y);
+        } else if (type == 107 && len >= 1) {
+            int mode = payload[0];
+            int old = g_app.mode.exchange(mode);
+            if (old != mode) {
+                if (mode == 0) {
+                    PostMessageW(g_hwnd, WM_APP + 13, 0, 0); // resume stream
+                } else {
+                    g_app.stopWorker.store(true);
+                    SOCKET vs = g_videoSock;
+                    g_videoSock = INVALID_SOCKET;
+                    if (vs != INVALID_SOCKET) { shutdown(vs, SD_BOTH); closesocket(vs); }
+                }
+                PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
+            }
+        }
+    }
+    PostMessageW(g_hwnd, WM_APP + 11, 0, 0);
+}
+
+// ============================================================================ capture (DXGI Desktop Duplication)
+struct Capture {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<IDXGIOutputDuplication> dupl;
+    ComPtr<ID3D11Texture2D> staging;
+    int w = 0, h = 0;
+    RECT rect{};
+    std::vector<uint8_t> bgra;
+    std::vector<uint8_t> last;
+    bool hasFrame = false;
+
+    bool init() {
+        dupl.Reset();
+        staging.Reset();
+        ctx.Reset();
+        dev.Reset();
+        D3D_FEATURE_LEVEL fl;
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+        if (FAILED(hr)) return false;
+        ComPtr<IDXGIDevice> dxgiDev;
+        if (FAILED(dev.As(&dxgiDev))) return false;
+        ComPtr<IDXGIAdapter> adapter;
+        if (FAILED(dxgiDev->GetAdapter(&adapter))) return false;
+        ComPtr<IDXGIOutput> output;
+        if (FAILED(adapter->EnumOutputs(0, &output))) return false;
+        DXGI_OUTPUT_DESC od{};
+        output->GetDesc(&od);
+        rect = od.DesktopCoordinates;
+        w = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
+        h = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
+        ComPtr<IDXGIOutput1> output1;
+        if (FAILED(output.As(&output1))) return false;
+        hr = output1->DuplicateOutput(dev.Get(), &dupl);
+        if (FAILED(hr)) return false;
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = w;
+        sd.Height = h;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) return false;
+        bgra.resize((size_t)w * h * 4);
+        hasFrame = false;
+        return true;
+    }
+
+    /** Non-blocking grab: returns true if a new desktop frame was copied into `bgra`. */
+    bool grab() {
+        if (!dupl) return false;
+        DXGI_OUTDUPL_FRAME_INFO fi{};
+        ComPtr<IDXGIResource> res;
+        HRESULT hr = dupl->AcquireNextFrame(0, &fi, &res);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
+        if (FAILED(hr)) {
+            if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) init();
+            return false;
+        }
+        ComPtr<ID3D11Texture2D> tex;
+        if (SUCCEEDED(res.As(&tex))) {
+            ctx->CopyResource(staging.Get(), tex.Get());
+        }
+        dupl->ReleaseFrame();
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+            for (int y = 0; y < h; y++) memcpy(bgra.data() + (size_t)y * w * 4, (const uint8_t*)map.pData + (size_t)y * map.RowPitch, (size_t)w * 4);
+            ctx->Unmap(staging.Get(), 0);
+            hasFrame = true;
+            return true;
+        }
+        return false;
+    }
+};
+
+// ============================================================================ NV12 conversion (multithreaded)
+class BandPool {
+    std::mutex mu;
+    std::condition_variable cvStart, cvDone;
+    int gen = 0;
+    int remaining = 0;
+    bool quit = false;
+    std::function<void(int)> job;
+    std::vector<std::thread> threads;
+public:
+    explicit BandPool(int workers) {
+        for (int i = 0; i < workers; i++) {
+            threads.emplace_back([this, i]() {
+                int seen = 0;
+                for (;;) {
+                    std::function<void(int)> j;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cvStart.wait(lk, [&] { return quit || gen != seen; });
+                        if (quit) return;
+                        seen = gen;
+                        j = job;
+                    }
+                    j(i + 1);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--remaining == 0) cvDone.notify_one();
+                    }
+                }
+            });
+        }
+    }
+    void run(const std::function<void(int)>& j, int totalBands) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            job = j;
+            remaining = totalBands - 1;
+            gen++;
+        }
+        cvStart.notify_all();
+        j(0);
+        std::unique_lock<std::mutex> lk(mu);
+        cvDone.wait(lk, [&] { return remaining == 0; });
+    }
+    ~BandPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            quit = true;
+        }
+        cvStart.notify_all();
+        for (auto& th : threads) th.join();
+    }
+};
+static BandPool g_convPool(5); // 6 bands total (5 workers + calling thread)
+
+static void convertBgraToNv12(const uint8_t* bgra, int sw, int sh, uint8_t* nv12, int dw, int dh, int activeH, int barTop) {
+    uint8_t* Y = nv12;
+    uint8_t* UV = nv12 + (size_t)dw * dh;
+    for (int y = 0; y < barTop && y < dh; y++) memset(Y + (size_t)y * dw, 16, dw);
+    for (int y = barTop + activeH; y < dh; y++) memset(Y + (size_t)y * dw, 16, dw);
+    for (int uy = 0; uy < dh / 2; uy++) {
+        int y0 = uy * 2;
+        if (y0 < barTop || y0 >= barTop + activeH) memset(UV + (size_t)uy * dw, 128, dw);
+    }
+    const bool fast = (sw == dw && activeH == sh);
+    const float fy = (float)sh / (float)(activeH > 0 ? activeH : 1);
+    std::vector<int> xmap;
+    if (!fast) {
+        xmap.resize(dw);
+        for (int x = 0; x < dw; x++) {
+            int sx = (int)((float)x * sw / dw);
+            if (sx >= sw) sx = sw - 1;
+            xmap[x] = sx * 4;
+        }
+    }
+    const int BANDS = 6;
+    auto bandJob = [&](int band) {
+        int yStart = (activeH * band / BANDS) & ~1;
+        int yEnd = (band == BANDS - 1) ? (activeH & ~1) : ((activeH * (band + 1) / BANDS) & ~1);
+        if (fast) {
+            for (int y = yStart; y < yEnd; y += 2) {
+                int dy = barTop + y;
+                int sy1 = (y + 1 < sh) ? y + 1 : y;
+                const uint8_t* r0 = bgra + (size_t)y * sw * 4;
+                const uint8_t* r1 = bgra + (size_t)sy1 * sw * 4;
+                uint8_t* yRow0 = Y + (size_t)dy * dw;
+                uint8_t* yRow1 = (dy + 1 < dh) ? Y + (size_t)(dy + 1) * dw : nullptr;
+                const uint8_t* p = r0;
+                for (int x = 0; x < dw; x++, p += 4) yRow0[x] = (uint8_t)(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
+                if (yRow1) {
+                    p = r1;
+                    for (int x = 0; x < dw; x++, p += 4) yRow1[x] = (uint8_t)(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
+                }
+                uint8_t* uvRow = UV + (size_t)(dy / 2) * dw;
+                for (int x = 0; x < dw; x += 2) {
+                    const uint8_t* a = r0 + x * 4;
+                    const uint8_t* b = r1 + x * 4;
+                    int B = (a[0] + b[0] + a[4] + b[4]) >> 2;
+                    int G = (a[1] + b[1] + a[5] + b[5]) >> 2;
+                    int R = (a[2] + b[2] + a[6] + b[6]) >> 2;
+                    uvRow[x] = (uint8_t)(((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128);
+                    uvRow[x + 1] = (uint8_t)(((112 * R - 94 * G - 18 * B + 128) >> 8) + 128);
+                }
+            }
+        } else {
+            for (int y = yStart; y < yEnd; y++) {
+                int dy = barTop + y;
+                int sy = (int)(y * fy);
+                if (sy >= sh) sy = sh - 1;
+                const uint8_t* srcRow = bgra + (size_t)sy * sw * 4;
+                uint8_t* yRow = Y + (size_t)dy * dw;
+                for (int x = 0; x < dw; x++) {
+                    const uint8_t* p = srcRow + xmap[x];
+                    yRow[x] = (uint8_t)(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
+                }
+                if ((y & 1) == 0 && (sy + 1) < sh) {
+                    const uint8_t* r1 = bgra + (size_t)(sy + 1) * sw * 4;
+                    uint8_t* uvRow = UV + (size_t)(dy / 2) * dw;
+                    for (int x = 0; x < dw; x += 2) {
+                        int xi = (x + 1 < dw) ? x + 1 : x;
+                        const uint8_t* p0 = srcRow + xmap[x];
+                        const uint8_t* p1 = r1 + xmap[x];
+                        const uint8_t* p2 = srcRow + xmap[xi];
+                        const uint8_t* p3 = r1 + xmap[xi];
+                        int B = (p0[0] + p1[0] + p2[0] + p3[0]) >> 2;
+                        int G = (p0[1] + p1[1] + p2[1] + p3[1]) >> 2;
+                        int R = (p0[2] + p1[2] + p2[2] + p3[2]) >> 2;
+                        uvRow[x] = (uint8_t)(((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128);
+                        uvRow[x + 1] = (uint8_t)(((112 * R - 94 * G - 18 * B + 128) >> 8) + 128);
+                    }
+                }
+            }
+        }
+    };
+    g_convPool.run(bandJob, BANDS);
+}
+
+// ============================================================================ NVENC (CUDA input via nvcuda.dll, proven in Phase 1)
+typedef int CUresult;
+typedef int CUdevice;
+typedef void* CUcontext;
+typedef unsigned long long CUdeviceptr;
+struct CudaApi {
+    HMODULE mod = nullptr;
+    CUresult(__stdcall* cuInit)(unsigned int) = nullptr;
+    CUresult(__stdcall* cuDeviceGet)(CUdevice*, int) = nullptr;
+    CUresult(__stdcall* cuCtxCreate)(CUcontext*, unsigned int, CUdevice) = nullptr;
+    CUresult(__stdcall* cuMemAlloc)(CUdeviceptr*, size_t) = nullptr;
+    CUresult(__stdcall* cuMemFree)(CUdeviceptr) = nullptr;
+    CUresult(__stdcall* cuMemcpyHtoD)(CUdeviceptr, const void*, size_t) = nullptr;
+    CUresult(__stdcall* cuCtxDestroy)(CUcontext) = nullptr;
+    bool load() {
+        mod = LoadLibraryA("nvcuda.dll");
+        if (!mod) return false;
+        cuInit = (decltype(cuInit))GetProcAddress(mod, "cuInit");
+        cuDeviceGet = (decltype(cuDeviceGet))GetProcAddress(mod, "cuDeviceGet");
+        cuCtxCreate = (decltype(cuCtxCreate))GetProcAddress(mod, "cuCtxCreate_v2");
+        cuMemAlloc = (decltype(cuMemAlloc))GetProcAddress(mod, "cuMemAlloc_v2");
+        cuMemFree = (decltype(cuMemFree))GetProcAddress(mod, "cuMemFree_v2");
+        cuMemcpyHtoD = (decltype(cuMemcpyHtoD))GetProcAddress(mod, "cuMemcpyHtoD_v2");
+        cuCtxDestroy = (decltype(cuCtxDestroy))GetProcAddress(mod, "cuCtxDestroy_v2");
+        return cuInit && cuDeviceGet && cuCtxCreate && cuMemAlloc && cuMemFree && cuMemcpyHtoD && cuCtxDestroy;
+    }
+};
+
+struct NalSummary {
+    bool key = false;
+    std::vector<uint8_t> config;
+};
+
+static NalSummary parseAnnexBHevc(const uint8_t* data, size_t size) {
+    NalSummary out;
+    auto findStart = [&](size_t from, size_t& scLen) -> size_t {
+        for (size_t p = from; p + 3 <= size; p++) {
+            if (data[p] == 0 && data[p + 1] == 0) {
+                if (p + 3 < size && data[p + 2] == 1) { scLen = 3; return p; }
+                if (p + 4 <= size && data[p + 2] == 0 && data[p + 3] == 1) { scLen = 4; return p; }
+            }
+        }
+        return (size_t)-1;
+    };
+    struct Nal { size_t s, e; };
+    std::vector<Nal> nals;
+    size_t scLen = 0;
+    size_t pos = findStart(0, scLen);
+    while (pos != (size_t)-1) {
+        size_t ns = pos + scLen;
+        size_t nextScLen = 0;
+        size_t nextPos = findStart(ns, nextScLen);
+        size_t ne = (nextPos == (size_t)-1) ? size : nextPos;
+        if (ne > ns) nals.push_back({ns, ne});
+        pos = nextPos;
+        scLen = nextScLen;
+    }
+    for (auto& n : nals) {
+        if (n.e - n.s < 2) continue;
+        uint8_t t = (data[n.s] >> 1) & 0x3F;
+        if (t == 32 || t == 33 || t == 34) {
+            static const uint8_t sc[4] = {0, 0, 0, 1};
+            out.config.insert(out.config.end(), sc, sc + 4);
+            out.config.insert(out.config.end(), data + n.s, data + n.e);
+        }
+        if (t >= 16 && t <= 21) out.key = true;
+    }
+    return out;
+}
+
+struct Encoder {
+    CudaApi cu;
+    CUcontext ctx = nullptr;
+    CUdeviceptr dptr = 0;
+    HMODULE nv = nullptr;
+    NV_ENCODE_API_FUNCTION_LIST fn{};
+    NV_ENCODE_API_FUNCTION_LIST* api = nullptr;
+    void* session = nullptr;
+    NV_ENC_REGISTERED_PTR registered = nullptr;
+    NV_ENC_OUTPUT_PTR bitstream = nullptr;
+    int w = 0, h = 0, fps = 120;
+    uint32_t bitrate = 0;
+    uint32_t frameIdx = 0;
+    std::vector<uint8_t> configCache;
+    std::string err;
+
+    bool init(int width, int height, int framesPerSec, double mbps) {
+        w = width; h = height; fps = framesPerSec;
+        bitrate = (uint32_t)(mbps * 1000000.0);
+        if (!cu.load()) { err = "nvcuda.dll missing"; return false; }
+        if (cu.cuInit(0) != 0) { err = "cuInit failed"; return false; }
+        CUdevice dev = 0;
+        if (cu.cuDeviceGet(&dev, 0) != 0) { err = "cuDeviceGet failed"; return false; }
+        if (cu.cuCtxCreate(&ctx, 0, dev) != 0) { err = "cuCtxCreate failed"; return false; }
+        nv = LoadLibraryA("nvEncodeAPI64.dll");
+        if (!nv) { err = "nvEncodeAPI64.dll missing"; return false; }
+        auto createInstance = (NVENCSTATUS(__stdcall*)(NV_ENCODE_API_FUNCTION_LIST*))GetProcAddress(nv, "NvEncodeAPICreateInstance");
+        if (!createInstance) { err = "NvEncodeAPICreateInstance missing"; return false; }
+        fn.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        if (createInstance(&fn) != NV_ENC_SUCCESS) { err = "nvEncodeAPICreateInstance failed"; return false; }
+        api = &fn;
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS p{};
+        p.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        p.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
+        p.device = ctx;
+        p.apiVersion = NVENCAPI_VERSION;
+        if (api->nvEncOpenEncodeSessionEx(&p, &session) != NV_ENC_SUCCESS) { err = "nvEncOpenEncodeSessionEx failed"; return false; }
+        GUID codecGuid = NV_ENC_CODEC_HEVC_GUID;
+        NV_ENC_PRESET_CONFIG pc{};
+        pc.version = NV_ENC_PRESET_CONFIG_VER;
+        pc.presetCfg.version = NV_ENC_CONFIG_VER;
+        if (api->nvEncGetEncodePresetConfigEx(session, codecGuid, NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &pc) != NV_ENC_SUCCESS) { err = "preset config failed"; return false; }
+        NV_ENC_CONFIG cfg = pc.presetCfg;
+        cfg.version = NV_ENC_CONFIG_VER;
+        uint32_t vbvBytes = bitrate / (uint32_t)fps;
+        if (vbvBytes < 16384) vbvBytes = 16384;
+        cfg.frameIntervalP = 1;
+        cfg.gopLength = 240;
+        cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        cfg.rcParams.averageBitRate = bitrate;
+        cfg.rcParams.maxBitRate = bitrate;
+        cfg.rcParams.vbvBufferSize = vbvBytes;
+        cfg.rcParams.vbvInitialDelay = vbvBytes;
+        cfg.rcParams.enableLookahead = 0;
+        cfg.rcParams.disableIadapt = 1;
+        cfg.rcParams.disableBadapt = 1;
+        cfg.rcParams.zeroReorderDelay = 1;
+        cfg.rcParams.lowDelayKeyFrameScale = 1;
+        auto& hc = cfg.encodeCodecConfig.hevcConfig;
+        hc.repeatSPSPPS = 1;
+        hc.outputAUD = 0;
+        hc.idrPeriod = 240;
+        hc.enableIntraRefresh = 0;
+        NV_ENC_INITIALIZE_PARAMS ip{};
+        ip.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        ip.encodeGUID = codecGuid;
+        ip.presetGUID = NV_ENC_PRESET_P2_GUID;
+        ip.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        ip.encodeWidth = w;
+        ip.encodeHeight = h;
+        ip.darWidth = w;
+        ip.darHeight = h;
+        ip.frameRateNum = fps;
+        ip.frameRateDen = 1;
+        ip.enableEncodeAsync = 0;
+        ip.enablePTD = 1;
+        ip.encodeConfig = &cfg;
+        ip.maxEncodeWidth = w;
+        ip.maxEncodeHeight = h;
+        ip.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+        if (api->nvEncInitializeEncoder(session, &ip) != NV_ENC_SUCCESS) { err = "nvEncInitializeEncoder failed"; return false; }
+        size_t frameSize = (size_t)w * h * 3 / 2;
+        if (cu.cuMemAlloc(&dptr, frameSize) != 0) { err = "cuMemAlloc failed"; return false; }
+        NV_ENC_REGISTER_RESOURCE rr{};
+        rr.version = NV_ENC_REGISTER_RESOURCE_VER;
+        rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+        rr.width = w;
+        rr.height = h;
+        rr.pitch = w;
+        rr.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+        rr.bufferUsage = NV_ENC_INPUT_IMAGE;
+        rr.resourceToRegister = (void*)dptr;
+        if (api->nvEncRegisterResource(session, &rr) != NV_ENC_SUCCESS) { err = "nvEncRegisterResource failed"; return false; }
+        registered = rr.registeredResource;
+        NV_ENC_CREATE_BITSTREAM_BUFFER cb{};
+        cb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        cb.size = (uint32_t)(frameSize * 2);
+        if (api->nvEncCreateBitstreamBuffer(session, &cb) != NV_ENC_SUCCESS) { err = "nvEncCreateBitstreamBuffer failed"; return false; }
+        bitstream = cb.bitstreamBuffer;
+        frameIdx = 0;
+        configCache.clear();
+        return true;
+    }
+
+    bool encode(const uint8_t* nv12, uint64_t captureUs, uint64_t durationUs, bool forceIdr, std::vector<uint8_t>& out, NalSummary& nal) {
+        size_t frameSize = (size_t)w * h * 3 / 2;
+        cu.cuMemcpyHtoD(dptr, nv12, frameSize);
+        NV_ENC_MAP_INPUT_RESOURCE mapIn{};
+        mapIn.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+        mapIn.registeredResource = registered;
+        if (api->nvEncMapInputResource(session, &mapIn) != NV_ENC_SUCCESS) { err = "map failed"; return false; }
+        NV_ENC_PIC_PARAMS pp{};
+        pp.version = NV_ENC_PIC_PARAMS_VER;
+        pp.inputWidth = w;
+        pp.inputHeight = h;
+        pp.inputPitch = w;
+        pp.encodePicFlags = forceIdr ? NV_ENC_PIC_FLAG_FORCEIDR : 0;
+        pp.frameIdx = frameIdx;
+        pp.inputTimeStamp = captureUs;
+        pp.inputDuration = durationUs;
+        pp.inputBuffer = mapIn.mappedResource;
+        pp.outputBitstream = bitstream;
+        pp.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
+        pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        pp.pictureType = forceIdr ? NV_ENC_PIC_TYPE_IDR : NV_ENC_PIC_TYPE_UNKNOWN;
+        NVENCSTATUS st = api->nvEncEncodePicture(session, &pp);
+        if (st != NV_ENC_SUCCESS) {
+            api->nvEncUnmapInputResource(session, mapIn.mappedResource);
+            err = "nvEncEncodePicture failed " + std::to_string((int)st);
+            return false;
+        }
+        NV_ENC_LOCK_BITSTREAM lb{};
+        lb.version = NV_ENC_LOCK_BITSTREAM_VER;
+        lb.outputBitstream = bitstream;
+        st = api->nvEncLockBitstream(session, &lb);
+        if (st != NV_ENC_SUCCESS) {
+            api->nvEncUnmapInputResource(session, mapIn.mappedResource);
+            err = "nvEncLockBitstream failed " + std::to_string((int)st);
+            return false;
+        }
+        out.assign((const uint8_t*)lb.bitstreamBufferPtr, (const uint8_t*)lb.bitstreamBufferPtr + lb.bitstreamSizeInBytes);
+        nal = parseAnnexBHevc(out.data(), out.size());
+        api->nvEncUnlockBitstream(session, bitstream);
+        api->nvEncUnmapInputResource(session, mapIn.mappedResource);
+        frameIdx++;
+        return true;
+    }
+
+    void shutdown() {
+        if (api && session) {
+            if (bitstream) { api->nvEncDestroyBitstreamBuffer(session, bitstream); bitstream = nullptr; }
+            if (registered) { api->nvEncUnregisterResource(session, registered); registered = nullptr; }
+            api->nvEncDestroyEncoder(session);
+            session = nullptr;
+        }
+        if (dptr && cu.cuMemFree) { cu.cuMemFree(dptr); dptr = 0; }
+        if (ctx && cu.cuCtxDestroy) { cu.cuCtxDestroy(ctx); ctx = nullptr; }
+        if (nv) { FreeLibrary(nv); nv = nullptr; }
+        api = nullptr;
+    }
+};
+
+// ============================================================================ streaming worker
+static uint64_t g_dbgGrabUs = 0, g_dbgConvUs = 0, g_dbgEncUs = 0, g_dbgSendUs = 0;
+static uint32_t g_dbgFrames = 0;
+static std::vector<int16_t> g_lastCursor = {-1, -1, 0};
+static void cursorSenderThread() {
+    // sends cursor position to tablet at ~60 Hz while streaming
+    while (g_app.running.load()) {
+        if (g_app.streaming.load() && g_app.mode.load() == 0 && g_ctrlSock != INVALID_SOCKET) {
+            POINT pt;
+            if (GetCursorPos(&pt)) {
+                int sx, sy;
+                screenToStream(pt.x, pt.y, sx, sy);
+                bool visible = pt.x >= g_geo.capRect.left && pt.x < g_geo.capRect.right && pt.y >= g_geo.capRect.top && pt.y < g_geo.capRect.bottom && !g_touchDown.load();
+                if (visible) {
+                    // hide native cursor when it is over the expanded Island (Island draws its own highlight)
+                    if (g_app.islandExpanded.load()) {
+                        int l = g_app.islandRect[0].load(), t = g_app.islandRect[1].load(), r = g_app.islandRect[2].load(), b = g_app.islandRect[3].load();
+                        if (sx >= l && sx <= r && sy >= t && sy <= b) visible = false;
+                    }
+                }
+                if (sx != g_lastCursor[0] || sy != g_lastCursor[1] || (int)visible != g_lastCursor[2] || true) {
+                    uint8_t p[8] = {};
+                    putU16(p, (uint16_t)(int16_t)sx);
+                    putU16(p + 2, (uint16_t)(int16_t)sy);
+                    p[4] = visible ? 1 : 0;
+                    p[5] = 0;
+                    sendCtrl(3, p, 8);
+                    g_lastCursor[0] = sx;
+                    g_lastCursor[1] = sy;
+                    g_lastCursor[2] = visible ? 1 : 0;
+                }
+            }
+        }
+        Sleep(16);
+    }
+}
+
+static void streamWorkerThread() {
+    g_app.workerRunning.store(true);
+    setStatus("Streaming capture -> NVENC HEVC -> tablet");
+    Capture cap;
+    if (!cap.init()) {
+        setStatus("DXGI Desktop Duplication init failed", "Check GPU driver / display state");
+        g_app.streaming.store(false);
+        g_app.workerRunning.store(false);
+        return;
+    }
+    g_geo.capW.store(cap.w);
+    g_geo.capH.store(cap.h);
+    {
+        int activeH = (int)((float)kStreamW * cap.h / cap.w + 0.5f);
+        if (activeH > kStreamH) activeH = kStreamH;
+        int barTop = (kStreamH - activeH) / 2;
+        g_geo.activeH.store(activeH);
+        g_geo.barTop.store(barTop);
+        std::lock_guard<std::mutex> lk(g_geo.mu);
+        g_geo.capRect = cap.rect;
+    }
+    Encoder enc;
+    int curBitrate = g_app.bitrateMbps.load();
+    if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)curBitrate)) {
+        setStatus("NVENC init failed", enc.err);
+        g_app.streaming.store(false);
+        g_app.workerRunning.store(false);
+        return;
+    }
+    std::vector<uint8_t> nv12((size_t)kStreamW * kStreamH * 3 / 2);
+    std::vector<uint8_t> bs;
+    std::vector<uint8_t> pkt;
+    pkt.reserve(2 << 20);
+    std::atomic<uint32_t> seq{0};
+    uint64_t frameDurUs = (uint64_t)(1000000.0 / kStreamFps + 0.5);
+    uint64_t nextDeadline = nowUs();
+    bool forceIdr = false;
+    uint64_t caps = 0, encs = 0, sends = 0;
+    uint64_t bytes = 0, lastSecond = nowUs();
+    uint32_t sentFrames = 0;
+    uint32_t capInSec = 0, encInSec = 0, sendInSec = 0;
+    bool resetStats = true;
+
+    while (!g_app.stopWorker.load() && g_app.running.load()) {
+        uint64_t now = nowUs();
+        if (now < nextDeadline) {
+            while (true) {
+                int64_t rem = (int64_t)nextDeadline - (int64_t)nowUs();
+                if (rem <= 0) break;
+                if (rem > 1800) Sleep((DWORD)((rem - 900) / 1000));
+                else if (rem > 250) Sleep(0);
+                else YieldProcessor();
+            }
+        } else if (now > nextDeadline + frameDurUs * 2) {
+            nextDeadline = now;
+        }
+        now = nowUs();
+
+        // bitrate change -> restart encoder session
+        int wantBitrate = g_app.bitrateMbps.load();
+        if (wantBitrate != curBitrate) {
+            enc.shutdown();
+            curBitrate = wantBitrate;
+            if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)curBitrate)) {
+                setStatus("NVENC re-init failed", enc.err);
+                break;
+            }
+            forceIdr = true;
+        }
+
+        // grab latest desktop frame (single non-blocking acquire), reuse last if none
+        uint64_t tG0 = nowUs();
+        bool got = false;
+        if (cap.grab()) { got = true; capInSec++; }
+        uint64_t tG1 = nowUs();
+        if (!cap.hasFrame) {
+            // wait for first frame
+            nextDeadline = now;
+            Sleep(1);
+            continue;
+        }
+
+        uint64_t captureUs = now;
+        int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
+        convertBgraToNv12(cap.bgra.data(), cap.w, cap.h, nv12.data(), kStreamW, kStreamH, activeH, barTop);
+        uint64_t tC1 = nowUs();
+        uint64_t submitUs = tC1;
+        if (g_app.forceIdr.exchange(false)) forceIdr = true;
+        NalSummary nal;
+        if (!enc.encode(nv12.data(), captureUs, frameDurUs, forceIdr, bs, nal)) {
+            setStatus("encode error", enc.err);
+            Sleep(50);
+            continue;
+        }
+        bool key = nal.key || forceIdr;
+        forceIdr = false;
+        encInSec++;
+        if (!nal.config.empty()) enc.configCache = nal.config;
+
+        // packetize: CONFIG before first frame and before keyframes
+        pkt.clear();
+        auto appendHeader = [&](uint32_t s, uint64_t capTs, uint64_t subTs, uint64_t sndTs, uint32_t flags, uint32_t payloadSize) {
+            size_t off = pkt.size();
+            pkt.resize(off + 52);
+            uint8_t* h = pkt.data() + off;
+            memset(h, 0, 52);
+            putU32(h + 0, 0x564D544Cu);
+            putU32(h + 4, s);
+            putU64(h + 8, capTs);
+            putU64(h + 16, subTs);
+            putU64(h + 24, sndTs);
+            putU32(h + 32, flags);
+            h[36] = 1; // HEVC
+            putU16(h + 38, (uint16_t)kStreamW);
+            putU16(h + 40, (uint16_t)kStreamH);
+            putU32(h + 44, (uint32_t)frameDurUs);
+            putU32(h + 48, payloadSize);
+        };
+        if ((seq.load() == 0 || key) && !enc.configCache.empty()) {
+            appendHeader(seq.load(), captureUs, submitUs, nowUs(), 2, (uint32_t)enc.configCache.size());
+            pkt.insert(pkt.end(), enc.configCache.begin(), enc.configCache.end());
+        }
+        uint32_t flags = key ? 1u : 0u;
+        appendHeader(seq.load(), captureUs, submitUs, nowUs(), flags, (uint32_t)bs.size());
+        pkt.insert(pkt.end(), bs.begin(), bs.end());
+        uint64_t tE1 = nowUs();
+        if (!sendAll(g_videoSock, pkt.data(), pkt.size())) {
+            setStatus("video connection lost");
+            break;
+        }
+        uint64_t tS1 = nowUs();
+        if (got) { g_dbgGrabUs += (tG1 - tG0); g_dbgConvUs += (tC1 - tG1); g_dbgEncUs += (tE1 - tC1); g_dbgSendUs += (tS1 - tE1); g_dbgFrames++; }
+        bytes += bs.size();
+        sentFrames++;
+        sendInSec++;
+        seq.fetch_add(1);
+        g_app.inFlight.store(seq.load() > g_app.devPresented.load() ? seq.load() - g_app.devPresented.load() : 0);
+
+        // once-per-second host stats
+        now = nowUs();
+        if (now - lastSecond >= 1000000) {
+            double dt = (double)(now - lastSecond) / 1000000.0;
+            g_app.captureFpsX100.store((uint32_t)(capInSec / dt * 100));
+            g_app.encodeFpsX100.store((uint32_t)(encInSec / dt * 100));
+            g_app.sendFpsX100.store((uint32_t)(sendInSec / dt * 100));
+            g_app.mbpsX100.store((uint32_t)(bytes * 8.0 / 1e6 / dt * 100));
+            bytes = 0; capInSec = encInSec = sendInSec = 0; lastSecond = now;
+            if (g_dbgFrames > 0) {
+                FILE* lf = nullptr;
+                char lp[MAX_PATH];
+                GetTempPathA(MAX_PATH, lp);
+                strcat(lp, "limitless_host_stats.log");
+                lf = fopen(lp, "a");
+                if (lf) {
+                    fprintf(lf, "t=%.1f frames=%d grab=%.2fms conv=%.2fms enc=%.2fms send=%.2fms sentFps=%.1f devFps=%.1f e2e=%.1fms drops=%u\n",
+                            now / 1e6, g_dbgFrames, g_dbgGrabUs / 1000.0 / g_dbgFrames, g_dbgConvUs / 1000.0 / g_dbgFrames,
+                            g_dbgEncUs / 1000.0 / g_dbgFrames, g_dbgSendUs / 1000.0 / g_dbgFrames,
+                            g_app.sendFpsX100.load() / 100.0, g_app.devFpsX100.load() / 100.0, g_app.devE2eAvgUs.load() / 1000.0, g_app.devDropped.load());
+                    fclose(lf);
+                }
+                g_dbgGrabUs = g_dbgConvUs = g_dbgEncUs = g_dbgSendUs = 0; g_dbgFrames = 0;
+            }
+        }
+        nextDeadline += frameDurUs;
+        (void)caps; (void)encs; (void)sends; (void)sentFrames; (void)resetStats;
+    }
+    enc.shutdown();
+    g_app.streaming.store(false);
+    g_app.inFlight.store(0);
+    g_app.devFpsX100.store(0);
+    g_app.workerRunning.store(false);
+    ClipCursor(nullptr);
+    g_app.cursorLocked.store(false);
+    g_touchDown.store(false);
+    PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
+}
+
+// ============================================================================ telemetry
+typedef int(__cdecl* nvmlInit_t)();
+typedef int(__cdecl* nvmlGetHandle_t)(unsigned int, void**);
+typedef int(__cdecl* nvmlGetUtil_t)(void*, void*);
+typedef int(__cdecl* nvmlGetTemp_t)(void*, int, unsigned int*);
+typedef int(__cdecl* nvmlGetClock_t)(void*, int, unsigned int*);
+typedef int(__cdecl* nvmlGetPower_t)(void*, unsigned int*);
+typedef int(__cdecl* nvmlGetMem_t)(void*, void*);
+typedef int(__cdecl* nvmlGetFan_t)(void*, unsigned int*);
+typedef int(__cdecl* nvmlGetName_t)(void*, char*, unsigned int);
+struct Nvml {
+    HMODULE mod = nullptr;
+    bool tried = false, ok = false;
+    void* dev = nullptr;
+    nvmlInit_t init = nullptr;
+    nvmlGetHandle_t getHandle = nullptr;
+    nvmlGetUtil_t getUtil = nullptr;
+    nvmlGetTemp_t getTemp = nullptr;
+    nvmlGetClock_t getClock = nullptr;
+    nvmlGetPower_t getPower = nullptr;
+    nvmlGetMem_t getMem = nullptr;
+    nvmlGetFan_t getFan = nullptr;
+    nvmlGetName_t getName = nullptr;
+    struct Util { unsigned int gpu, memory; };
+    struct Mem { unsigned long long total, free, used; };
+    void load() {
+        if (tried) return;
+        tried = true;
+        mod = LoadLibraryA("nvml.dll");
+        if (!mod) {
+            char path[MAX_PATH] = "C:\\Windows\\System32\\nvml.dll";
+            mod = LoadLibraryA(path);
+        }
+        if (!mod) return;
+        init = (decltype(init))GetProcAddress(mod, "nvmlInit_v2");
+        getHandle = (decltype(getHandle))GetProcAddress(mod, "nvmlDeviceGetHandleByIndex_v2");
+        getUtil = (decltype(getUtil))GetProcAddress(mod, "nvmlDeviceGetUtilizationRates");
+        getTemp = (decltype(getTemp))GetProcAddress(mod, "nvmlDeviceGetTemperature");
+        getClock = (decltype(getClock))GetProcAddress(mod, "nvmlDeviceGetClockInfo");
+        getPower = (decltype(getPower))GetProcAddress(mod, "nvmlDeviceGetPowerUsage");
+        getMem = (decltype(getMem))GetProcAddress(mod, "nvmlDeviceGetMemoryInfo");
+        getFan = (decltype(getFan))GetProcAddress(mod, "nvmlDeviceGetFanSpeed");
+        getName = (decltype(getName))GetProcAddress(mod, "nvmlDeviceGetName");
+        if (!init || !getHandle || !getUtil || !getTemp || !getClock || !getPower || !getMem) return;
+        if (init() != 0) return;
+        if (getHandle(0, &dev) != 0) return;
+        ok = true;
+    }
+} g_nvml;
+
+static std::string jsonEscape(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(c); }
+        else if ((unsigned char)c >= 32) o.push_back(c);
+    }
+    return o;
+}
+
+static std::string foregroundProcessName() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return "";
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid) return "";
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return "";
+    wchar_t buf[MAX_PATH];
+    DWORD sz = MAX_PATH;
+    std::string name;
+    if (QueryFullProcessImageNameW(h, 0, buf, &sz)) {
+        char a[MAX_PATH * 2];
+        WideCharToMultiByte(CP_UTF8, 0, buf, -1, a, sizeof(a), nullptr, nullptr);
+        std::string full = a;
+        size_t p = full.find_last_of("\\/");
+        name = (p == std::string::npos) ? full : full.substr(p + 1);
+    }
+    CloseHandle(h);
+    return name;
+}
+
+static void telemetryThread() {
+    g_nvml.load();
+    ULARGE_INTEGER prevIdle{}, prevKernel{}, prevUser{};
+    GetSystemTimes((FILETIME*)&prevIdle, (FILETIME*)&prevKernel, (FILETIME*)&prevUser);
+    while (g_app.running.load()) {
+        if (g_telSock == INVALID_SOCKET) {
+            Sleep(100);
+            continue;
+        }
+        // CPU
+        ULARGE_INTEGER idle{}, kernel{}, user{};
+        GetSystemTimes((FILETIME*)&idle, (FILETIME*)&kernel, (FILETIME*)&user);
+        double cpu = NAN;
+        uint64_t dIdle = idle.QuadPart - prevIdle.QuadPart;
+        uint64_t dKernel = kernel.QuadPart - prevKernel.QuadPart;
+        uint64_t dUser = user.QuadPart - prevUser.QuadPart;
+        if (dKernel + dUser > 0) cpu = (1.0 - (double)dIdle / (double)(dKernel + dUser)) * 100.0;
+        prevIdle = idle; prevKernel = kernel; prevUser = user;
+        // Memory
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        GlobalMemoryStatusEx(&ms);
+        int ramUsedMb = (int)((ms.ullTotalPhys - ms.ullAvailPhys) / (1024 * 1024));
+        int ramTotalMb = (int)(ms.ullTotalPhys / (1024 * 1024));
+        // Battery
+        SYSTEM_POWER_STATUS sps{};
+        GetSystemPowerStatus(&sps);
+        int battPct = (sps.BatteryLifePercent <= 100) ? sps.BatteryLifePercent : -1;
+        bool ac = sps.ACLineStatus == 1;
+        // Ping
+        double pingMs = NAN;
+        HANDLE icmp = IcmpCreateFile();
+        if (icmp != INVALID_HANDLE_VALUE) {
+            IPAddr addr = inet_addr("1.1.1.1");
+            char reply[256];
+            DWORD r = IcmpSendEcho(icmp, addr, nullptr, 0, nullptr, reply, sizeof(reply), 800);
+            if (r > 0) pingMs = (double)((ICMP_ECHO_REPLY*)reply)->RoundTripTime;
+            IcmpCloseHandle(icmp);
+        }
+        // GPU (NVML)
+        std::string gpuJson = "[]";
+        if (g_nvml.ok) {
+            Nvml::Util util{};
+            unsigned int tempC = 0, clockMhz = 0, powerMw = 0, fan = 0;
+            Nvml::Mem mem{};
+            bool hasU = g_nvml.getUtil(g_nvml.dev, &util) == 0;
+            bool hasT = g_nvml.getTemp(g_nvml.dev, 0, &tempC) == 0;
+            bool hasC = g_nvml.getClock(g_nvml.dev, 0, &clockMhz) == 0;
+            bool hasP = g_nvml.getPower(g_nvml.dev, &powerMw) == 0;
+            bool hasM = g_nvml.getMem(g_nvml.dev, &mem) == 0;
+            bool hasF = g_nvml.getFan && g_nvml.getFan(g_nvml.dev, &fan) == 0;
+
+            std::string gj = "[{";
+            gj += "\"name\":\"NVIDIA RTX 4060 Laptop GPU\"";
+            if (hasU) gj += ",\"util\":" + std::to_string(util.gpu);
+            if (hasT) gj += ",\"tempC\":" + std::to_string(tempC);
+            if (hasC) gj += ",\"clockMhz\":" + std::to_string(clockMhz);
+            if (hasP) { char b[48]; snprintf(b, sizeof(b), ",\"powerW\":%.1f", powerMw / 1000.0); gj += b; }
+            if (hasM) gj += ",\"memUsedMb\":" + std::to_string(mem.used / (1024 * 1024)) + ",\"memTotalMb\":" + std::to_string(mem.total / (1024 * 1024));
+            if (hasF) gj += ",\"fanRpm\":" + std::to_string(fan);
+            gj += "}]";
+            gpuJson = gj;
+        }
+        char buf[2048];
+        uint32_t bitrateMbps = g_app.bitrateMbps.load();
+        std::string app = foregroundProcessName();
+        snprintf(buf, sizeof(buf),
+            "{\"ts\":%llu,\"fps\":{\"game\":null,\"avg\":null,\"low1\":null},"
+            "\"cpu\":{\"util\":%.1f},\"gpu\":%s,"
+            "\"ram\":{\"usedMb\":%d,\"totalMb\":%d},"
+            "\"battery\":{\"percent\":%d,\"ac\":%s},"
+            "\"ping\":{\"host\":\"1.1.1.1\",\"ms\":%.0f},"
+            "\"stream\":{\"bitrateMbps\":%.2f,\"captureFps\":%.2f,\"encodeFps\":%.2f,\"sendFps\":%.2f,\"dropped\":%u,\"latencyMs\":%.2f,\"inFlight\":%u,\"encoder\":\"%s\"},"
+            "\"activeApp\":\"%s\"}",
+            (unsigned long long)nowUs(), std::isnan(cpu) ? -1.0 : cpu, gpuJson.c_str(), ramUsedMb, ramTotalMb,
+            battPct, ac ? "true" : "false", std::isnan(pingMs) ? 0.0 : pingMs,
+            g_app.mbpsX100.load() / 100.0, g_app.captureFpsX100.load() / 100.0, g_app.encodeFpsX100.load() / 100.0, g_app.sendFpsX100.load() / 100.0,
+            g_app.devDropped.load(), g_app.devE2eAvgUs.load() / 1000.0, g_app.inFlight.load(),
+            (g_app.streaming.load() ? "NVENC HEVC" : "idle"), jsonEscape(app).c_str());
+        { static int telCount = 0; if (telCount < 2) { llog(std::string("TEL: ") + buf); telCount++; } }
+        sendTelemetry(buf);
+        Sleep(1000);
+    }
+}
+
+// ============================================================================ connection management (UI thread)
+static void stopStreaming(bool closeSockets) {
+    g_app.stopWorker.store(true);
+    if (g_streamThread.joinable()) g_streamThread.join();
+    g_app.stopWorker.store(false);
+    if (closeSockets) {
+        if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
+    }
+    g_app.streaming.store(false);
+    ClipCursor(nullptr);
+    g_app.cursorLocked.store(false);
+    g_touchDown.store(false);
+    updateIslandHookOnUi();
+}
+
+static void disconnectAll() {
+    g_app.stopWorker.store(true);
+    if (g_streamThread.joinable()) g_streamThread.join();
+    g_app.stopWorker.store(false);
+    g_ctrlStop.store(true);
+    if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
+    if (g_ctrlSock != INVALID_SOCKET) { shutdown(g_ctrlSock, SD_BOTH); closesocket(g_ctrlSock); g_ctrlSock = INVALID_SOCKET; }
+    if (g_telSock != INVALID_SOCKET) { shutdown(g_telSock, SD_BOTH); closesocket(g_telSock); g_telSock = INVALID_SOCKET; }
+    if (g_ctrlThread.joinable()) g_ctrlThread.join();
+    if (g_telThread.joinable()) g_telThread.join();
+    g_app.connected.store(false);
+    g_app.streaming.store(false);
+    g_app.mode.store(0);
+    updateIslandHookOnUi();
+}
+
+static bool startVideoStream() {
+    if (g_app.streaming.load()) return true;
+    if (g_streamThread.joinable()) g_streamThread.join();
+    g_videoSock = connectChannel(kPortVideo, 1, g_app.token.load(), 25);
+    if (g_videoSock == INVALID_SOCKET) {
+        setStatus("Tablet app not reachable", "Video forward failed. Press Launch again.");
+        return false;
+    }
+    g_app.stopWorker.store(false);
+    g_app.streaming.store(true);
+    g_streamThread = std::thread(streamWorkerThread);
+    return true;
+}
+
+
+
+static void doLaunch() {
+    llog("doLaunch begin");
+    disconnectAll();
+    std::string err;
+    if (!verifyTablet(err)) {
+        llog("verifyTablet FAIL: " + err);
+        setStatus("Tablet not ready", err);
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
+    if (!ensureForwards()) {
+        llog("ensureForwards FAIL");
+        setStatus("ADB forward failed", "Could not set up local tunnel ports");
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
+    uint32_t token = ((uint32_t)(GetTickCount() * 2654435761u ^ (uint32_t)nowUs())) & 0x7FFFFFFFu;
+    if (token == 0) token = 1;
+    g_app.token.store(token);
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "shell am start -n dev.limitless.app/.MainActivity --ei token %u", token);
+    std::string out;
+    if (!adb(std::string("-s ") + kSerial + " " + cmd, out)) {
+        llog("am start FAIL: " + trim(out));
+        setStatus("Could not launch tablet app", trim(out));
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
+    setStatus("Connecting to tablet app...");
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    llog("am start ok, connecting control, token=" + std::to_string(token));
+    g_ctrlSock = connectChannel(kPortControl, 2, token, 40);
+    if (g_ctrlSock == INVALID_SOCKET) {
+        llog("control connect FAIL");
+        setStatus("Control channel failed", "App did not open control port (token/app state)");
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
+    g_telSock = connectChannel(kPortTelemetry, 3, token, 20);
+    g_ctrlStop.store(false);
+    g_ctrlThread = std::thread(controlReaderThread);
+    if (g_telSock != INVALID_SOCKET) g_telThread = std::thread(telemetryThread);
+    uint8_t ping[8];
+    putU64(ping, nowUs());
+    sendCtrl(1, ping, 8);
+    // island defaults from host
+    uint8_t ic[16] = {};
+    putU16(ic + 0, 500);  // zone center permille
+    putU16(ic + 2, 340);  // zone width permille
+    putU16(ic + 4, 64);   // zone height px
+    putU16(ic + 6, 250);  // hover ms
+    putU16(ic + 8, 400);  // dismiss ms
+    putU16(ic + 10, 220); // anim ms
+    sendCtrl(6, ic, 16);
+    llog("control connected; telSock=" + std::to_string((long long)g_telSock));
+    g_app.connected.store(true);
+    g_app.mode.store(0);
+    uint8_t modePayload[4] = {0, 0, 0, 0};
+    sendCtrl(2, modePayload, 4);
+    bool vs = startVideoStream();
+    llog(std::string("startVideoStream=") + (vs ? "true" : "false"));
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+// ============================================================================ Direct2D UI
+static ComPtr<ID2D1Factory> g_d2dFactory;
+static ComPtr<IDWriteFactory> g_dwFactory;
+static ComPtr<ID2D1HwndRenderTarget> g_rt;
+static ComPtr<IDWriteTextFormat> g_fmtTitle, g_fmtSub, g_fmtBtn, g_fmtSmall, g_fmtBig, g_fmtMono;
+
+struct UiButton {
+    int id;
+    D2D1_RECT_F rect;
+    std::wstring label;
+    int style; // 0 normal chip, 1 primary, 2 active accent
+};
+
+static std::vector<UiButton> g_buttons;
+static int g_hotButton = -1;
+
+static D2D1_COLOR_F col(UINT32 rgb, float a = 1.0f) {
+    return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
+}
+
+static void createTextFormats() {
+    auto mk = [&](float size, DWRITE_FONT_WEIGHT w, ComPtr<IDWriteTextFormat>& f, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
+        g_dwFactory->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &f);
+        f->SetTextAlignment(align);
+        f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    };
+    mk(38.0f, DWRITE_FONT_WEIGHT_BOLD, g_fmtTitle);
+    mk(14.0f, DWRITE_FONT_WEIGHT_NORMAL, g_fmtSub);
+    mk(15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, g_fmtBtn, DWRITE_TEXT_ALIGNMENT_CENTER);
+    mk(12.5f, DWRITE_FONT_WEIGHT_NORMAL, g_fmtSmall);
+    mk(30.0f, DWRITE_FONT_WEIGHT_BOLD, g_fmtBig);
+    mk(12.5f, DWRITE_FONT_WEIGHT_NORMAL, g_fmtMono);
+}
+
+static void uiBuildButtons(float w) {
+    g_buttons.clear();
+    bool conn = g_app.connected.load();
+    bool streaming = g_app.streaming.load();
+    // primary Launch/Stop button
+    g_buttons.push_back({1, D2D1::RectF(36, 96, 200, 140), streaming ? L"STOP" : L"LAUNCH", 1});
+    // mode pills right-aligned top row
+    const wchar_t* modes[4] = {L"Secondary Display", L"Six Eyes", L"Control Deck", L"Hybrid"};
+    float pw = 148, ph = 40, gap = 8;
+    float x = w - 36 - 4 * pw - 3 * gap;
+    for (int i = 0; i < 4; i++) {
+        bool active = conn && g_app.mode.load() == i;
+        g_buttons.push_back({20 + i, D2D1::RectF(x + i * (pw + gap), 98, x + i * (pw + gap) + pw, 98 + ph), modes[i], active ? 2 : (conn ? 0 : 3)});
+    }
+    // bitrate chips
+    const int rates[5] = {25, 40, 60, 80, 120};
+    for (int i = 0; i < 5; i++) {
+        wchar_t lbl[16];
+        swprintf(lbl, 16, L"%d Mbps", rates[i]);
+        bool active = g_app.bitrateMbps.load() == rates[i];
+        g_buttons.push_back({40 + i, D2D1::RectF(36 + i * 112.0f, 420, 36 + i * 112.0f + 102, 448), lbl, active ? 2 : 0});
+    }
+}
+
+static void uiRender() {
+    if (!g_rt) return;
+    D2D1_SIZE_F sz = g_rt->GetSize();
+    float w = sz.width, h = sz.height;
+    uiBuildButtons(w);
+    g_rt->BeginDraw();
+    g_rt->Clear(col(0x06070C));
+    // subtle background gradient panel
+    ComPtr<ID2D1LinearGradientBrush> bg;
+    D2D1_GRADIENT_STOP stops[2] = {{0.0f, col(0x0D1222)}, {1.0f, col(0x06070C)}};
+    ComPtr<ID2D1GradientStopCollection> gsc;
+    g_rt->CreateGradientStopCollection(stops, 2, &gsc);
+    g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(w, h)), gsc.Get(), &bg);
+    D2D1_RECT_F all = D2D1::RectF(0, 0, w, h);
+    g_rt->FillRectangle(all, bg.Get());
+
+    ComPtr<ID2D1SolidColorBrush> white, dim, accent, green, amber, red, card, border, violet;
+    g_rt->CreateSolidColorBrush(col(0xEEF1FA), &white);
+    g_rt->CreateSolidColorBrush(col(0x8792AD), &dim);
+    g_rt->CreateSolidColorBrush(col(0x5B7CFF), &accent);
+    g_rt->CreateSolidColorBrush(col(0x3DDC97), &green);
+    g_rt->CreateSolidColorBrush(col(0xFFB84D), &amber);
+    g_rt->CreateSolidColorBrush(col(0xFF5C6C), &red);
+    g_rt->CreateSolidColorBrush(col(0x0C101C), &card);
+    g_rt->CreateSolidColorBrush(col(0x1B2438), &border);
+    g_rt->CreateSolidColorBrush(col(0x8F6BFF), &violet);
+
+    auto drawText = [&](const std::wstring& s, const D2D1_RECT_F& r, IDWriteTextFormat* fmt, ID2D1Brush* brush) {
+        g_rt->DrawText(s.c_str(), (UINT32)s.size(), fmt, r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    // header
+    drawText(L"LIMITLESS", D2D1::RectF(36, 26, 420, 76), g_fmtTitle.Get(), white.Get());
+    drawText(L"EXPAND BEYOND THE LIMITS", D2D1::RectF(250, 48, 620, 70), g_fmtSub.Get(), dim.Get());
+
+    // Launch button
+    for (auto& b : g_buttons) {
+        if (b.id != 1) continue;
+        bool hot = g_hotButton == 1;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(b.rect, 22, 22);
+        g_rt->FillRoundedRectangle(rr, g_app.streaming.load() ? red.Get() : accent.Get());
+        if (hot) g_rt->DrawRoundedRectangle(rr, white.Get(), 2.0f);
+        drawText(b.label, b.rect, g_fmtBtn.Get(), white.Get());
+    }
+
+    // status
+    std::string status, error;
+    {
+        std::lock_guard<std::mutex> lk(g_app.statusMu);
+        status = g_app.status;
+        error = g_app.error;
+    }
+    auto widen = [](const std::string& s) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        std::wstring ws(n > 0 ? n - 1 : 0, L'\0');
+        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, ws.data(), n);
+        return ws;
+    };
+    drawText(widen(status), D2D1::RectF(36, 152, w - 36, 178), g_fmtSub.Get(), white.Get());
+    if (!error.empty()) drawText(widen(error), D2D1::RectF(36, 178, w - 36, 202), g_fmtSub.Get(), red.Get());
+
+    // mode chips
+    for (auto& b : g_buttons) {
+        if (b.id < 20 || b.id > 23) continue;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(b.rect, 12, 12);
+        if (b.style == 2) g_rt->FillRoundedRectangle(rr, accent.Get());
+        else if (b.style == 3) g_rt->FillRoundedRectangle(rr, card.Get());
+        else g_rt->FillRoundedRectangle(rr, card.Get());
+        g_rt->DrawRoundedRectangle(rr, b.style == 2 ? accent.Get() : border.Get(), 1.2f);
+        drawText(b.label, b.rect, g_fmtBtn.Get(), (b.style == 3) ? dim.Get() : ((b.style == 2) ? white.Get() : white.Get()));
+    }
+
+    // live stats card
+    D2D1_ROUNDED_RECT statCard = D2D1::RoundedRect(D2D1::RectF(36, 226, w - 36, 404), 16, 16);
+    g_rt->FillRoundedRectangle(statCard, card.Get());
+    g_rt->DrawRoundedRectangle(statCard, border.Get(), 1.2f);
+
+    char l1[256], l2[256], l3[256], l4[256];
+    bool streaming = g_app.streaming.load();
+    double devFps = g_app.devFpsX100.load() / 100.0;
+    double e2e = g_app.devE2eAvgUs.load() / 1000.0;
+    double decMs = g_app.devDecodeAvgUs.load() / 1000.0;
+    snprintf(l1, sizeof(l1), "%s    %d fps target    %d Mbps CBR    HEVC ULTRA_LOW_LATENCY",
+             streaming ? "STREAMING" : (g_app.connected.load() ? "CONNECTED" : "IDLE"),
+             kStreamFps, g_app.bitrateMbps.load());
+    snprintf(l2, sizeof(l2), "HOST  %5.1f fps sent   %5.1f Mbps   in-flight %u",
+             g_app.sendFpsX100.load() / 100.0, g_app.mbpsX100.load() / 100.0, g_app.inFlight.load());
+    snprintf(l3, sizeof(l3), "TABLET %5.1f fps presented   %4.1f ms e2e   %4.1f ms decode   drops %u",
+             devFps, e2e, decMs, g_app.devDropped.load());
+    snprintf(l4, sizeof(l4), "CAPTURE %5.1f fps   ENCODE %5.1f fps", g_app.captureFpsX100.load() / 100.0, g_app.encodeFpsX100.load() / 100.0);
+    drawText(widen(l1), D2D1::RectF(56, 240, w - 56, 266), g_fmtMono.Get(), accent.Get());
+    drawText(widen(l2), D2D1::RectF(56, 274, w - 56, 300), g_fmtMono.Get(), white.Get());
+    drawText(widen(l3), D2D1::RectF(56, 308, w - 56, 334), g_fmtMono.Get(), white.Get());
+    drawText(widen(l4), D2D1::RectF(56, 342, w - 56, 368), g_fmtMono.Get(), dim.Get());
+    drawText(L"Phase 2 prototype: primary display mirrored (1920x1200 letterbox) - extended virtual display arrives with the signed VDD in Phase 3.",
+             D2D1::RectF(56, 378, w - 56, 400), g_fmtSmall.Get(), dim.Get());
+
+    // bitrate row label
+    drawText(L"BITRATE PRESET", D2D1::RectF(36, 448, 300, 472), g_fmtSmall.Get(), dim.Get());
+    drawText(L"Tip: hover the Windows cursor at the top-center of the tablet display (or tap there) to open the Limitless Island.",
+             D2D1::RectF(36, 488, w - 36, 512), g_fmtSmall.Get(), dim.Get());
+    for (auto& b : g_buttons) {
+        if (b.id < 40 || b.id > 44) continue;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(b.rect, 10, 10);
+        g_rt->FillRoundedRectangle(rr, (b.style == 2) ? accent.Get() : card.Get());
+        g_rt->DrawRoundedRectangle(rr, (b.style == 2) ? accent.Get() : border.Get(), 1.2f);
+        drawText(b.label, b.rect, g_fmtBtn.Get(), white.Get());
+    }
+
+    HRESULT hr = g_rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        g_rt.Reset();
+    }
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_SIZE: {
+            if (g_rt && wp != SIZE_MINIMIZED) {
+                g_rt->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
+            }
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            BeginPaint(hwnd, &ps);
+            if (!g_rt) {
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                D2D1_SIZE_U size = D2D1::SizeU(rc.right - rc.left, rc.bottom - rc.top);
+                g_d2dFactory->CreateHwndRenderTarget(D2D1::RenderTargetProperties(), D2D1::HwndRenderTargetProperties(hwnd, size), &g_rt);
+            }
+            uiRender();
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            for (auto& b : g_buttons) {
+                if (x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom) {
+                    int id = b.id;
+                    if (id == 1) {
+                        if (g_app.streaming.load() || g_app.connected.load()) {
+                            disconnectAll();
+                            setStatus("Stopped. Press Launch to reconnect.");
+                        } else {
+                            doLaunch();
+                        }
+                    } else if (id >= 20 && id <= 23) {
+                        int mode = id - 20;
+                        if (g_app.connected.load()) {
+                            uint8_t payload[4] = {(uint8_t)mode, 0, 0, 0};
+                            sendCtrl(2, payload, 4);
+                            int old = g_app.mode.exchange(mode);
+                            if (old != mode) {
+                                if (mode != 0) {
+                                    g_app.stopWorker.store(true);
+                                    if (g_streamThread.joinable()) g_streamThread.join();
+                                    if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
+                                    g_app.streaming.store(false);
+                                    ClipCursor(nullptr);
+                                    g_app.cursorLocked.store(false);
+                                    updateIslandHookOnUi();
+                                } else {
+                                    g_app.mode.store(0);
+                                    startVideoStream();
+                                }
+                            }
+                        }
+                    } else if (id >= 40 && id <= 44) {
+                        const int rates[5] = {25, 40, 60, 80, 120};
+                        g_app.bitrateMbps.store(rates[id - 40]);
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    break;
+                }
+            }
+            return 0;
+        }
+        case WM_APP + 20: { // --autolaunch
+            if (!g_app.connected.load()) doLaunch();
+            return 0;
+        }
+        case WM_APP + 10: // island state changed
+            updateIslandHookOnUi();
+            return 0;
+        case WM_APP + 11: // control disconnected
+            if (g_app.connected.exchange(false)) {
+                if (!g_app.streaming.load()) setStatus("Disconnected from tablet app");
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_APP + 12: // streaming state changed
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_APP + 13: // device requested streaming resume (mode 0)
+            if (!g_app.streaming.load() && g_app.connected.load()) {
+                startVideoStream();
+            }
+            return 0;
+        case WM_TIMER: {
+            static bool once = false;
+            if (wp == 1) {
+                if (g_ctrlSock != INVALID_SOCKET && g_app.connected.load()) {
+                    uint8_t ping[8];
+                    putU64(ping, nowUs());
+                    sendCtrl(1, ping, 8);
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            (void)once;
+            return 0;
+        }
+        case WM_DESTROY:
+            g_app.running.store(false);
+            disconnectAll();
+            KillTimer(hwnd, 1);
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    g_inst = inst;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    timeBeginPeriod(1);
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    findAdb();
+
+    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&g_d2dFactory));
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)g_dwFactory.GetAddressOf());
+    createTextFormats();
+
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"LimitlessWindow";
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    RegisterClassExW(&wc);
+    RECT wr = {0, 0, 860, 540};
+    AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
+    g_hwnd = CreateWindowExW(0, L"LimitlessWindow", L"Limitless", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                             CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, inst, nullptr);
+    ShowWindow(g_hwnd, show);
+    UpdateWindow(g_hwnd);
+    SetTimer(g_hwnd, 1, 500, nullptr);
+    if (wcsstr(GetCommandLineW(), L"--autolaunch")) PostMessageW(g_hwnd, WM_APP + 20, 0, 0);
+
+    std::thread([]() { cursorSenderThread(); }).detach();
+
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    g_app.running.store(false);
+    timeEndPeriod(1);
+    WSACleanup();
+    return 0;
+}
