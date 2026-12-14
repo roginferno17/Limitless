@@ -11,6 +11,7 @@ Limitless itself is the original work of this project. It uses/integrates the fo
 | PresentMon (Intel) | github.com/GameTechDev/PresentMon | MIT | ETW-based FPS/frametime telemetry (helper/service where elevation is required) |
 | Android platform-tools (`adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`) | developer.android.com/tools/releases/platform-tools | Apache-2.0 | Device management / tunnel (system copy at `C:\Users\Vishu\platform-tools` used) |
 | AndroidX / Kotlin stdlib | Maven Central / Google Maven | Apache-2.0 | Android app runtime libraries |
+| Geist and Geist Mono typefaces (Vercel) | github.com/vercel/geist-font | SIL Open Font License 1.1 | Bundled UI typefaces (unmodified TTF weights) in `android/app/src/main/assets/fonts` and `windows/assets/fonts` |
 | LibreHardwareMonitor (optional, opt-in only) | github.com/LibreHardwareMonitor/LibreHardwareMonitor | MPL-2.0 | Optional sensor fallback; NOT used by default (kernel driver blocklist/HVCI concerns) |
 | scrcpy (reference) | github.com/Genymobile/scrcpy | Apache-2.0 | Architecture/input-protocol reference only — no code copied |
 | Moonlight / Sunshine (reference) | github.com/moonlight-stream, github.com/LizardByte/Sunshine | GPL-3.0 | Architecture reference only — no code copied/linked |

@@ -12,6 +12,7 @@
 #include <dxgi1_2.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <powrprof.h>
@@ -31,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -44,6 +46,7 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -1488,20 +1491,26 @@ static void telemetryThread() {
         char buf[2048];
         uint32_t bitrateMbps = g_app.bitrateMbps.load();
         std::string app = foregroundProcessName();
+        bool live = g_app.streaming.load();
+        double sMbps = live ? g_app.mbpsX100.load() / 100.0 : 0.0;
+        double sCap = live ? g_app.captureFpsX100.load() / 100.0 : 0.0;
+        double sEnc = live ? g_app.encodeFpsX100.load() / 100.0 : 0.0;
+        double sSend = live ? g_app.sendFpsX100.load() / 100.0 : 0.0;
+        uint32_t sDrop = live ? g_app.devDropped.load() : 0;
+        double sLat = live ? g_app.devE2eAvgUs.load() / 1000.0 : 0.0;
+        uint32_t sInFlight = live ? g_app.inFlight.load() : 0;
         snprintf(buf, sizeof(buf),
             "{\"ts\":%llu,\"fps\":{\"game\":null,\"avg\":null,\"low1\":null},"
             "\"cpu\":{\"util\":%.1f},\"gpu\":%s,"
             "\"ram\":{\"usedMb\":%d,\"totalMb\":%d},"
             "\"battery\":{\"percent\":%d,\"ac\":%s},"
             "\"ping\":{\"host\":\"1.1.1.1\",\"ms\":%.0f},"
-            "\"stream\":{\"bitrateMbps\":%.2f,\"captureFps\":%.2f,\"encodeFps\":%.2f,\"sendFps\":%.2f,\"dropped\":%u,\"latencyMs\":%.2f,\"inFlight\":%u,\"encoder\":\"%s\"},"
+            "\"stream\":{\"live\":%s,\"bitrateMbps\":%.2f,\"captureFps\":%.2f,\"encodeFps\":%.2f,\"sendFps\":%.2f,\"dropped\":%u,\"latencyMs\":%.2f,\"inFlight\":%u,\"encoder\":\"%s\"},"
             "\"activeApp\":\"%s\"}",
             (unsigned long long)nowUs(), std::isnan(cpu) ? -1.0 : cpu, gpuJson.c_str(), ramUsedMb, ramTotalMb,
             battPct, ac ? "true" : "false", std::isnan(pingMs) ? 0.0 : pingMs,
-            g_app.mbpsX100.load() / 100.0, g_app.captureFpsX100.load() / 100.0, g_app.encodeFpsX100.load() / 100.0, g_app.sendFpsX100.load() / 100.0,
-            g_app.devDropped.load(), g_app.devE2eAvgUs.load() / 1000.0, g_app.inFlight.load(),
-            (g_app.streaming.load() ? "NVENC HEVC" : "idle"), jsonEscape(app).c_str());
-        { static int telCount = 0; if (telCount < 2) { llog(std::string("TEL: ") + buf); telCount++; } }
+            live ? "true" : "false", sMbps, sCap, sEnc, sSend, sDrop, sLat, sInFlight,
+            live ? "NVENC HEVC" : "idle", jsonEscape(app).c_str());
         sendTelemetry(buf);
         Sleep(1000);
     }
@@ -1619,16 +1628,21 @@ static void doLaunch() {
 }
 
 // ============================================================================ Direct2D UI
+// Art direction: "Obsidian Instrument" - near-black ink, warm paper white, one signal orange,
+// machined double-bezel panels, bundled Geist / Geist Mono type.
 static ComPtr<ID2D1Factory> g_d2dFactory;
 static ComPtr<IDWriteFactory> g_dwFactory;
 static ComPtr<ID2D1HwndRenderTarget> g_rt;
-static ComPtr<IDWriteTextFormat> g_fmtTitle, g_fmtSub, g_fmtBtn, g_fmtSmall, g_fmtBig, g_fmtMono;
+static ComPtr<IDWriteTextFormat> g_fmtBrand, g_fmtTitle, g_fmtNum, g_fmtVal, g_fmtBtn;
+static ComPtr<IDWriteTextFormat> g_fmtMono, g_fmtMonoMed, g_fmtMonoRight, g_fmtTab, g_fmtOpt, g_fmtHint, g_fmtHintR;
+static bool g_geistLoaded = false;
 
 struct UiButton {
     int id;
     D2D1_RECT_F rect;
     std::wstring label;
-    int style; // 0 normal chip, 1 primary, 2 active accent
+    int style; // 0 normal, 1 primary, 2 active accent, 3 disabled
+    bool enabled;
 };
 
 static std::vector<UiButton> g_buttons;
@@ -1638,41 +1652,66 @@ static D2D1_COLOR_F col(UINT32 rgb, float a = 1.0f) {
     return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
 }
 
+static std::wstring widenStr(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring ws(n > 0 ? n - 1 : 0, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, ws.data(), n);
+    return ws;
+}
+
+static void loadUiFonts() {
+    wchar_t exePath[MAX_PATH];
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    wchar_t* slash = wcsrchr(exePath, L'\\');
+    if (slash) *(slash + 1) = 0;
+    const wchar_t* files[] = {L"Geist-Regular.ttf", L"Geist-Medium.ttf", L"Geist-SemiBold.ttf", L"Geist-Bold.ttf", L"GeistMono-Regular.ttf", L"GeistMono-Medium.ttf"};
+    for (auto f : files) {
+        std::wstring p = std::wstring(exePath) + L"fonts\\" + f;
+        if (AddFontResourceExW(p.c_str(), FR_PRIVATE, nullptr) > 0) g_geistLoaded = true;
+    }
+}
+
 static void createTextFormats() {
-    auto mk = [&](float size, DWRITE_FONT_WEIGHT w, ComPtr<IDWriteTextFormat>& f, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
-        g_dwFactory->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &f);
+    const wchar_t* sans = g_geistLoaded ? L"Geist" : L"Segoe UI";
+    const wchar_t* mono = g_geistLoaded ? L"Geist Mono" : L"Consolas";
+    auto mk = [&](const wchar_t* fam, float size, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT align, ComPtr<IDWriteTextFormat>& f) {
+        g_dwFactory->CreateTextFormat(fam, nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &f);
         f->SetTextAlignment(align);
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     };
-    mk(38.0f, DWRITE_FONT_WEIGHT_BOLD, g_fmtTitle);
-    mk(14.0f, DWRITE_FONT_WEIGHT_NORMAL, g_fmtSub);
-    mk(15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, g_fmtBtn, DWRITE_TEXT_ALIGNMENT_CENTER);
-    mk(12.5f, DWRITE_FONT_WEIGHT_NORMAL, g_fmtSmall);
-    mk(30.0f, DWRITE_FONT_WEIGHT_BOLD, g_fmtBig);
-    mk(12.5f, DWRITE_FONT_WEIGHT_NORMAL, g_fmtMono);
+    mk(sans, 25.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtBrand);
+    mk(sans, 28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtTitle);
+    mk(sans, 58.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtNum);
+    mk(sans, 20.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtVal);
+    mk(sans, 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtBtn);
+    mk(mono, 10.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtMono);
+    mk(mono, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtMonoMed);
+    mk(mono, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, g_fmtMonoRight);
+    mk(mono, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtTab);
+    mk(mono, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, g_fmtOpt);
+    mk(mono, 9.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtHint);
+    mk(mono, 9.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, g_fmtHintR);
 }
 
 static void uiBuildButtons(float w) {
     g_buttons.clear();
     bool conn = g_app.connected.load();
-    bool streaming = g_app.streaming.load();
-    // primary Launch/Stop button
-    g_buttons.push_back({1, D2D1::RectF(36, 96, 200, 140), streaming ? L"STOP" : L"LAUNCH", 1});
-    // mode pills right-aligned top row
-    const wchar_t* modes[4] = {L"Secondary Display", L"Six Eyes", L"Control Deck", L"Hybrid"};
-    float pw = 148, ph = 40, gap = 8;
-    float x = w - 36 - 4 * pw - 3 * gap;
+    const wchar_t* primaryLabel = g_app.streaming.load() ? L"STOP STREAM" : L"LAUNCH";
+    g_buttons.push_back({1, D2D1::RectF(w - 40 - 208, 104, w - 40, 160), primaryLabel, 1, true});
+    const wchar_t* modes[4] = {L"SECONDARY", L"SIX EYES", L"DECK", L"HYBRID"};
     for (int i = 0; i < 4; i++) {
         bool active = conn && g_app.mode.load() == i;
-        g_buttons.push_back({20 + i, D2D1::RectF(x + i * (pw + gap), 98, x + i * (pw + gap) + pw, 98 + ph), modes[i], active ? 2 : (conn ? 0 : 3)});
+        float x = 40.0f + i * 168.0f;
+        g_buttons.push_back({20 + i, D2D1::RectF(x, 206, x + 168, 256), modes[i], active ? 2 : (conn ? 0 : 3), conn});
     }
-    // bitrate chips
     const int rates[5] = {25, 40, 60, 80, 120};
+    const float optX0 = w - 40 - 26 - 456;
     for (int i = 0; i < 5; i++) {
-        wchar_t lbl[16];
-        swprintf(lbl, 16, L"%d Mbps", rates[i]);
         bool active = g_app.bitrateMbps.load() == rates[i];
-        g_buttons.push_back({40 + i, D2D1::RectF(36 + i * 112.0f, 420, 36 + i * 112.0f + 102, 448), lbl, active ? 2 : 0});
+        wchar_t lbl[8];
+        swprintf(lbl, 8, L"%d", rates[i]);
+        g_buttons.push_back({40 + i, D2D1::RectF(optX0 + i * 92.0f, 580, optX0 + i * 92.0f + 88, 620), lbl, active ? 2 : 0, true});
     }
 }
 
@@ -1682,112 +1721,291 @@ static void uiRender() {
     float w = sz.width, h = sz.height;
     uiBuildButtons(w);
     g_rt->BeginDraw();
-    g_rt->Clear(col(0x06070C));
-    // subtle background gradient panel
-    ComPtr<ID2D1LinearGradientBrush> bg;
-    D2D1_GRADIENT_STOP stops[2] = {{0.0f, col(0x0D1222)}, {1.0f, col(0x06070C)}};
-    ComPtr<ID2D1GradientStopCollection> gsc;
-    g_rt->CreateGradientStopCollection(stops, 2, &gsc);
-    g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(w, h)), gsc.Get(), &bg);
-    D2D1_RECT_F all = D2D1::RectF(0, 0, w, h);
-    g_rt->FillRectangle(all, bg.Get());
+    g_rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    g_rt->Clear(col(0x070708));
 
-    ComPtr<ID2D1SolidColorBrush> white, dim, accent, green, amber, red, card, border, violet;
-    g_rt->CreateSolidColorBrush(col(0xEEF1FA), &white);
-    g_rt->CreateSolidColorBrush(col(0x8792AD), &dim);
-    g_rt->CreateSolidColorBrush(col(0x5B7CFF), &accent);
-    g_rt->CreateSolidColorBrush(col(0x3DDC97), &green);
-    g_rt->CreateSolidColorBrush(col(0xFFB84D), &amber);
-    g_rt->CreateSolidColorBrush(col(0xFF5C6C), &red);
-    g_rt->CreateSolidColorBrush(col(0x0C101C), &card);
-    g_rt->CreateSolidColorBrush(col(0x1B2438), &border);
-    g_rt->CreateSolidColorBrush(col(0x8F6BFF), &violet);
-
-    auto drawText = [&](const std::wstring& s, const D2D1_RECT_F& r, IDWriteTextFormat* fmt, ID2D1Brush* brush) {
-        g_rt->DrawText(s.c_str(), (UINT32)s.size(), fmt, r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    auto solid = [&](UINT32 rgb, float a = 1.0f) {
+        ComPtr<ID2D1SolidColorBrush> b;
+        g_rt->CreateSolidColorBrush(col(rgb, a), &b);
+        return b;
     };
-    // header
-    drawText(L"LIMITLESS", D2D1::RectF(36, 26, 420, 76), g_fmtTitle.Get(), white.Get());
-    drawText(L"EXPAND BEYOND THE LIMITS", D2D1::RectF(250, 48, 620, 70), g_fmtSub.Get(), dim.Get());
+    ComPtr<ID2D1SolidColorBrush> bText = solid(0xF2EFE9), bDim = solid(0x8E8B84), bFaint = solid(0x56544E);
+    ComPtr<ID2D1SolidColorBrush> bAccent = solid(0xFF4D1F), bError = solid(0xFF6B5A), bShell = solid(0x111112);
+    ComPtr<ID2D1SolidColorBrush> bCore = solid(0x0B0B0C), bCoreHover = solid(0x161618), bLine = solid(0x1D1D1F);
+    ComPtr<ID2D1SolidColorBrush> bLineSoft = solid(0x161618), bHi = solid(0xFFFFFF, 0.07f), bBlack = solid(0x0A0A0B);
 
-    // Launch button
-    for (auto& b : g_buttons) {
-        if (b.id != 1) continue;
-        bool hot = g_hotButton == 1;
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(b.rect, 22, 22);
-        g_rt->FillRoundedRectangle(rr, g_app.streaming.load() ? red.Get() : accent.Get());
-        if (hot) g_rt->DrawRoundedRectangle(rr, white.Get(), 2.0f);
-        drawText(b.label, b.rect, g_fmtBtn.Get(), white.Get());
+    // warm signal glow, top-left
+    {
+        D2D1_GRADIENT_STOP stops[2] = {{0.0f, col(0xFF4D1F, 0.075f)}, {1.0f, col(0xFF4D1F, 0.0f)}};
+        ComPtr<ID2D1GradientStopCollection> gsc;
+        g_rt->CreateGradientStopCollection(stops, 2, &gsc);
+        ComPtr<ID2D1RadialGradientBrush> glow;
+        if (SUCCEEDED(g_rt->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(w * 0.11f, -40.0f), D2D1::Point2F(0, 0), 620.0f, 420.0f), gsc.Get(), &glow))) {
+            g_rt->FillRectangle(D2D1::RectF(0, 0, w, h), glow.Get());
+        }
     }
 
-    // status
+    auto drawText = [&](const std::wstring& s, const D2D1_RECT_F& r, IDWriteTextFormat* fmt, ID2D1Brush* br) {
+        g_rt->DrawText(s.c_str(), (UINT32)s.size(), fmt, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    auto measureW = [&](const std::wstring& s, IDWriteTextFormat* fmt) -> float {
+        ComPtr<IDWriteTextLayout> layout;
+        if (FAILED(g_dwFactory->CreateTextLayout(s.c_str(), (UINT32)s.size(), fmt, 2000.0f, 120.0f, &layout)) || !layout) return 0.0f;
+        DWRITE_TEXT_METRICS tm{};
+        layout->GetMetrics(&tm);
+        return tm.widthIncludingTrailingWhitespace;
+    };
+    auto fillRR = [&](const D2D1_RECT_F& r, float rad, ID2D1Brush* br) {
+        g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
+    };
+    auto strokeRR = [&](const D2D1_RECT_F& r, float rad, ID2D1Brush* br, float sw) {
+        g_rt->DrawRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br, sw);
+    };
+    auto hline = [&](float x0, float x1, float y, ID2D1Brush* br, float sw = 1.0f) {
+        g_rt->DrawLine(D2D1::Point2F(x0, y), D2D1::Point2F(x1, y), br, sw);
+    };
+    auto vline = [&](float x, float y0, float y1, ID2D1Brush* br, float sw = 1.0f) {
+        g_rt->DrawLine(D2D1::Point2F(x, y0), D2D1::Point2F(x, y1), br, sw);
+    };
+    auto panel = [&](const D2D1_RECT_F& r, float rad) {
+        fillRR(r, rad, bShell.Get());
+        strokeRR(r, rad, bLine.Get(), 1.0f);
+        D2D1_RECT_F ir = {r.left + 3, r.top + 3, r.right - 3, r.bottom - 3};
+        fillRR(ir, rad - 3, bCore.Get());
+        hline(ir.left + 18, ir.right - 18, ir.top + 1.0f, bHi.Get(), 1.0f);
+    };
+    auto mark = [&](float x, float y, float size, ID2D1Brush* br, float sw) {
+        float a = size * 0.42f;
+        g_rt->DrawLine(D2D1::Point2F(x + a, y), D2D1::Point2F(x, y), br, sw);
+        g_rt->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x, y + a), br, sw);
+        g_rt->DrawLine(D2D1::Point2F(x + size - a, y + size), D2D1::Point2F(x + size, y + size), br, sw);
+        g_rt->DrawLine(D2D1::Point2F(x + size, y + size), D2D1::Point2F(x + size, y + size - a), br, sw);
+    };
+
+    const float m = 40.0f;
+    bool conn = g_app.connected.load();
+    bool streaming = g_app.streaming.load();
+
+    // ---------------------------------------------------------------- header
+    mark(m, 41.0f, 18.0f, bAccent.Get(), 2.4f);
+    drawText(L"LIMITLESS", D2D1::RectF(m + 30, 30, m + 280, 70), g_fmtBrand.Get(), bText.Get());
+    float brandW = measureW(L"LIMITLESS", g_fmtBrand.Get());
+    float divX = m + 30 + brandW + 22;
+    vline(divX, 40, 66, bLine.Get());
+    drawText(L"HOST CONSOLE", D2D1::RectF(divX + 16, 40, divX + 260, 66), g_fmtMonoMed.Get(), bDim.Get());
+
+    const wchar_t* linkLbl = streaming ? L"LIVE" : (conn ? L"CONNECTED" : L"STANDBY");
+    float linkW = measureW(linkLbl, g_fmtMonoRight.Get());
+    drawText(linkLbl, D2D1::RectF(w - m - linkW - 6, 40, w - m, 66), g_fmtMonoRight.Get(), streaming ? bText.Get() : (conn ? bText.Get() : bDim.Get()));
+    g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w - m - linkW - 18, 53.0f), 4.5f, 4.5f), streaming ? bAccent.Get() : (conn ? bText.Get() : bFaint.Get()));
+    hline(m, w - m, 86, bLine.Get());
+
+    // ---------------------------------------------------------------- session block
+    drawText(L"SESSION", D2D1::RectF(m, 100, 320, 118), g_fmtMono.Get(), bDim.Get());
     std::string status, error;
     {
         std::lock_guard<std::mutex> lk(g_app.statusMu);
         status = g_app.status;
         error = g_app.error;
     }
-    auto widen = [](const std::string& s) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-        std::wstring ws(n > 0 ? n - 1 : 0, L'\0');
-        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, ws.data(), n);
-        return ws;
-    };
-    drawText(widen(status), D2D1::RectF(36, 152, w - 36, 178), g_fmtSub.Get(), white.Get());
-    if (!error.empty()) drawText(widen(error), D2D1::RectF(36, 178, w - 36, 202), g_fmtSub.Get(), red.Get());
+    const wchar_t* stateTitle = streaming ? L"Live on tablet" : (conn ? L"Connected" : L"Ready");
+    drawText(stateTitle, D2D1::RectF(m, 118, w - 300, 160), g_fmtTitle.Get(), bText.Get());
+    drawText(widenStr(status), D2D1::RectF(m, 160, w - 290, 178), g_fmtMono.Get(), bDim.Get());
+    if (!error.empty()) drawText(widenStr(error), D2D1::RectF(m, 178, w - 290, 196), g_fmtMono.Get(), bError.Get());
 
-    // mode chips
+    // primary CTA (pill with button-in-button trailing circle)
     for (auto& b : g_buttons) {
-        if (b.id < 20 || b.id > 23) continue;
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(b.rect, 12, 12);
-        if (b.style == 2) g_rt->FillRoundedRectangle(rr, accent.Get());
-        else if (b.style == 3) g_rt->FillRoundedRectangle(rr, card.Get());
-        else g_rt->FillRoundedRectangle(rr, card.Get());
-        g_rt->DrawRoundedRectangle(rr, b.style == 2 ? accent.Get() : border.Get(), 1.2f);
-        drawText(b.label, b.rect, g_fmtBtn.Get(), (b.style == 3) ? dim.Get() : ((b.style == 2) ? white.Get() : white.Get()));
+        if (b.id == 1) {
+            bool hot = g_hotButton == 1;
+            D2D1_RECT_F r = b.rect;
+            D2D1_POINT_2F cc = D2D1::Point2F(r.right - 28, (r.top + r.bottom) / 2);
+            if (!streaming) {
+                if (hot) {
+                    ComPtr<ID2D1SolidColorBrush> hb = solid(0xFF5F33);
+                    fillRR(r, 28, hb.Get());
+                } else {
+                    fillRR(r, 28, bAccent.Get());
+                }
+                drawText(L"LAUNCH", D2D1::RectF(r.left + 26, r.top, r.right - 60, r.bottom), g_fmtBtn.Get(), bBlack.Get());
+                ComPtr<ID2D1SolidColorBrush> cb = solid(0x0A0A0B, hot ? 0.26f : 0.14f);
+                g_rt->FillEllipse(D2D1::Ellipse(cc, 18, 18), cb.Get());
+                ComPtr<ID2D1SolidColorBrush> ib = solid(0x0A0A0B);
+                g_rt->DrawLine(D2D1::Point2F(cc.x - 5, cc.y + 5), D2D1::Point2F(cc.x + 5, cc.y - 5), ib.Get(), 2.0f);
+                g_rt->DrawLine(D2D1::Point2F(cc.x - 3, cc.y - 5), D2D1::Point2F(cc.x + 5, cc.y - 5), ib.Get(), 2.0f);
+                g_rt->DrawLine(D2D1::Point2F(cc.x + 5, cc.y - 5), D2D1::Point2F(cc.x + 5, cc.y + 3), ib.Get(), 2.0f);
+            } else {
+                fillRR(r, 28, hot ? bCoreHover.Get() : bShell.Get());
+                strokeRR(r, 28, bLine.Get(), 1.2f);
+                drawText(L"STOP STREAM", D2D1::RectF(r.left + 26, r.top, r.right - 60, r.bottom), g_fmtBtn.Get(), bText.Get());
+                g_rt->FillEllipse(D2D1::Ellipse(cc, 18, 18), bAccent.Get());
+                ComPtr<ID2D1SolidColorBrush> ib = solid(0x0A0A0B);
+                fillRR(D2D1::RectF(cc.x - 4.5f, cc.y - 4.5f, cc.x + 4.5f, cc.y + 4.5f), 1.4f, ib.Get());
+            }
+        }
     }
 
-    // live stats card
-    D2D1_ROUNDED_RECT statCard = D2D1::RoundedRect(D2D1::RectF(36, 226, w - 36, 404), 16, 16);
-    g_rt->FillRoundedRectangle(statCard, card.Get());
-    g_rt->DrawRoundedRectangle(statCard, border.Get(), 1.2f);
+    // mode rail
+    const wchar_t* modeIdx[4] = {L"01", L"02", L"03", L"04"};
+    const wchar_t* modeLbl[4] = {L"SECONDARY", L"SIX EYES", L"DECK", L"HYBRID"};
+    for (int i = 0; i < 4; i++) {
+        float x = m + i * 168.0f;
+        bool active = conn && g_app.mode.load() == i;
+        bool hot = conn && g_hotButton == (20 + i);
+        drawText(modeIdx[i], D2D1::RectF(x, 212, x + 30, 240), g_fmtMonoMed.Get(), active ? bAccent.Get() : bFaint.Get());
+        ID2D1Brush* lblBrush = active ? bText.Get() : (hot ? bText.Get() : (conn ? bDim.Get() : bFaint.Get()));
+        drawText(modeLbl[i], D2D1::RectF(x + 30, 212, x + 168, 240), g_fmtTab.Get(), lblBrush);
+        if (active) {
+            float lw = measureW(modeLbl[i], g_fmtTab.Get());
+            g_rt->DrawLine(D2D1::Point2F(x + 30, 246), D2D1::Point2F(x + 30 + lw, 246), bAccent.Get(), 2.4f);
+        }
+    }
+    hline(m, w - m, 258, bLine.Get());
 
-    char l1[256], l2[256], l3[256], l4[256];
-    bool streaming = g_app.streaming.load();
+    // ---------------------------------------------------------------- live stats panel
+    D2D1_RECT_F hero = D2D1::RectF(m, 278, w - m, 550);
+    panel(hero, 24);
+    float px = m + 30, pr = w - m - 30;
+    float pt = 278 + 28;
+
+    double sent = g_app.sendFpsX100.load() / 100.0;
+    double mbps = g_app.mbpsX100.load() / 100.0;
     double devFps = g_app.devFpsX100.load() / 100.0;
     double e2e = g_app.devE2eAvgUs.load() / 1000.0;
-    double decMs = g_app.devDecodeAvgUs.load() / 1000.0;
-    snprintf(l1, sizeof(l1), "%s    %d fps target    %d Mbps CBR    HEVC ULTRA_LOW_LATENCY",
-             streaming ? "STREAMING" : (g_app.connected.load() ? "CONNECTED" : "IDLE"),
-             kStreamFps, g_app.bitrateMbps.load());
-    snprintf(l2, sizeof(l2), "HOST  %5.1f fps sent   %5.1f Mbps   in-flight %u",
-             g_app.sendFpsX100.load() / 100.0, g_app.mbpsX100.load() / 100.0, g_app.inFlight.load());
-    snprintf(l3, sizeof(l3), "TABLET %5.1f fps presented   %4.1f ms e2e   %4.1f ms decode   drops %u",
-             devFps, e2e, decMs, g_app.devDropped.load());
-    snprintf(l4, sizeof(l4), "CAPTURE %5.1f fps   ENCODE %5.1f fps", g_app.captureFpsX100.load() / 100.0, g_app.encodeFpsX100.load() / 100.0);
-    drawText(widen(l1), D2D1::RectF(56, 240, w - 56, 266), g_fmtMono.Get(), accent.Get());
-    drawText(widen(l2), D2D1::RectF(56, 274, w - 56, 300), g_fmtMono.Get(), white.Get());
-    drawText(widen(l3), D2D1::RectF(56, 308, w - 56, 334), g_fmtMono.Get(), white.Get());
-    drawText(widen(l4), D2D1::RectF(56, 342, w - 56, 368), g_fmtMono.Get(), dim.Get());
-    drawText(L"Phase 2 prototype: primary display mirrored (1920x1200 letterbox) - extended virtual display arrives with the signed VDD in Phase 3.",
-             D2D1::RectF(56, 378, w - 56, 400), g_fmtSmall.Get(), dim.Get());
+    double dec = g_app.devDecodeAvgUs.load() / 1000.0;
+    double capFps = g_app.captureFpsX100.load() / 100.0;
+    double encFps = g_app.encodeFpsX100.load() / 100.0;
+    bool haveFps = streaming && devFps > 0.5;
 
-    // bitrate row label
-    drawText(L"BITRATE PRESET", D2D1::RectF(36, 448, 300, 472), g_fmtSmall.Get(), dim.Get());
-    drawText(L"Tip: hover the Windows cursor at the top-center of the tablet display (or tap there) to open the Limitless Island.",
-             D2D1::RectF(36, 488, w - 36, 512), g_fmtSmall.Get(), dim.Get());
+    g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px + 5, pt + 10), 4.0f, 4.0f), haveFps ? bAccent.Get() : bFaint.Get());
+    drawText(L"TABLET PRESENTED", D2D1::RectF(px + 16, pt, px + 260, pt + 20), g_fmtMono.Get(), bDim.Get());
+    wchar_t num[32];
+    if (haveFps) swprintf(num, 32, L"%.1f", devFps); else swprintf(num, 32, L"--");
+    drawText(num, D2D1::RectF(px, pt + 18, px + 260, pt + 96), g_fmtNum.Get(), haveFps ? bText.Get() : bFaint.Get());
+    float numW = measureW(num, g_fmtNum.Get());
+    drawText(L"FPS", D2D1::RectF(px + numW + 10, pt + 66, px + numW + 64, pt + 94), g_fmtMonoMed.Get(), bDim.Get());
+    wchar_t sub[96];
+    if (streaming) swprintf(sub, 96, L"TARGET %d FPS   /   DROPPED %u", kStreamFps, g_app.devDropped.load());
+    else wcscpy(sub, L"WAITING FOR STREAM");
+    drawText(sub, D2D1::RectF(px, pt + 112, px + 300, pt + 132), g_fmtMono.Get(), bDim.Get());
+
+    vline(378, 302, 438, bLineSoft.Get());
+
+    wchar_t v1[48], v2[48], v3[48], v4[48], v5[48], v6[48];
+    if (sent > 0.05) swprintf(v1, 48, L"%.1f fps", sent); else wcscpy(v1, L"--");
+    if (e2e > 0.05) swprintf(v2, 48, L"%.1f ms", e2e); else wcscpy(v2, L"--");
+    if (mbps > 0.05) swprintf(v3, 48, L"%.1f Mbps", mbps); else wcscpy(v3, L"--");
+    if (dec > 0.05) swprintf(v4, 48, L"%.1f ms", dec); else wcscpy(v4, L"--");
+    swprintf(v5, 48, L"%u", g_app.devDropped.load());
+    if (capFps > 0.05 || encFps > 0.05) swprintf(v6, 48, L"%.1f / %.1f", capFps, encFps); else wcscpy(v6, L"--");
+    const wchar_t* cellLbl[6] = {L"SENT", L"LATENCY", L"BITRATE", L"DECODE", L"DROPS", L"CAPTURE / ENCODE"};
+    const wchar_t* cellVal[6] = {v1, v2, v3, v4, v5, v6};
+    const float cellsX = 402.0f;
+    const float colW = (pr - cellsX) / 3.0f;
+    for (int i = 0; i < 6; i++) {
+        int c = i % 3, r = i / 3;
+        float cx = cellsX + c * colW;
+        float ly = pt + r * 64 + 2;
+        drawText(cellLbl[i], D2D1::RectF(cx, ly, cx + colW - 10, ly + 18), g_fmtMono.Get(), bDim.Get());
+        bool isNa = wcscmp(cellVal[i], L"--") == 0;
+        drawText(cellVal[i], D2D1::RectF(cx, ly + 16, cx + colW - 8, ly + 52), g_fmtVal.Get(), isNa ? bFaint.Get() : bText.Get());
+    }
+
+    // fps sparkline strip
+    hline(px, pr, 452, bLineSoft.Get());
+    static std::vector<float> fpsHist;
+    static uint64_t lastHistMs = 0;
+    uint64_t nowMs = GetTickCount64();
+    if (!streaming) {
+        if (!fpsHist.empty()) fpsHist.clear();
+        lastHistMs = nowMs;
+    } else if (nowMs - lastHistMs >= 400) {
+        lastHistMs = nowMs;
+        double sample = devFps > 0.5 ? devFps : sent;
+        fpsHist.push_back((float)sample);
+        if (fpsHist.size() > 150) fpsHist.erase(fpsHist.begin());
+    }
+    float sy0 = 460.0f, sy1 = 532.0f;
+    if (fpsHist.size() >= 2) {
+        float mn = fpsHist[0], mx = fpsHist[0];
+        for (float v : fpsHist) { if (v < mn) mn = v; if (v > mx) mx = v; }
+        if (mx - mn < 8.0f) { float c0 = (mx + mn) * 0.5f; mn = c0 - 4.0f; mx = c0 + 4.0f; }
+        else { float pad = (mx - mn) * 0.14f; mn -= pad; mx += pad; }
+        int n = (int)fpsHist.size();
+        auto X = [&](int i) { return px + (pr - px) * i / (float)(n - 1); };
+        auto Y = [&](float v) { return sy1 - (v - mn) / (mx - mn) * (sy1 - sy0); };
+
+        ComPtr<ID2D1PathGeometry> area;
+        if (SUCCEEDED(g_d2dFactory->CreatePathGeometry(&area))) {
+            ComPtr<ID2D1GeometrySink> sk;
+            if (SUCCEEDED(area->Open(&sk))) {
+                sk->BeginFigure(D2D1::Point2F(X(0), sy1), D2D1_FIGURE_BEGIN_FILLED);
+                for (int i = 0; i < n; i++) sk->AddLine(D2D1::Point2F(X(i), Y(fpsHist[i])));
+                sk->AddLine(D2D1::Point2F(X(n - 1), sy1));
+                sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sk->Close();
+                D2D1_GRADIENT_STOP gs[2] = {{0.0f, col(0xFF4D1F, 0.24f)}, {1.0f, col(0xFF4D1F, 0.0f)}};
+                ComPtr<ID2D1GradientStopCollection> gsc2;
+                g_rt->CreateGradientStopCollection(gs, 2, &gsc2);
+                ComPtr<ID2D1LinearGradientBrush> lb;
+                g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, sy0), D2D1::Point2F(0, sy1)), gsc2.Get(), &lb);
+                g_rt->FillGeometry(area.Get(), lb.Get());
+            }
+        }
+        ComPtr<ID2D1PathGeometry> lineGeo;
+        if (SUCCEEDED(g_d2dFactory->CreatePathGeometry(&lineGeo))) {
+            ComPtr<ID2D1GeometrySink> sk;
+            if (SUCCEEDED(lineGeo->Open(&sk))) {
+                sk->BeginFigure(D2D1::Point2F(X(0), Y(fpsHist[0])), D2D1_FIGURE_BEGIN_HOLLOW);
+                for (int i = 1; i < n; i++) sk->AddLine(D2D1::Point2F(X(i), Y(fpsHist[i])));
+                sk->EndFigure(D2D1_FIGURE_END_OPEN);
+                sk->Close();
+                g_rt->DrawGeometry(lineGeo.Get(), bAccent.Get(), 1.8f);
+            }
+        }
+        g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(X(n - 1), Y(fpsHist[n - 1])), 3.4f, 3.4f), bText.Get());
+    } else {
+        drawText(L"FPS HISTORY - START A STREAM TO SAMPLE", D2D1::RectF(px, 472, pr, 512), g_fmtMono.Get(), bFaint.Get());
+    }
+
+    // ---------------------------------------------------------------- bitrate preset row
+    D2D1_RECT_F br = D2D1::RectF(m, 566, w - m, 638);
+    panel(br, 20);
+    drawText(L"BITRATE PRESET", D2D1::RectF(m + 28, 576, m + 200, 628), g_fmtMonoMed.Get(), bDim.Get());
+    float bpW = measureW(L"BITRATE PRESET", g_fmtMonoMed.Get());
+    drawText(L"CBR / HEVC ULL", D2D1::RectF(m + 28 + bpW + 18, 576, m + 380, 628), g_fmtMono.Get(), bFaint.Get());
+    const int rates[5] = {25, 40, 60, 80, 120};
+    const float optX0 = w - 40 - 26 - 456;
+    drawText(L"Mbps", D2D1::RectF(optX0 - 62, 576, optX0 - 12, 628), g_fmtMonoRight.Get(), bDim.Get());
     for (auto& b : g_buttons) {
         if (b.id < 40 || b.id > 44) continue;
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(b.rect, 10, 10);
-        g_rt->FillRoundedRectangle(rr, (b.style == 2) ? accent.Get() : card.Get());
-        g_rt->DrawRoundedRectangle(rr, (b.style == 2) ? accent.Get() : border.Get(), 1.2f);
-        drawText(b.label, b.rect, g_fmtBtn.Get(), white.Get());
+        bool active = g_app.bitrateMbps.load() == rates[b.id - 40];
+        bool hot = g_hotButton == b.id;
+        if (active) {
+            fillRR(b.rect, 20, bText.Get());
+        } else if (hot) {
+            fillRR(b.rect, 20, bCoreHover.Get());
+            strokeRR(b.rect, 20, bLine.Get(), 1.0f);
+        }
+        drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bBlack.Get() : (hot ? bText.Get() : bDim.Get()));
     }
+
+    // ---------------------------------------------------------------- footer hint
+    drawText(L"HOVER THE CURSOR AT THE TOP-CENTER OF THE TABLET - OR TAP THERE - TO OPEN LIMITLESS ISLAND",
+             D2D1::RectF(m, 648, w - 290, 674), g_fmtHint.Get(), bFaint.Get());
+    drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 648, w - m, 674), g_fmtHintR.Get(), bFaint.Get());
 
     HRESULT hr = g_rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
         g_rt.Reset();
     }
+}
+
+static int uiHitButton(float x, float y) {
+    for (auto& b : g_buttons) {
+        if (!b.enabled) continue;
+        if (x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom) return b.id;
+    }
+    return -1;
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1796,6 +2014,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_rt && wp != SIZE_MINIMIZED) {
                 g_rt->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
             }
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         case WM_PAINT: {
@@ -1805,16 +2024,41 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RECT rc;
                 GetClientRect(hwnd, &rc);
                 D2D1_SIZE_U size = D2D1::SizeU(rc.right - rc.left, rc.bottom - rc.top);
-                g_d2dFactory->CreateHwndRenderTarget(D2D1::RenderTargetProperties(), D2D1::HwndRenderTargetProperties(hwnd, size), &g_rt);
+                g_d2dFactory->CreateHwndRenderTarget(D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f), D2D1::HwndRenderTargetProperties(hwnd, size), &g_rt);
             }
             uiRender();
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_MOUSEMOVE: {
+            int hot = uiHitButton((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp));
+            if (hot != g_hotButton) {
+                g_hotButton = hot;
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_hotButton != -1) {
+                g_hotButton = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                SetCursor(LoadCursor(nullptr, g_hotButton >= 0 ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
         case WM_LBUTTONDOWN: {
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             for (auto& b : g_buttons) {
-                if (x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom) {
+                if (b.enabled && x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom) {
                     int id = b.id;
                     if (id == 1) {
                         if (g_app.streaming.load() || g_app.connected.load()) {
@@ -1907,6 +2151,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSAStartup(MAKEWORD(2, 2), &wsa);
     findAdb();
 
+    loadUiFonts();
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&g_d2dFactory));
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)g_dwFactory.GetAddressOf());
     createTextFormats();
@@ -1918,10 +2163,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"LimitlessWindow";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassExW(&wc);
-    RECT wr = {0, 0, 860, 540};
+    RECT wr = {0, 0, 940, 680};
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     g_hwnd = CreateWindowExW(0, L"LimitlessWindow", L"Limitless", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                              CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, inst, nullptr);
+    {
+        BOOL darkMode = TRUE;
+        DwmSetWindowAttribute(g_hwnd, 20, &darkMode, sizeof(darkMode));
+        COLORREF captionCol = RGB(7, 7, 8);
+        COLORREF textCol = RGB(242, 239, 233);
+        COLORREF borderCol = RGB(29, 29, 31);
+        DwmSetWindowAttribute(g_hwnd, 35, &captionCol, sizeof(captionCol));
+        DwmSetWindowAttribute(g_hwnd, 36, &textCol, sizeof(textCol));
+        DwmSetWindowAttribute(g_hwnd, 34, &borderCol, sizeof(borderCol));
+    }
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     SetTimer(g_hwnd, 1, 500, nullptr);

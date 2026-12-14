@@ -1,7 +1,6 @@
 package dev.limitless.app
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.RectF
@@ -20,8 +19,10 @@ import dev.limitless.app.net.ControlChannel
 import dev.limitless.app.net.ControlListener
 import dev.limitless.app.net.TelemetryChannel
 import dev.limitless.app.net.VideoServer
+import dev.limitless.app.ui.ConfirmOverlay
 import dev.limitless.app.ui.CursorView
 import dev.limitless.app.ui.DashboardView
+import dev.limitless.app.ui.Fonts
 import dev.limitless.app.ui.IslandView
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -31,6 +32,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
     private lateinit var dashboard: DashboardView
     private lateinit var cursorView: CursorView
     private lateinit var island: IslandView
+    private lateinit var confirmOverlay: ConfirmOverlay
     private var control: ControlChannel? = null
     private var telemetry: TelemetryChannel? = null
     private var video: VideoServer? = null
@@ -38,6 +40,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Fonts.init(this)
         val token = intent?.getIntExtra("token", 0) ?: 0
         AppState.token = token
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -58,6 +61,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         island.listener = this
         island.modeProvider = { AppState.mode }
         root.addView(island, FrameLayout.LayoutParams(-1, -1))
+        confirmOverlay = ConfirmOverlay(this)
+        root.addView(confirmOverlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         hideSystemBars()
         startChannels(token)
@@ -205,12 +210,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
 
     override fun onDeck(label: String, op: String, argsJson: String, destructive: Boolean) {
         if (destructive) {
-            AlertDialog.Builder(this)
-                .setTitle("$label?")
-                .setMessage("This will $label the PC. Continue?")
-                .setPositiveButton("Yes") { _, _ -> sendDeck(label, op, argsJson) }
-                .setNegativeButton("Cancel", null)
-                .show()
+            confirmOverlay.ask(
+                "$label the PC?",
+                "Sent to the host over the ADB control channel."
+            ) { ok -> if (ok) sendDeck(label, op, argsJson) }
         } else {
             sendDeck(label, op, argsJson)
         }

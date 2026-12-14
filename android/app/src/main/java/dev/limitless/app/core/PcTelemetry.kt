@@ -34,7 +34,8 @@ data class PcTelemetry(
     val streamDrops: Int?,
     val inFlight: Int?,
     val encoder: String?,
-    val activeApp: String?
+    val activeApp: String?,
+    val streamLive: Boolean = false
 )
 
 object PcTelemetryStore {
@@ -86,6 +87,7 @@ object PcTelemetryStore {
                     )
                 }
             }
+            val live = stream?.optBoolean("live", false) ?: false
             latest = PcTelemetry(
                 gameFps = fps?.num("game"), avgFps = fps?.num("avg"), low1Fps = fps?.num("low1"),
                 cpuUtil = cpu?.num("util"), cpuTempC = cpu?.int("tempC"), cpuClockMhz = cpu?.int("clockMhz"),
@@ -93,11 +95,16 @@ object PcTelemetryStore {
                 ramUsedMb = ram?.int("usedMb"), ramTotalMb = ram?.int("totalMb"),
                 laptopBattery = bat?.int("percent"), laptopAc = bat?.bool("ac"),
                 pingMs = ping?.num("ms"),
-                bitrateMbps = stream?.num("bitrateMbps"), captureFps = stream?.num("captureFps"),
-                encodeFps = stream?.num("encodeFps"), sendFps = stream?.num("sendFps"),
-                streamLatencyMs = stream?.num("latencyMs"), streamDrops = stream?.int("dropped"),
-                inFlight = stream?.int("inFlight"), encoder = stream?.str("encoder"),
-                activeApp = o.str("activeApp")
+                bitrateMbps = if (live) stream?.num("bitrateMbps") else null,
+                captureFps = if (live) stream?.num("captureFps") else null,
+                encodeFps = if (live) stream?.num("encodeFps") else null,
+                sendFps = if (live) stream?.num("sendFps") else null,
+                streamLatencyMs = if (live) stream?.num("latencyMs") else null,
+                streamDrops = if (live) stream?.int("dropped") else null,
+                inFlight = if (live) stream?.int("inFlight") else null,
+                encoder = if (live) stream?.str("encoder") else null,
+                activeApp = o.str("activeApp"),
+                streamLive = live
             )
             lastUpdateMs = System.currentTimeMillis()
         } catch (_: Throwable) {

@@ -5,6 +5,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 ## Phase 0 — Prep & docs `[x]`
 - [x] Repo, git, docs set, protocol spec v1
 - [x] Environment verified; device guard policy; approvals recorded
+- [x] Design system overhaul ("Obsidian Instrument"): shared `Theme.kt` palette + Geist/Geist Mono type + machined panels, 19 custom vector icons, redesigned Direct2D host window, Six Eyes / Control Deck / Hybrid dashboards, Island, cursor HUD, branded confirm sheet (verified on device 2026-12-15)
 
 ## Phase 1 — 120 fps decoder + USB proof `[~]`
 - [x] Android app skeleton + protocol v1 video/control/telemetry

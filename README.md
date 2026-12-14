@@ -6,8 +6,9 @@ A wired 120 Hz secondary display, native Six Eyes gaming telemetry dashboard, Co
 Xiaomi Pad 5 (Snapdragon 860) driven by an ASUS TUF F15 (i7-12700H + RTX 4060) over USB 2.0 / ADB.
 
 - **Windows host**: C++20, Win32, Direct2D/DirectWrite UI, D3D11 capture + NVENC/Quick Sync HEVC encode.
-- **Android app**: Kotlin, custom Views + AGSL glass UI, MediaCodec hardware decode to SurfaceView at 120 Hz.
+- **Android app**: Kotlin, zero-dependency custom Views + hardware-accelerated Canvas UI, MediaCodec hardware decode to SurfaceView at 120 Hz.
 - **Virtual display**: release-signed IddCx Virtual Display Driver (MIT) — genuine Windows extended display.
+- **Design**: "Obsidian Instrument" — near-black warm ink, paper white, one signal orange, bundled Geist + Geist Mono type, custom line icons, machined double-bezel panels.
 - **Transport**: `adb forward` loopback tunnels (video 44001, control 44002, telemetry 44003), protocol in `protocol/protocol.md`.
 
 Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `PROGRESS.md`, `SECURITY.md`,
@@ -15,7 +16,7 @@ Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `
 
 ## Status
 
-Phase 0 complete. Phase 1 (120 fps decoder + USB proof) in progress. See `PIPELINE.md` / `PROGRESS.md`.
+Feature MVP is live: 120 Hz HEVC desktop streaming to the tablet (~119–120 fps presented, 0 drops), Six Eyes telemetry, Control Deck RPCs, Hybrid mode, Limitless Island and native cursor overlay. Virtual Display Driver installation is pending the Windows Security confirmation prompt. See `PIPELINE.md` / `PROGRESS.md`.
 
 ## Quick build
 

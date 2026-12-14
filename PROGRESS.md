@@ -39,3 +39,46 @@
 2. **VDD install** (above) + switch capture from primary output to VDD monitor + native 16:10 no letterbox; arrangement persistence; Adaptive Power Sync (AC/battery 120↔60).
 3. Decoder path optimisation for 2560×1600@120; QSV encoder; PresentMon ETW Game FPS (helper/elevation, approved); CPU temp/ASUS ACPI profile+fan; mic mute; macros + editable Deck layouts/profiles; hotkeys; cursor lock auto-game mode; pen input; Island pin/settings UI; startup timing benchmarks.
 4. Remove debug instrumentation later (host `llog`/stats log to `%TEMP%`, Android `LimitlessIsland` logs are harmless).
+
+
+## 2026-12-15 ? Session 3 (UI redesign: "Obsidian Instrument")
+
+The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blue borders, violet pills, rainbow accent bars, Roboto everywhere). Replaced with a single deliberate visual language across both apps:
+- **Palette**: near-black ink `#070708` with faint warm signal glow + analog grain, warm paper text `#F2EFE9`, muted `#8E8B84` / `#56544E`, one signal orange `#FF4D1F`, hairlines `#1D1D1F`.
+- **Type**: bundled **Geist** (Regular/Medium/SemiBold/Bold) and **Geist Mono** (Regular/Medium) TTF assets ? no system Roboto. Small labels get a 1.16x optical boost for the 11-inch 2560x1600 panel.
+- **Surfaces**: machined double-bezel panels (lighter outer shell, recessed core, 1 px top inner highlight); no generic 1 px gray borders, no drop shadows, no pill-soup.
+- **Icons**: 19 custom 24-grid line icons drawn in Canvas (`Icons.kt`) ? no Material/Lucide/FontAwesome, no emoji.
+
+### Windows host (`Limitless.exe`, Direct2D/DirectWrite, `windows/src/app/limitless.cpp`)
+- New 940x680 window with private Geist font loading (`AddFontResourceExW` from `fonts/` next to exe, copied by CMake POST_BUILD), render target pinned to 96 DPI so layout is pixel-identical at 125 % display scaling.
+- DWM dark caption/caption color/text color/border attributes on Win32.
+- Header: bracket mark + LIMITLESS wordmark + separator + HOST CONSOLE; right-aligned live dot + LIVE/CONNECTED/STANDBY.
+- Session block: SESSION eyebrow, state title ("Live on tablet" / "Connected" / "Ready"), status line + error line; primary pill CTA with **button-in-button trailing circle** (LAUNCH arrow / STOP STREAM square).
+- Text mode rail with index numbers and orange underline; disabled state when disconnected.
+- Stats panel: giant TABLET PRESENTED FPS readout, six metrics (SENT, LATENCY, BITRATE, DECODE, DROPS, CAPTURE / ENCODE), live 400 ms-sampled FPS sparkline with orange gradient area and end-point dot, honest "--" when idle.
+- Bitrate preset row: segmented control 25/40/60/80/120 (active pill paper-white), Mbps label, hover states + hand cursor (`WM_MOUSEMOVE`/`WM_MOUSELEAVE`/`WM_SETCURSOR`).
+- Telemetry JSON now includes `stream.live`; stream counters are zeroed when not streaming.
+
+### Android app (native Canvas, zero dependencies)
+- `ui/Theme.kt`: `Fonts` loader, `Palette`, `Art` primitives (background glow + deterministic grain, text/measure/fit, double-bezel `panel`, hairlines, bracket `mark`, color mix).
+- `ui/Icons.kt`: 19 custom line icons (pulse, viewfinder, folder, play, spotify waves, chat, crosshair, windows, gauge, leaf, moon, power, transport, speaker/mute, close).
+- `DashboardView.kt` rewrite:
+  - **Six Eyes**: asymmetric bento ? hero panel (dynamic GAME FPS when PresentMon arrives, otherwise STREAM FPS with target/fps history chart, fill gradient, 120-target dashed line), GAME FPS panel (honest N/A + PresentMon offline note), ACTIVE WINDOW/encoder/mode panel, GPU panel (huge util % + meter + temp/power/VRAM), SYSTEM ledger (CPU util/temp, memory with meters), LINK ledger (latency/bitrate/ping/drops), PIPELINE strip (CAPTURE ? ENCODE ? SEND ? PRESENT with target bars) and footer link/brand rail.
+  - **Control Deck**: `01 LAUNCH` 6 large keys (Task Manager, Screenshot, Explorer, YouTube, Spotify, Discord), `02 MEDIA & AUDIO` console (prev / white primary play-pause / next + volume ? / + / mute round keys), `03 SYSTEM` 6-row whitelisted RPC list (Cursor Lock, Move Window, High Performance, Power Saver, Sleep, Shutdown with confirm-required hint), HOST live panel, LAST ACTION result strip.
+  - **Hybrid**: compact Six Eyes hero + snapshot grid (GPU util/temp, CPU util, latency, bitrate, tablet power) on the left; QUICK DECK 2x2 keys (Screenshot, Task Manager, Explorer, Cursor Lock) + SYSTEM list + result strip on the right.
+  - Press feedback: Choreographer-smoothed press scale/color on every key/tab, hit-tested via recorded rects.
+  - Stream metrics show N/A when host `stream.live` is false (no stale decoder numbers); when host telemetry is absent nothing is fabricated.
+- `IslandView.kt` rewrite: liquid-glass pill (mark + LIMITLESS + dot) morphs with easeOutBack overshoot into a 46 %-wide panel: header (brand + live status e.g. "LIVE 119.2 FPS 25.6 MS 80% CHG"), mode text rail (01 DISPLAY / 02 SIX EYES / 03 DECK / 04 HYBRID, orange underline), icon quick actions (Vol ?, Vol +, Mic Mute, Cursor Lock, Disconnect). Hover zone / touch activation / 9 s touch auto-collapse logic preserved.
+- `CursorView.kt`: refined arrow + quiet bottom-left glass HUD pill ("119.2 FPS 26.0 MS 0 DROP" with orange dot) instead of raw text line.
+- `ConfirmOverlay.kt`: branded in-app confirmation sheet (scrim, double-bezel sheet, orange CONFIRM / ghost CANCEL, fade+scale animation) replacing stock AlertDialog for Sleep/Shutdown.
+- Small-label optical boost keeps 14?20 px micro labels legible on the tablet.
+
+### Verified on device (2026-12-15, after redesign)
+- Host streaming desktop mirror: 116?120 fps sent, tablet ~119.8 fps presented, 0 drops, E2E 15?41 ms; HUD and cursor visible.
+- Island: tap zone expands glass panel over live video; status line live; tapping SIX EYES switches.
+- Six Eyes live telemetry: GPU util 5 % / 51 ?C / 20 W / 1.5 of 8.0 GB, CPU 29 %, RAM 12.9/15.6 GB, ping 65 ms, active window OpenCode.exe, tablet 80 % charging; stream fields N/A (stream paused) as intended.
+- Control Deck: live host panel (OpenCode.exe, 80 % CHARGING, LIVE); Screenshot RPC -> `Limitless_20261215_045446.png` created in `Pictures\Limitless`; result strip shows saved path; Sleep/Shutdown open branded confirm sheet.
+- Hybrid: live snapshot (5 % / 51 ?C / 17 % / 80 % CHG) + quick deck list.
+- Return to Display resumes streaming (~117 fps, 0 drops).
+- Host window captured cleanly with Geist fonts, sparkline, 120 fps target and all metrics; DWM dark caption.
+- Note: a pending **Windows Security** driver-install dialog ("MikeTheTech Display adapters", SignPath Foundation) from the earlier VDD attempt remains on the desktop; needs the user's Install / Don't Install click (approved VDD, SignPath-signed).

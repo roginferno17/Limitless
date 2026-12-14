@@ -7,7 +7,6 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
-import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -16,11 +15,13 @@ import android.view.MotionEvent
 import android.view.View
 import dev.limitless.app.core.AppState
 import dev.limitless.app.core.PcTelemetryStore
+import java.util.Locale
 import kotlin.math.min
+import kotlin.math.pow
 
 /**
- * Limitless Island — invisible until the Windows cursor hovers in the top-center activation zone
- * (or the user taps the zone / triggers a hotkey). Liquid-glass pill morphs into the expanded panel.
+ * Limitless Island - invisible until the Windows cursor hovers in the top-center activation zone
+ * (or the user taps the zone / triggers a hotkey). A liquid-glass pill morphs into the command panel.
  * Rendered natively on Android above everything else (never part of the video stream).
  */
 class IslandView(context: Context) : View(context) {
@@ -57,37 +58,32 @@ class IslandView(context: Context) : View(context) {
         if (state == St.EXPANDED && !pinned) collapseNow()
     }
 
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2.5f }
-    private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2f; color = 0x22FFFFFF }
-    private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFB9C7FF.toInt(); textSize = 34f
-        typeface = Typeface.create("sans-serif", Typeface.BOLD); letterSpacing = 0.16f
-    }
-    private val statusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF93A0BE.toInt(); textSize = 25f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); textAlign = Paint.Align.RIGHT
-    }
-    private val tabTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 28f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); textAlign = Paint.Align.CENTER
-    }
-    private val chipTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 25f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); textAlign = Paint.Align.CENTER
-    }
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    private val modeTabs = arrayOf("Secondary Display", "Six Eyes", "Control Deck", "Hybrid")
-    private val chips = arrayOf("Vol -", "Vol +", "Mic Mute", "Cursor Lock", "Disconnect")
     private class Hit(val kind: Int, val value: String, val rect: RectF)
-    private var hits = ArrayList<Hit>()
+
+    private val hits = ArrayList<Hit>()
     private var downHit: Hit? = null
+
+    private val modeTabs = arrayOf("DISPLAY", "SIX EYES", "DECK", "HYBRID")
+    private class Quick(val label: String, val icon: Int, val action: String, val danger: Boolean = false)
+    private val quicks = listOf(
+        Quick("VOL -", Icons.VOL_DOWN, "vol_down"),
+        Quick("VOL +", Icons.VOL_UP, "vol_up"),
+        Quick("MIC MUTE", Icons.MUTE, "mic_mute"),
+        Quick("CURSOR LOCK", Icons.CURSOR_LOCK, "cursor_lock"),
+        Quick("DISCONNECT", Icons.CLOSE, "disconnect", true)
+    )
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.5f }
+    private val innerHiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.2f }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     fun panelFinal(): RectF {
         val w = width.toFloat()
-        val pw = w * 0.52f
-        val ph = 336f
+        val pw = w * 0.46f
+        val ph = 316f
         val left = (w - pw) / 2f
-        return RectF(left, 26f, left + pw, 26f + ph)
+        return RectF(left, 22f, left + pw, 22f + ph)
     }
 
     private fun zoneRect(): RectF {
@@ -96,25 +92,27 @@ class IslandView(context: Context) : View(context) {
         return RectF((w - zw) / 2f, 0f, (w + zw) / 2f, 150f)
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        hits = ArrayList()
+    private fun buildHits() {
+        hits.clear()
+        if (width == 0) return
         val p = panelFinal()
         val mx = 44f
-        val tabY = p.top + 104f
-        val tabH = 66f
-        val tw = (p.width() - 2 * mx - 3 * 14f) / 4f
+        val inner = p.width() - 2 * mx
+        val colW = inner / 4f
         for (i in 0 until 4) {
-            val l = p.left + mx + i * (tw + 14f)
-            hits.add(Hit(0, i.toString(), RectF(l, tabY, l + tw, tabY + tabH)))
+            val l = p.left + mx + i * colW
+            hits.add(Hit(0, i.toString(), RectF(l, p.top + 94f, l + colW, p.top + 176f)))
         }
-        val chipY = p.top + 196f
-        val chipH = 60f
-        val cw = (p.width() - 2 * mx - 4 * 12f) / 5f
-        for (i in chips.indices) {
-            val l = p.left + mx + i * (cw + 12f)
-            hits.add(Hit(1, i.toString(), RectF(l, chipY, l + cw, chipY + chipH)))
+        val cw = inner / 5f
+        for (i in quicks.indices) {
+            val l = p.left + mx + i * cw
+            hits.add(Hit(1, i.toString(), RectF(l, p.top + 190f, l + cw, p.top + 300f)))
         }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        buildHits()
     }
 
     fun isOpen(): Boolean = state == St.EXPANDED
@@ -124,7 +122,6 @@ class IslandView(context: Context) : View(context) {
     }
 
     fun expandNow() {
-        android.util.Log.i("LimitlessIsland", "expandNow state=$state w=$width")
         handler.removeCallbacks(hoverRunnable)
         handler.removeCallbacks(dismissRunnable)
         dismissPending = false
@@ -160,7 +157,15 @@ class IslandView(context: Context) : View(context) {
     private val frameCb: Choreographer.FrameCallback = Choreographer.FrameCallback { tNs ->
         if (!animating) return@FrameCallback
         val t = ((tNs / 1_000_000L - animStartMs).toFloat() / animMs.coerceAtLeast(60)).coerceIn(0f, 1f)
-        val e = 1f - (1f - t) * (1f - t) * (1f - t)
+        val growing = animTo > animFrom
+        val e = if (growing) {
+            // easeOutBack: slight liquid overshoot when opening
+            val c1 = 0.85f
+            val x = t - 1f
+            1f + (c1 + 1f) * x * x * x + c1 * x * x
+        } else {
+            t * t * (3f - 2f * t)
+        }
         expand = animFrom + (animTo - animFrom) * e
         if (t < 1f) {
             Choreographer.getInstance().postFrameCallback(frameCb)
@@ -208,11 +213,15 @@ class IslandView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val x = event.x
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) android.util.Log.i("LimitlessIsland", "touch DOWN at $x,${event.y} state=$state zone=${zoneRect()} w=$width h=$height")
         val y = event.y
         if (state == St.HIDDEN || state == St.COLLAPSING) {
             if (event.actionMasked == MotionEvent.ACTION_DOWN && zoneRect().contains(x, y)) {
-                if (state == St.HIDDEN) { touchMode = true; expandNow(); handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                if (state == St.HIDDEN) {
+                    touchMode = true
+                    expandNow()
+                    handler.removeCallbacks(autoCollapse)
+                    handler.postDelayed(autoCollapse, 9000)
+                }
                 return true
             }
             return false
@@ -233,6 +242,7 @@ class IslandView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_CANCEL -> {
                 downHit = null
+                invalidate()
                 true
             }
             else -> true
@@ -262,93 +272,142 @@ class IslandView(context: Context) : View(context) {
     private fun hitTest(x: Float, y: Float): Hit? = hits.firstOrNull { it.rect.contains(x, y) }
 
     private fun activate(h: Hit) {
-        android.util.Log.i("LimitlessIsland", "activate kind=${h.kind} value=${h.value}")
         if (h.kind == 0) {
             listener?.onIslandMode(h.value.toInt())
         } else {
-            when (h.value) {
-                "0" -> listener?.onIslandQuick("vol_down")
-                "1" -> listener?.onIslandQuick("vol_up")
-                "2" -> listener?.onIslandQuick("mic_mute")
-                "3" -> listener?.onIslandQuick("cursor_lock")
-                "4" -> listener?.onIslandQuick("disconnect")
-            }
+            quicks.getOrNull(h.value.toInt())?.let { listener?.onIslandQuick(it.action) }
         }
         collapseNow()
     }
 
+    // ------------------------------------------------------------------ rendering
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width == 0) return
         val t = expand
         if (t <= 0.001f) return
+        val w = width.toFloat()
         val p = panelFinal()
-        val curW = 300f + (p.width() - 300f) * t
-        val curH = 44f + (p.height() - 44f) * t
-        val left = (width - curW) / 2f
-        val top = 26f
-        val radius = min(curH / 2f, 58f)
-        val bgAlpha = (255 * min(1f, t * 1.6f)).toInt()
+        val pillW = 276f
+        val pillH = 46f
+        val top = p.top
+        val curW = pillW + (p.width() - pillW) * t
+        val curH = pillH + (p.height() - pillH) * t
+        val left = (w - curW) / 2f
+        val radius = min(curH / 2f, 23f + 23f * t.coerceIn(0f, 1f))
+        val bgAlpha = (255 * min(1f, t * 2.2f)).toInt()
+
         bgPaint.shader = LinearGradient(
-            left, top, left + curW * 0.4f, top + curH,
-            intArrayOf(Color.argb(bgAlpha, 20, 26, 44), Color.argb(bgAlpha, 9, 11, 20), Color.argb(bgAlpha, 15, 13, 30)),
+            left, top, left, top + curH,
+            intArrayOf(Color.argb(bgAlpha, 23, 23, 25), Color.argb(bgAlpha, 11, 11, 12), Color.argb(bgAlpha, 8, 8, 9)),
             floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
         )
         canvas.drawRoundRect(left, top, left + curW, top + curH, radius, radius, bgPaint)
-        borderPaint.color = Color.argb((210 * t).toInt(), 92, 116, 220)
-        canvas.drawRoundRect(left + 1.25f, top + 1.25f, left + curW - 1.25f, top + curH - 1.25f, radius, radius, borderPaint)
-        highlightPaint.alpha = (70 * t).toInt()
-        canvas.drawRoundRect(left + 4f, top + 4f, left + curW - 4f, top + curH - 4f, radius - 2f, radius - 2f, highlightPaint)
+        borderPaint.color = Color.argb((120 * min(1f, t * 2f)).toInt(), 242, 239, 233)
+        canvas.drawRoundRect(left + 0.8f, top + 0.8f, left + curW - 0.8f, top + curH - 0.8f, radius, radius, borderPaint)
+        innerHiPaint.color = Color.argb((36 * t).toInt(), 255, 255, 255)
+        canvas.drawRoundRect(left + 4.5f, top + 4.5f, left + curW - 4.5f, top + curH - 4.5f, (radius - 4f).coerceAtLeast(2f), (radius - 4f).coerceAtLeast(2f), innerHiPaint)
 
-        val ca = ((t - 0.50f) / 0.50f).coerceIn(0f, 1f)
+        // collapsed pill identity
+        val pillA = (1f - t / 0.42f).coerceIn(0f, 1f)
+        if (pillA > 0.01f) {
+            canvas.save()
+            canvas.scale(1f, 1f)
+            val cx = w / 2f
+            val cy = top + pillH / 2f
+            val markCol = withAlpha(Palette.ACCENT, pillA)
+            val txtCol = withAlpha(Palette.TEXT, pillA)
+            Art.mark(canvas, cx - 86f, cy - 9f, 18f, markCol, 2.4f)
+            Art.textC(canvas, "LIMITLESS", cx - 58f, cy, 17f, txtCol, Fonts.semi, spacing = 0.1f)
+            Art.dot(canvas, cx + 98f, cy, 3.5f, withAlpha(Palette.ACCENT, pillA * 0.9f))
+            canvas.restore()
+        }
+
+        // expanded panel content
+        val ca = ((t - 0.52f) / 0.42f).coerceIn(0f, 1f)
         if (ca <= 0.01f) return
         canvas.save()
         canvas.clipRect(p)
         canvas.saveLayerAlpha(p, (ca * 255).toInt())
-        canvas.drawText("LIMITLESS", p.left + 48f, p.top + 70f, titlePaint)
-        canvas.drawText(statusLine(), p.right - 48f, p.top + 68f, statusPaint)
-        for (h in hits) {
-            val r = RectF(h.rect)
-            if (h.kind == 0) {
-                val selected = h.value.toInt() == modeProvider()
-                val pressed = downHit === h
-                fillPaint.color = when {
-                    selected -> 0xFF5B7CFF.toInt()
-                    pressed -> 0xFF1C2540.toInt()
-                    else -> 0xFF121828.toInt()
-                }
-                canvas.drawRoundRect(r, 33f, 33f, fillPaint)
-                if (!selected) {
-                    borderPaint.color = 0xFF212C48.toInt()
-                    canvas.drawRoundRect(r, 33f, 33f, borderPaint)
-                }
-                tabTextPaint.color = if (selected) Color.WHITE else 0xFFB7C2DC.toInt()
-                val fm = tabTextPaint.fontMetrics
-                canvas.drawText(modeTabs[h.value.toInt()], r.centerX(), r.centerY() - (fm.ascent + fm.descent) / 2f, tabTextPaint)
-            } else {
-                val pressed = downHit === h
-                fillPaint.color = if (pressed) 0xFF1C2540.toInt() else 0xFF121828.toInt()
-                canvas.drawRoundRect(r, 30f, 30f, fillPaint)
-                borderPaint.color = 0xFF1E2946.toInt()
-                canvas.drawRoundRect(r, 30f, 30f, borderPaint)
-                chipTextPaint.color = 0xFFCAD4EE.toInt()
-                val fm = chipTextPaint.fontMetrics
-                canvas.drawText(chips[h.value.toInt()], r.centerX(), r.centerY() - (fm.ascent + fm.descent) / 2f, chipTextPaint)
+        drawPanelContent(canvas, p)
+        canvas.restore()
+        canvas.restore()
+    }
+
+    private fun withAlpha(color: Int, a: Float): Int {
+        val aa = (Color.alpha(color) * a.coerceIn(0f, 1f)).toInt()
+        return (color and 0x00FFFFFF) or (aa shl 24)
+    }
+
+    private fun drawPanelContent(c: Canvas, p: RectF) {
+        val mx = 44f
+        val left = p.left + mx
+        val right = p.right - mx
+        val inner = right - left
+        val mode = modeProvider()
+
+        // header
+        Art.mark(c, left, p.top + 32f, 22f, Palette.ACCENT, 2.6f)
+        Art.text(c, "LIMITLESS", left + 34f, p.top + 58f, 26f, Palette.TEXT, Fonts.semi, spacing = 0.05f)
+        val status = statusLine()
+        val sw = Art.measure(status, 17f, Fonts.mono, 0.08f)
+        val live = AppState.controlConnected
+        Art.dot(c, right - sw - 18f, p.top + 49f, 4.5f, if (live) Palette.ACCENT else Palette.TEXT_FAINT)
+        Art.text(c, status, right, p.top + 56f, 17f, Palette.TEXT_DIM, Fonts.mono, Paint.Align.RIGHT, 0.08f)
+        Art.hr(c, left, right, p.top + 88f, Palette.LINE, 1.2f)
+
+        // mode rail
+        val colW = inner / 4f
+        for (i in 0 until 4) {
+            val x = left + i * colW
+            val selected = i == mode
+            val pressed = downHit?.let { it.kind == 0 && it.value == i.toString() } == true
+            val col = if (selected) Palette.TEXT else if (pressed) Palette.TEXT else Palette.TEXT_DIM
+            Art.text(c, String.format(Locale.US, "%02d", i + 1), x, p.top + 140f, 14f, if (selected) Palette.ACCENT else Palette.TEXT_FAINT, Fonts.monoMedium, spacing = 0.06f)
+            val lw = Art.text(c, modeTabs[i], x + 36f, p.top + 140f, 19f, col, if (selected) Fonts.monoMedium else Fonts.mono, spacing = 0.1f)
+            if (selected) {
+                Art.stroke.pathEffect = null
+                Art.stroke.color = Palette.ACCENT
+                Art.stroke.strokeWidth = 2.6f
+                c.drawLine(x, p.top + 162f, x + min(colW - 24f, 36f + lw), p.top + 162f, Art.stroke)
             }
         }
-        canvas.restore()
-        canvas.restore()
+        Art.hr(c, left, right, p.top + 178f, Palette.LINE, 1.2f)
+
+        // quick actions
+        val cw = inner / 5f
+        val cy = p.top + 230f
+        for (i in quicks.indices) {
+            val q = quicks[i]
+            val cx = left + i * cw + cw / 2f
+            val pressed = downHit?.let { it.kind == 1 && it.value == i.toString() } == true
+            val r = 25f
+            fillPaint.color = if (pressed) 0xFF232326.toInt() else 0xFF17171A.toInt()
+            c.drawCircle(cx, cy, r, fillPaint)
+            borderPaint.color = if (pressed) Palette.ACCENT else Palette.LINE
+            borderPaint.strokeWidth = 1.5f
+            c.drawCircle(cx, cy, r, borderPaint)
+            val baseIcon = if (q.danger) Art.mix(Palette.TEXT_DIM, Palette.ERROR, 0.75f) else Palette.TEXT_DIM
+            val iconCol = if (pressed) (if (q.danger) Palette.ERROR else Palette.ACCENT) else baseIcon
+            Icons.draw(c, q.icon, cx, cy, 22f, iconCol, 2.1f)
+            Art.text(c, q.label, cx, cy + 54f, 14f, if (pressed) Palette.TEXT else Palette.TEXT_DIM, Fonts.mono, Paint.Align.CENTER, 0.1f)
+        }
     }
 
     private fun statusLine(): String {
         val pc = PcTelemetryStore.latest
         val st = AppState.stats
-        val fps = pc?.sendFps ?: st.fpsPresented.toDouble()
-        val lat = pc?.streamLatencyMs ?: (st.e2eAvgUs / 1000.0)
+        val fps = pc?.sendFps ?: st.fpsPresented.toDouble().takeIf { it > 0.5 }
+        val lat = pc?.streamLatencyMs ?: (st.e2eAvgUs / 1000.0).takeIf { it > 0.05 }
         val bat = AppState.tabletBatteryPct
         val parts = ArrayList<String>()
-        if (AppState.mode == 0 && fps > 1) parts.add(String.format("%.0f FPS", fps))
-        if (AppState.mode == 0 && lat > 0) parts.add(String.format("%.1f MS", lat))
+        if (AppState.mode == 0) {
+            parts.add(if (AppState.controlConnected || fps != null) "LIVE" else "STANDBY")
+            if (fps != null) parts.add(String.format(Locale.US, "%.1f FPS", fps))
+            if (lat != null) parts.add(String.format(Locale.US, "%.1f MS", lat))
+        } else {
+            parts.add(if (AppState.controlConnected) "LINKED" else "OFFLINE")
+        }
         if (bat >= 0) parts.add("$bat%" + if (AppState.tabletCharging) " CHG" else "")
         return parts.joinToString("   ")
     }

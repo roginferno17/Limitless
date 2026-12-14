@@ -112,6 +112,8 @@ CUDA upload + NVENC HEVC ULL P2 encode ≈ **3.9–4.0 ms**, socket send ≈ **0
 | NVML sample (RTX 4060, idle desktop) | util 5–22 %, 51–52 °C, 2250 MHz, 20–22 W, 1.5–1.6 / 8 GB VRAM |
 | Tablet→PC touch injection / Control Deck RPC round-trip | verified working (Screenshot PNG written to `Pictures\Limitless`, result echoed to tablet) |
 
+Re-verified after the UI redesign and `stream.live` telemetry change (2026-12-15): host sent 116.3–120.0 fps, tablet ~119.8 fps presented, 0 drops, E2E 15–41 ms; live mode switching Display → Six Eyes → Control Deck → Hybrid → Display resumed streaming at ~117 fps, 0 drops; Control Deck Screenshot wrote `Pictures\Limitless\Limitless_20261215_045446.png`.
+
 Not yet measured: QSV encode path, PresentMon gaming FPS impact, cold/warm startup timings (Phase 4 targets).
 
 ## 4. Phase 3 — extended display (to fill; VDD install pending)
