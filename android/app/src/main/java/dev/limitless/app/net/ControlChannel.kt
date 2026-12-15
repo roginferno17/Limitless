@@ -28,6 +28,8 @@ interface ControlListener {
     fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {}
     fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int) {}
     fun onAudioState(active: Boolean) {}
+    fun onCameraState(active: Boolean) {}
+    fun onCameraPermissionRequest() {}
     fun onControlDisconnected() {}
 }
 
@@ -180,6 +182,10 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                     Proto.T_AUDIO_STATE -> if (p.isNotEmpty()) {
                         listener?.onAudioState((p[0].toInt() and 0xFF) != 0)
                     }
+                    Proto.T_CAMERA_STATE -> if (p.isNotEmpty()) {
+                        listener?.onCameraState((p[0].toInt() and 0xFF) != 0)
+                    }
+                    Proto.T_CAMERA_REQ -> listener?.onCameraPermissionRequest()
                     else -> Log.d(TAG, "control msg type=${msg.type} len=${p.size}")
                 }
             }

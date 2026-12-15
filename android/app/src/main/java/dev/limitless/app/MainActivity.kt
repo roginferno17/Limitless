@@ -1,7 +1,9 @@
 package dev.limitless.app
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.RectF
@@ -16,6 +18,7 @@ import android.widget.FrameLayout
 import dev.limitless.app.core.AppState
 import dev.limitless.app.core.Proto
 import dev.limitless.app.net.AudioServer
+import dev.limitless.app.net.CameraServer
 import dev.limitless.app.net.ControlChannel
 import dev.limitless.app.net.ControlListener
 import dev.limitless.app.net.TelemetryChannel
@@ -41,6 +44,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var telemetry: TelemetryChannel? = null
     private var video: VideoServer? = null
     private var audio: AudioServer? = null
+    private var camera: CameraServer? = null
+    private var pendingCameraToggle = false
     private val reqSeq = AtomicInteger(1000)
     private var pausedStream = false
     private var activePointerId = -1
@@ -96,10 +101,13 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         video = vid
         val aud = AudioServer(PORT_AUDIO, token)
         audio = aud
+        val cam = CameraServer(PORT_CAMERA, token, applicationContext)
+        camera = cam
         ctl.start()
         tel.start()
         vid.start()
         aud.start()
+        cam.start()
     }
 
     private fun applyMode(mode: Int) {
@@ -269,6 +277,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     override fun onControlDisconnected() {
         runOnUiThread {
             AppState.audioToTablet = false
+            AppState.cameraOverride = false
             if (island.isOpen()) island.collapseNow()
             island.invalidate()
         }
@@ -278,6 +287,42 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         runOnUiThread {
             AppState.audioToTablet = active
             island.invalidate()
+        }
+    }
+
+    override fun onCameraState(active: Boolean) {
+        runOnUiThread {
+            AppState.cameraOverride = active
+            island.invalidate()
+            // Some OEM policies temporarily drop the panel to 60 Hz while a camera client is active;
+            // re-assert our preferred display mode (120 Hz requested by the host).
+            applyRefresh(AppState.hostRefreshHz)
+            if (active) {
+                window.decorView.postDelayed({ if (AppState.cameraOverride) applyRefresh(AppState.hostRefreshHz) }, 350)
+                window.decorView.postDelayed({ if (AppState.cameraOverride) applyRefresh(AppState.hostRefreshHz) }, 900)
+            }
+        }
+    }
+
+    override fun onCameraPermissionRequest() {
+        runOnUiThread {
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                dashboard.setDeckResult(false, "Camera permission denied on tablet")
+                pendingCameraToggle = false
+            } else if (pendingCameraToggle) {
+                pendingCameraToggle = false
+                sendDeck("Camera override", "camera_override", "{}")
+            }
         }
     }
 
@@ -319,6 +364,14 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             "mic_mute" -> sendDeck("Mic Mute", "mic_mute", "{}")
             "display_lock" -> sendDeck("Display Lock", "display_lock", "{}")
             "audio_to_tablet" -> sendDeck("Tablet audio", "audio_to_tablet", "{}")
+            "camera_override" -> {
+                if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                    pendingCameraToggle = true
+                    requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+                } else {
+                    sendDeck("Camera override", "camera_override", "{}")
+                }
+            }
             "screenshot_combined" -> sendDeck("Combined screenshot", "screenshot_combined", "{}")
             "bench_toggle" -> toggleBench()
             "disconnect" -> sendDeck("Disconnect stream", "stream_stop", "{}")
@@ -415,6 +468,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             telemetry?.token = token
             video?.token = token
             audio?.token = token
+            camera?.token = token
             Log.i(TAG, "session token updated")
         }
     }
@@ -512,6 +566,10 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         } catch (_: Throwable) {
         }
         try {
+            camera?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
             control?.stop()
         } catch (_: Throwable) {
         }
@@ -529,5 +587,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         const val PORT_CONTROL = 44002
         const val PORT_TELEMETRY = 44003
         const val PORT_AUDIO = 44004
+        const val PORT_CAMERA = 44005
+        const val REQ_CAMERA = 43
     }
 }

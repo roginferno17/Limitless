@@ -75,6 +75,7 @@ class IslandView(context: Context) : View(context) {
         Quick("MIC MUTE", Icons.MUTE, "mic_mute"),
         Quick("DISPLAY LOCK", Icons.CURSOR_LOCK, "display_lock"),
         Quick("TABLET AUDIO", Icons.TABLET_AUDIO, "audio_to_tablet"),
+        Quick("CAMERA", Icons.CAMERA, "camera_override"),
         Quick("COMBINED SHOT", Icons.COMBINED_SHOT, "screenshot_combined"),
         Quick("BENCH", Icons.GAUGE, "bench_toggle"),
         Quick("DISCONNECT", Icons.CLOSE, "disconnect", true)
@@ -87,7 +88,7 @@ class IslandView(context: Context) : View(context) {
 
     fun panelFinal(): RectF {
         val w = width.toFloat()
-        val pw = w * 0.54f // room for 8 quick actions without label collisions
+        val pw = w * 0.60f // room for 9 quick actions without label collisions
         val ph = 316f
         val left = (w - pw) / 2f
         return RectF(left, 22f, left + pw, 22f + ph)
@@ -415,7 +416,8 @@ class IslandView(context: Context) : View(context) {
             val cx = left + i * cw + cw / 2f
             val pressed = downHit?.let { it.kind == 1 && it.value == i.toString() } == true
             val hot = hoverHit?.let { it.kind == 1 && it.value == i.toString() } == true
-            val persistentActive = q.action == "audio_to_tablet" && AppState.audioToTablet
+            val persistentActive = (q.action == "audio_to_tablet" && AppState.audioToTablet) ||
+                (q.action == "camera_override" && AppState.cameraOverride)
             val active = pressed || hot || persistentActive
             val r = 25f
             fillPaint.color = if (active) 0xF2FFFFFF.toInt() else 0x38FFFFFF

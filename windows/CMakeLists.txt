@@ -37,7 +37,23 @@ target_include_directories(Limitless PRIVATE
 target_compile_definitions(Limitless PRIVATE ${LIMITLESS_COMMON_DEFS})
 target_link_libraries(Limitless PRIVATE
     ws2_32 winmm d3d11 dxgi d2d1 dwrite dwmapi windowscodecs ole32 shell32 powrprof iphlpapi advapi32 gdi32 user32 uuid
+    mfplat mfuuid mfsensorgroup
 )
+
+add_library(limitless_vcam_source SHARED
+    src/vcam/vcam_source.cpp
+    src/vcam/vcam_source.def
+)
+target_include_directories(limitless_vcam_source PRIVATE src/vcam)
+target_compile_definitions(limitless_vcam_source PRIVATE ${LIMITLESS_COMMON_DEFS})
+target_link_libraries(limitless_vcam_source PRIVATE mfplat mfuuid mfsensorgroup ole32 advapi32 user32)
+set_target_properties(limitless_vcam_source PROPERTIES OUTPUT_NAME "limitless_vcam_source")
+
+add_executable(limitless_camtool WIN32
+    src/tools/camtool.cpp
+)
+target_compile_definitions(limitless_camtool PRIVATE ${LIMITLESS_COMMON_DEFS})
+target_link_libraries(limitless_camtool PRIVATE setupapi cfgmgr32 shell32 advapi32)
 
 add_custom_command(TARGET Limitless POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory

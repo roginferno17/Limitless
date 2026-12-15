@@ -13,6 +13,7 @@ Limitless itself is the original work of this project. It uses/integrates the fo
 | AndroidX / Kotlin stdlib | Maven Central / Google Maven | Apache-2.0 | Android app runtime libraries |
 | Geist and Geist Mono typefaces (Vercel) | github.com/vercel/geist-font | SIL Open Font License 1.1 | Bundled UI typefaces (unmodified TTF weights) in `android/app/src/main/assets/fonts` and `windows/assets/fonts` |
 | LibreHardwareMonitor (optional, opt-in only) | github.com/LibreHardwareMonitor/LibreHardwareMonitor | MPL-2.0 | Optional sensor fallback; NOT used by default (kernel driver blocklist/HVCI concerns) |
+| VCamSample (Simon Mourier) | github.com/smourier/VCamSample | MIT | Reference for Windows 11 Media Foundation virtual-camera media-source structure adapted into `windows/src/vcam/vcam_source.cpp` (plain WRL COM + shared-memory frames) |
 | scrcpy (reference) | github.com/Genymobile/scrcpy | Apache-2.0 | Architecture/input-protocol reference only — no code copied |
 | Moonlight / Sunshine (reference) | github.com/moonlight-stream, github.com/LizardByte/Sunshine | GPL-3.0 | Architecture reference only — no code copied/linked |
 

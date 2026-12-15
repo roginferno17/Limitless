@@ -28,6 +28,7 @@ object Icons {
     const val CLOSE = 19
     const val TABLET_AUDIO = 20
     const val COMBINED_SHOT = 21
+    const val CAMERA = 22
 
     private val st = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -186,6 +187,13 @@ object Icons {
                 c.drawRoundRect(RectF(9.6f, 9.2f, 21.0f, 19.2f), 1.8f, 1.8f, st)
                 c.drawLine(5.2f, 17.4f, 7.6f, 17.4f, st)
                 c.drawCircle(11.7f, 11.8f, 0.9f, fl)
+            }
+            CAMERA -> {
+                c.drawRoundRect(RectF(2.8f, 6.8f, 21.2f, 18.2f), 2.4f, 2.4f, st)
+                val p = Path()
+                p.moveTo(7.6f, 6.8f); p.lineTo(9.2f, 4.2f); p.lineTo(14.8f, 4.2f); p.lineTo(16.4f, 6.8f)
+                c.drawPath(p, st)
+                c.drawCircle(12f, 12.5f, 3.2f, st)
             }
         }
         c.restore()

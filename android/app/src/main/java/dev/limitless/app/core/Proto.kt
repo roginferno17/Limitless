@@ -12,6 +12,8 @@ object Proto {
     const val CH_TELEMETRY = 3
     const val CH_AUDIO = 4
     const val AUDIO_MAGIC = 0x4C445541 // "AUDL"
+    const val CH_CAMERA = 5
+    const val CAMERA_MAGIC = 0x43414D47 // "CAMG" (JPEG camera channel config magic)
 
     const val HANDSHAKE_SIZE = 28
     const val HANDSHAKE_ACK_SIZE = 12
@@ -35,6 +37,8 @@ object Proto {
     const val T_DISPLAY_INFO = 10
     const val T_REQUEST_STATS = 11
     const val T_AUDIO_STATE = 12 // host -> device: u8 active (PC audio routed to tablet speakers)
+    const val T_CAMERA_STATE = 13 // host -> device: u8 active (tablet camera override active on PC)
+    const val T_CAMERA_REQ = 14 // host -> device: ask tablet to request CAMERA permission if needed
 
     // control message types (device -> host)
     const val T_PONG = 101

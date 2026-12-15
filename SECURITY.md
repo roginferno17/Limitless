@@ -9,7 +9,7 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
 
 1. **Loopback only**: all Limitless sockets bind `127.0.0.1`; remote access is impossible except through the
    local ADB daemon tunnel over the USB cable. No UPnP, no LAN broadcast, no Wi-Fi transport in v1.
-   Channels: video 44001, control 44002, telemetry 44003, audio 44004 (host-initiated only).
+   Channels: video 44001, control 44002, telemetry 44003, audio 44004, camera 44005 (host-initiated only).
 2. **Device guard**: every ADB invocation goes through `windows/src/adb/device_guard` which hard-codes
    serial `dd5697a0` and verifies `ro.product.model=21051182G`, `ro.product.device=nabu`; refuses anything else.
    The Samsung S23 is never a valid target.
@@ -29,17 +29,27 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    Tablet audio (`audio_to_tablet`) uses documented WASAPI loopback on the current default render endpoint; while
    active the host mutes that endpoint and restores its original mute state on toggle-off, connection loss, exit, and
    on next startup after a crash (`audioMuteBackup`). No audio is recorded or persisted.
+   Camera override (`camera_override`) uses the tablet's own front camera with Android runtime CAMERA permission; video
+   frames are live-only, passed through a local ProgramData file-backed mapping readable only by LOCAL SERVICE / SYSTEM /
+   local users, and deleted when override stops (nothing recorded/persisted). The Windows 11 Media Foundation virtual
+   camera source is a user-mode COM DLL registered under HKLM CLSID `{7C3F8B52-4E1A-4D9E-9F2B-6A8D1C0E5B71}` (no kernel
+   driver, no driver-signature changes); it is loaded by the Frame Server. The elevated helper `limitless_camtool.exe`
+   (UAC) copies/registers that DLL and temporarily disables/re-enables laptop Camera-class PnP devices only while override
+   is active; disabled instance IDs are backed up in `HKCU\Software\Limitless\cameraDisabledBackup` and restored on
+   toggle-off, disconnect, host exit, and next startup after a crash. A middle click/UAC prompt may be shown for the
+   elevated helper; normal host operation remains non-admin.
 6. **Signed driver only**: Virtual Display Driver (release-signed). Secure Boot, driver signature enforcement,
    HVCI, Defender stay enabled. No test-signing. No self-signed kernel driver.
 7. **No rooting / bootloader / ADB auth bypass / lock-screen bypass.**
 8. **Approvals**: installing the VDD driver, APK, optional telemetry helper/OBS integration are user-approved
    (see AGENTS.md). Any additional permanent change requires fresh approval.
-9. **Failsafes**: Display Lock clip is released on unlock hotkey, host app exit, or if the locked display is removed
+9. **Failsafes**: Camera override restores laptop camera PnP state on toggle-off/disconnect/control-loss/host exit and on startup after a forced kill (`cameraDisabledBackup`). Display Lock clip is released on unlock hotkey, host app exit, or if the locked display is removed
    (persists across stream/mode/disconnect by design); mouse hooks are released on island collapse/disconnect/host exit
    (the Island works in every mode, including native modes with the video stream stopped);
    injected buttons are released when capture ends or a held button is detected.
-10. **Least privilege**: normal operation without admin. Admin is requested only for the one-time VDD
-    install/uninstall and optional ASUS ACPI / PresentMon helper features (clearly signaled).
+10. **Least privilege**: normal operation without admin. Admin/UAC is requested only for the one-time VDD
+    install/uninstall, optional ASUS ACPI / PresentMon helper features, and camera override's temporary laptop-webcam
+    PnP toggle / virtual-camera COM registration by `limitless_camtool.exe` (clearly signaled).
 11. **Third-party**: all reused code is license-compatible and listed in THIRD_PARTY_NOTICES.md; GPL projects
     (Sunshine/Moonlight) are architectural references only — no code copied.
 12. **Logging**: logs stay local in `%APPDATA%\Limitless\logs`; no secrets are written; session tokens are
