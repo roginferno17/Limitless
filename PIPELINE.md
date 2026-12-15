@@ -13,6 +13,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] H.264 slower; bitrate ladder; charging verified during 120 fps runs (20→46 %, 2.55–3.0 A)
 - [~] 2560×1600@120 borderline (~118–120 fps @60 Mbps w/ latency drift; ~110 fps @110–120 Mbps)
 - [x] Host-side in-flight credit limiter (VStats v1.1 44-byte `renderedSeq`, sent ~100 Hz; cap 6 outstanding incl. feedback lag + 4 ms credit wait) — 3-min soak: 119.75 fps sent, 0 drops, E2E p50 19.5 / p95 31.8 / max 36.6 ms
+- [x] 5-minute extended-display soak: 119.88 fps sent/presented, 0 drops, E2E p50 20.0 / p95 30.8 / max 38.1 ms, 0 false adaptive steps (BENCHMARKS §4)
 - [ ] 30–60 min continuous soak + external glass-to-glass latency
 
 ## Phase 2 — Windows mirroring prototype `[~]`
@@ -27,7 +28,8 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Signed VDD 26.12.3 installed (driver package imported as `oem168.inf`, device `ROOT\MTTVDD\0000` OK, no reboot); `vdd_settings.xml` exposes 1920×1200@120/60, 2560×1600@120/60, 1600×1000@120/60
 - [x] Extend topology: laptop panel 1920×1080@144 primary + VDD 1920×1200@120 extended right at (1920,0); saved via SetDisplayConfig (SDC_SAVE_TO_DATABASE)
 - [x] Host captures the VDD/secondary DXGI output (adapter+output enumeration, primary fallback); native 1920×1200@120, no letterbox; verified with a window placed on the extended display showing only on the tablet (120 fps, 0 drops, E2E p50 20.7 / p95 31.6 ms at 40 Mbps preset)
-- [ ] Reboot persistence check; S23/tethering unaffected sanity; 2560×1600@120 extended mode re-test with v1.1 credit limiter; adaptive bitrate for 60–120 Mbps presets on high-entropy content
+- [x] Adaptive bitrate ladder (step-down on sustained credit-limiter pressure; 3-consecutive-second hysteresis; `AUTO xx` surfaced in host UI/telemetry/logs; preset re-click resets) — verified 120→60→40 and 5-min soak at 40 with 0 false adaptations
+- [ ] Reboot persistence check; S23/tethering unaffected sanity; 2560×1600@120 extended mode re-test with v1.1 credit limiter
 
 ## Phase 4 — Instant launch, connectivity, Adaptive Power Sync `[~]`
 - [x] Native Windows tray-less app (Direct2D UI), device guard, one-click Launch → `am start` with signed token, auto-connect 3 channels
@@ -61,5 +63,6 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 
 ## Phase 10 — Full optimization `[~]`
 - [x] Host pipeline/CPU/latency optimization + Android overlay/frame-buffer allocation optimization (BENCHMARKS §3.1)
+- [x] Adaptive bitrate/quality ladder (bitrate adapts before frame-rate pressure) — BENCHMARKS §4
 - [ ] D3D11 zero-copy NVENC, QSV evaluation, decoder tuning for 2560×1600@120, 30–60 min soak
 ## Phase 11 — Final release `[ ]`

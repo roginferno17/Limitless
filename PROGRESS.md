@@ -137,3 +137,17 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Extended-display soak (20 s, default 40 Mbps target)**: host sent avg 119.89 fps (min 118.8), tablet presented avg 119.52 fps, E2E min 15.5 / p50 20.7 / p95 31.6 ms, drops 0, credit skips 2, host CPU 64% of one core; capture fresh frames ~102.6/s (Desktop Duplication emits on change, encoder repeats last frame to hold 120 fps cadence).
 - `driver/install_vdd.ps1` updated to the verified procedure (import → root device → extend + save topology).
 - Not yet done for Phase 3: re-test 2560×1600@120 extended mode with v1.1 limiter; reboot persistence check; S23/tethering sanity check (S23 untouched).
+
+
+## 2026-12-15 — Session 7 (adaptive bitrate / quality ladder + 5-minute extended-display soak)
+
+- **Problem found in Session 6**: on high-entropy content (VDD wallpaper) presets 60/80/120 produced ~30 Mbps actual, saturating the tablet decoder's ~8.3 ms/frame budget → E2E 38–45 ms and credit limiter trimming to ~107–115 fps while the user had explicitly chosen a higher-quality preset.
+- **Adaptive bitrate controller** in `streamWorkerThread` (step-down only, deterministic, no oscillation):
+  - Ladder `{25, 40, 60, 80, 120}` Mbps; `g_app.effectiveBitrateMbps` tracks the current NVENC target; user preset (`bitrateMbps`) is the ceiling.
+  - Trigger: `secSkips >= 2` for **3 consecutive seconds** (a genuinely saturated decoder). Single-second glitches (even a 12-skip pause seen in soak #1) are ignored — soak #1 with an earlier 2-consecutive-second rule falsely stepped 40→25 permanently, so hysteresis was tightened.
+  - Step-down uses `nvEncReconfigureEncoder` (1–3 ms) + IDR; when still stressed at ≥80 Mbps with ≥8 skips the controller jumps two ladder steps (120→60) for faster convergence, otherwise one step (60→40).
+  - 4 s startup grace after stream start; 2 s hold after each change (IDR burst); resets on new stream. Step-down only; clicking any preset (including re-clicking the active one, via `presetNonce`) resets the effective target to the preset.
+  - Surfaced in UI/logs: host bitrate row shows `AUTO 40` in signal orange next to `CBR / HEVC ULL` while the selected preset pill stays highlighted; launch log records every change (`bitrate 120->60 (adapt down skips=8 x2s) reconfigure ok 3ms`); stats log gains `tgt=`; telemetry JSON gains `stream.targetMbps` / `stream.presetMbps` (parsed in Android `PcTelemetry`).
+- **Verified adaptive behaviour**: selecting 120 Mbps → 120→60 (after ~5 s) →40 (after ~5 s more), settling at 120.0 fps / 17.5–19.5 Mbps / E2E 14–20 ms / 0 drops; selecting 60 Mbps → 60→40 in ~5 s; re-clicking active 60 after adaptation logs `40->60 (preset reset)` and adapts back to 40.
+- **5-minute continuous soak** (extended VDD display, default 40 Mbps preset, 299 one-second samples): host sent avg **119.88 fps** (min 115.5, max 120.5), tablet presented avg **119.88 fps**, E2E min 12.9 / **p50 20.0 / p95 30.8 / p99 34.6 / max 38.1 ms**, **0 drops**, 34 credit skips (max 3 in one second), **no adaptive step-downs** (target stayed 40 for all 299 samples), host CPU 78.1% of one core, working set 240.9→243.6 MB (+2.7 MB over 5 min), pipeline grab 1.19 / conv 1.35 / enc 3.85 ms.
+- Still open: 30–60 min soak + external glass-to-glass latency; 2560×1600@120 extended dynamic stream mode; PresentMon game FPS; Adaptive Power Sync; reconnection/startup timings; release packaging.

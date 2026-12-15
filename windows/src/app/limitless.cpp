@@ -72,6 +72,8 @@ struct AppState {
     std::atomic<bool> streaming{false};
     std::atomic<int> mode{0};
     std::atomic<int> bitrateMbps{40}; // VDD extended desktop (1920x1200@120): 40 Mbps CBR keeps tablet decode within budget
+    std::atomic<int> effectiveBitrateMbps{40}; // adaptive target <= preset when the tablet decoder is under pressure
+    std::atomic<uint32_t> presetNonce{0}; // bumped on every preset click so re-clicking the active preset re-applies it
     std::atomic<uint32_t> token{0};
     std::atomic<bool> stopWorker{false};
     std::atomic<bool> workerRunning{false};
@@ -1157,6 +1159,17 @@ static void cursorSenderThread() {
     }
 }
 
+static const int kBitrateLadder[] = {25, 40, 60, 80, 120};
+static int bitrateStepDown(int mbps) {
+    int best = 0;
+    for (int r : kBitrateLadder) if (r < mbps && r > best) best = r;
+    return best > 0 ? best : mbps;
+}
+static int bitrateStepUp(int eff, int preset) {
+    for (int r : kBitrateLadder) if (r > eff) return r <= preset ? r : preset;
+    return preset;
+}
+
 static void streamWorkerThread() {
     g_app.workerRunning.store(true);
     setStatus("Streaming capture -> NVENC HEVC -> tablet");
@@ -1210,6 +1223,28 @@ static void streamWorkerThread() {
     }
     g_app.renderedSeq.store(-1);
     g_app.creditSkips.store(0);
+    g_app.effectiveBitrateMbps.store(curBitrate);
+    int curPreset = curBitrate;
+    uint32_t seenPresetNonce = g_app.presetNonce.load();
+    int holdSecs = 4, stressSecs = 0; // 4 s startup grace; adaptive controller is step-down only
+    auto applyTarget = [&](int newTarget, const std::string& why) -> bool {
+        if (newTarget == curBitrate) { g_app.effectiveBitrateMbps.store(curBitrate); return true; }
+        uint64_t rb0 = nowUs();
+        bool reconf = enc.reconfigureBitrate((double)newTarget);
+        uint64_t rb1 = nowUs();
+        llog("bitrate " + std::to_string(curBitrate) + "->" + std::to_string(newTarget) + " (" + why + ") " + (reconf ? "reconfigure ok " : "reconfigure FAIL, full reinit ") + std::to_string((rb1 - rb0) / 1000) + "ms");
+        if (!reconf) {
+            enc.shutdown();
+            if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)newTarget)) {
+                setStatus("NVENC re-init failed", enc.err);
+                return false;
+            }
+        }
+        curBitrate = newTarget;
+        g_app.effectiveBitrateMbps.store(newTarget);
+        forceIdr = true;
+        return true;
+    };
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -1250,22 +1285,16 @@ static void streamWorkerThread() {
             now = nowUs();
         }
 
-        // bitrate change -> seamless NVENC reconfigure (fallback: full session restart)
-        int wantBitrate = g_app.bitrateMbps.load();
-        if (wantBitrate != curBitrate) {
-            uint64_t rb0 = nowUs();
-            bool reconf = enc.reconfigureBitrate((double)wantBitrate);
-            uint64_t rb1 = nowUs();
-            llog("bitrate " + std::to_string(curBitrate) + "->" + std::to_string(wantBitrate) + (reconf ? " reconfigure ok " : " reconfigure FAIL, full reinit ") + std::to_string((rb1 - rb0) / 1000) + "ms");
-            if (!reconf) {
-                enc.shutdown();
-                if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)wantBitrate)) {
-                    setStatus("NVENC re-init failed", enc.err);
-                    break;
-                }
-            }
-            curBitrate = wantBitrate;
-            forceIdr = true;
+        // user preset change -> adopt it as the new effective target (adaptive controller restarts)
+        int presetReq = g_app.bitrateMbps.load();
+        uint32_t nonceReq = g_app.presetNonce.load();
+        if (presetReq != curPreset || nonceReq != seenPresetNonce) {
+            bool samePreset = presetReq == curPreset;
+            seenPresetNonce = nonceReq;
+            curPreset = presetReq;
+            if (!applyTarget(presetReq, samePreset ? "preset reset" : "preset")) break;
+            holdSecs = 2;
+            stressSecs = 0;
         }
 
         // credit limiter (v1.1): keep in-flight frames bounded. If the device is momentarily behind,
@@ -1377,6 +1406,8 @@ static void streamWorkerThread() {
             g_app.sendFpsX100.store((uint32_t)(sendInSec / dt * 100));
             g_app.mbpsX100.store((uint32_t)(bytes * 8.0 / 1e6 / dt * 100));
             bytes = 0; capInSec = encInSec = sendInSec = 0; lastSecond = now;
+            int secSkips = (int)skipsInSec;
+            skipsInSec = 0;
             if (g_dbgFrames > 0) {
                 FILE* lf = nullptr;
                 char lp[MAX_PATH];
@@ -1384,16 +1415,34 @@ static void streamWorkerThread() {
                 strcat(lp, "limitless_host_stats.log");
                 lf = fopen(lp, "a");
                 if (lf) {
-                    fprintf(lf, "t=%.1f frames=%d grab=%.2fms conv=%.2fms enc=%.2fms send=%.2fms sentFps=%.1f mbps=%.1f devFps=%.1f e2e=%.1fms drops=%u inflight=%u skip=%u\n",
+                    fprintf(lf, "t=%.1f frames=%d grab=%.2fms conv=%.2fms enc=%.2fms send=%.2fms sentFps=%.1f mbps=%.1f tgt=%d devFps=%.1f e2e=%.1fms drops=%u inflight=%u skip=%d\n",
                             now / 1e6, g_dbgFrames, g_dbgGrabUs / 1000.0 / g_dbgFrames, g_dbgConvUs / 1000.0 / g_dbgFrames,
                             g_dbgEncUs / 1000.0 / g_dbgFrames, g_dbgSendUs / 1000.0 / g_dbgFrames,
-                            g_app.sendFpsX100.load() / 100.0, g_app.mbpsX100.load() / 100.0,
+                            g_app.sendFpsX100.load() / 100.0, g_app.mbpsX100.load() / 100.0, curBitrate,
                             g_app.devFpsX100.load() / 100.0, g_app.devE2eAvgUs.load() / 1000.0, g_app.devDropped.load(),
-                            g_app.inFlight.load(), skipsInSec);
-                    skipsInSec = 0;
+                            g_app.inFlight.load(), secSkips);
                     fclose(lf);
                 }
                 g_dbgGrabUs = g_dbgConvUs = g_dbgEncUs = g_dbgSendUs = 0; g_dbgFrames = 0;
+            }
+            // Adaptive bitrate: quality adapts before frame rate. When the credit limiter had to skip
+            // frames (tablet decoder behind), step the NVENC target down the ladder. Step-down only:
+            // deterministic, no oscillation; changing the preset or a new stream resets to the preset.
+            // Hysteresis: single-second glitches (even a 12-skip pause) are ignored; stress requires
+            // >=2 skips for 3 consecutive seconds, i.e. a genuinely saturated tablet decoder.
+            if (secSkips >= 2) stressSecs++; else stressSecs = 0;
+            bool stressed = (stressSecs >= 3);
+            if (holdSecs > 0) {
+                holdSecs--;
+                stressSecs = 0;
+            } else if (stressed) {
+                int lower = curBitrate;
+                int steps = (secSkips >= 8 && curBitrate >= 80) ? 2 : 1;
+                for (int k = 0; k < steps; k++) lower = bitrateStepDown(lower);
+                if (lower < curBitrate) {
+                    if (!applyTarget(lower, "adapt down skips=" + std::to_string(secSkips) + (stressSecs >= 2 ? " x2s" : ""))) break;
+                    holdSecs = 2;
+                }
             }
         }
         nextDeadline += frameDurUs;
@@ -1573,11 +1622,12 @@ static void telemetryThread() {
             "\"ram\":{\"usedMb\":%d,\"totalMb\":%d},"
             "\"battery\":{\"percent\":%d,\"ac\":%s},"
             "\"ping\":{\"host\":\"1.1.1.1\",\"ms\":%.0f},"
-            "\"stream\":{\"live\":%s,\"bitrateMbps\":%.2f,\"captureFps\":%.2f,\"encodeFps\":%.2f,\"sendFps\":%.2f,\"dropped\":%u,\"latencyMs\":%.2f,\"inFlight\":%u,\"encoder\":\"%s\"},"
+            "\"stream\":{\"live\":%s,\"bitrateMbps\":%.2f,\"targetMbps\":%d,\"presetMbps\":%d,\"captureFps\":%.2f,\"encodeFps\":%.2f,\"sendFps\":%.2f,\"dropped\":%u,\"latencyMs\":%.2f,\"inFlight\":%u,\"encoder\":\"%s\"},"
             "\"activeApp\":\"%s\"}",
             (unsigned long long)nowUs(), std::isnan(cpu) ? -1.0 : cpu, gpuJson.c_str(), ramUsedMb, ramTotalMb,
             battPct, ac ? "true" : "false", std::isnan(pingMs) ? 0.0 : pingMs,
-            live ? "true" : "false", sMbps, sCap, sEnc, sSend, sDrop, sLat, sInFlight,
+            live ? "true" : "false", sMbps, g_app.effectiveBitrateMbps.load(), g_app.bitrateMbps.load(),
+            sCap, sEnc, sSend, sDrop, sLat, sInFlight,
             live ? "NVENC HEVC" : "idle", jsonEscape(app).c_str());
         sendTelemetry(buf);
         Sleep(1000);
@@ -2083,6 +2133,15 @@ static void uiRender() {
     drawText(L"BITRATE PRESET", D2D1::RectF(m + 28, 584, m + 200, 632), g_fmtMonoMed.Get(), bDim.Get());
     float bpW = measureW(L"BITRATE PRESET", g_fmtMonoMed.Get());
     drawText(L"CBR / HEVC ULL", D2D1::RectF(m + 28 + bpW + 18, 584, m + 380, 632), g_fmtMono.Get(), bFaint.Get());
+    {
+        int effBr = g_app.effectiveBitrateMbps.load();
+        int preBr = g_app.bitrateMbps.load();
+        if (effBr != preBr) {
+            wchar_t ab[32];
+            swprintf(ab, 32, L"AUTO %d", effBr);
+            drawText(ab, D2D1::RectF(m + 28 + bpW + 120, 584, w - 40 - 26 - 456 - 70, 632), g_fmtMonoRight.Get(), bAccent.Get());
+        }
+    }
     const int rates[5] = {25, 40, 60, 80, 120};
     const float optX0 = w - 40 - 26 - 456;
     drawText(L"Mbps", D2D1::RectF(optX0 - 62, 584, optX0 - 12, 632), g_fmtMonoRight.Get(), bDim.Get());
@@ -2201,6 +2260,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     } else if (id >= 40 && id <= 44) {
                         const int rates[5] = {25, 40, 60, 80, 120};
                         g_app.bitrateMbps.store(rates[id - 40]);
+                        g_app.presetNonce.fetch_add(1);
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                     break;
