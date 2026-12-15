@@ -69,6 +69,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         island.listener = this
         island.modeProvider = { AppState.mode }
         root.addView(island, FrameLayout.LayoutParams(-1, -1))
+        // Keep the pointer above the Island panel so the user can see/aim at Island controls.
+        cursorView.bringToFront()
         confirmOverlay = ConfirmOverlay(this)
         root.addView(confirmOverlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)

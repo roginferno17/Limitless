@@ -52,6 +52,7 @@ class IslandView(context: Context) : View(context) {
     private var animating = false
     private var dismissPending = false
     private var touchMode = false
+    private var hoverHit: Hit? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val hoverRunnable = Runnable { if (state == St.ARMED) { touchMode = false; expandNow() } }
@@ -134,6 +135,7 @@ class IslandView(context: Context) : View(context) {
         dismissPending = false
         if (state == St.EXPANDED) return
         state = St.EXPANDED
+        hoverHit = null
         startAnim(1f)
         listener?.onIslandExpanded(RectF(panelFinal()))
         invalidate()
@@ -146,6 +148,7 @@ class IslandView(context: Context) : View(context) {
         dismissPending = false
         state = St.COLLAPSING
         touchMode = false
+        hoverHit = null
         handler.removeCallbacks(autoCollapse)
         downHit = null
         startAnim(0f)
@@ -189,19 +192,27 @@ class IslandView(context: Context) : View(context) {
         if (width == 0) return
         val inZone = visible && zoneRect().contains(x, y)
         when (state) {
-            St.HIDDEN -> if (inZone) {
-                state = St.ARMED
-                handler.removeCallbacks(hoverRunnable)
-                handler.postDelayed(hoverRunnable, hoverMs.toLong())
+            St.HIDDEN -> {
+                if (hoverHit != null) { hoverHit = null; invalidate() }
+                if (inZone) {
+                    state = St.ARMED
+                    handler.removeCallbacks(hoverRunnable)
+                    handler.postDelayed(hoverRunnable, hoverMs.toLong())
+                }
             }
-            St.ARMED -> if (!inZone) {
-                state = St.HIDDEN
-                handler.removeCallbacks(hoverRunnable)
+            St.ARMED -> {
+                if (!inZone) {
+                    state = St.HIDDEN
+                    handler.removeCallbacks(hoverRunnable)
+                }
             }
             St.EXPANDED -> {
-                // The host hides the native cursor while it is over the expanded island (visible=false),
-                // so hover/panel state must be derived from the cursor coordinates, not from 'visible'.
-                val over = zoneRect().contains(x, y) || panelFinal().contains(x, y)
+                // Hover/panel state is derived from cursor coordinates so the pointer stays usable on
+                // the panel (host also keeps the cursor visible now; the tablet draws it above the Island).
+                val inPanel = panelFinal().contains(x, y)
+                val over = zoneRect().contains(x, y) || inPanel
+                val h = if (inPanel) hitTest(x, y) else null
+                if (h !== hoverHit) { hoverHit = h; invalidate() }
                 if (over) {
                     dismissPending = false
                     handler.removeCallbacks(dismissRunnable)
@@ -210,7 +221,9 @@ class IslandView(context: Context) : View(context) {
                     handler.postDelayed(dismissRunnable, dismissMs.toLong())
                 }
             }
-            St.COLLAPSING -> {}
+            St.COLLAPSING -> {
+                if (hoverHit != null) { hoverHit = null; invalidate() }
+            }
         }
     }
 
@@ -377,8 +390,9 @@ class IslandView(context: Context) : View(context) {
             val x = left + i * colW
             val selected = i == mode
             val pressed = downHit?.let { it.kind == 0 && it.value == i.toString() } == true
-            val col = if (selected) Palette.TEXT else if (pressed) Palette.TEXT else Palette.TEXT_DIM
-            Art.text(c, String.format(Locale.US, "%02d", i + 1), x, p.top + 140f, 14f, if (selected) Palette.ACCENT else Palette.TEXT_FAINT, Fonts.monoMedium, spacing = 0.06f)
+            val hot = hoverHit?.let { it.kind == 0 && it.value == i.toString() } == true
+            val col = if (selected || pressed || hot) Palette.TEXT else Palette.TEXT_DIM
+            Art.text(c, String.format(Locale.US, "%02d", i + 1), x, p.top + 140f, 14f, if (selected) Palette.ACCENT else if (hot || pressed) Palette.TEXT else Palette.TEXT_FAINT, Fonts.monoMedium, spacing = 0.06f)
             val lw = Art.text(c, modeTabs[i], x + 36f, p.top + 140f, 19f, col, if (selected) Fonts.monoMedium else Fonts.mono, spacing = 0.1f)
             if (selected) {
                 Art.stroke.pathEffect = null
@@ -396,16 +410,18 @@ class IslandView(context: Context) : View(context) {
             val q = quicks[i]
             val cx = left + i * cw + cw / 2f
             val pressed = downHit?.let { it.kind == 1 && it.value == i.toString() } == true
+            val hot = hoverHit?.let { it.kind == 1 && it.value == i.toString() } == true
+            val active = pressed || hot
             val r = 25f
-            fillPaint.color = if (pressed) 0xFF232326.toInt() else 0xFF17171A.toInt()
+            fillPaint.color = if (active) 0xFF232326.toInt() else 0xFF17171A.toInt()
             c.drawCircle(cx, cy, r, fillPaint)
-            borderPaint.color = if (pressed) Palette.ACCENT else Palette.LINE
+            borderPaint.color = if (active) Palette.ACCENT else Palette.LINE
             borderPaint.strokeWidth = 1.5f
             c.drawCircle(cx, cy, r, borderPaint)
             val baseIcon = if (q.danger) Art.mix(Palette.TEXT_DIM, Palette.ERROR, 0.75f) else Palette.TEXT_DIM
-            val iconCol = if (pressed) (if (q.danger) Palette.ERROR else Palette.ACCENT) else baseIcon
+            val iconCol = if (active) (if (q.danger) Palette.ERROR else Palette.ACCENT) else baseIcon
             Icons.draw(c, q.icon, cx, cy, 22f, iconCol, 2.1f)
-            Art.text(c, q.label, cx, cy + 54f, 14f, if (pressed) Palette.TEXT else Palette.TEXT_DIM, Fonts.mono, Paint.Align.CENTER, 0.1f)
+            Art.text(c, q.label, cx, cy + 54f, 14f, if (active) Palette.TEXT else Palette.TEXT_DIM, Fonts.mono, Paint.Align.CENTER, 0.1f)
         }
     }
 

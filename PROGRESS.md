@@ -284,6 +284,27 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Not exercised: media keys, mute, task manager, YouTube/Spotify/Discord tiles, actual Sleep/Shutdown execution.
 
 
+## 2026-12-15 - Session 13b (Island pointer visibility + hover feedback fix)
+
+### Bug
+- When the expanded Limitless Island opened under the host cursor, the pointer disappeared and the panel appeared
+  on top of it, leaving the user unable to see/aim at Island controls.
+
+### Fix
+- Host: stopped hiding the cursor (`CursorState.visible=false`) while the cursor is over the expanded Island.
+- Tablet: `cursorView.bringToFront()` after `root.addView(island)` keeps the native pointer drawn above the Island
+  panel (ConfirmOverlay stays on top).
+- IslandView: tracks `hoverHit` from host cursor coordinates; mode tabs and quick actions draw hover fill/border/icon/
+  label highlights. Hover state clears on collapse/dismiss.
+
+### Verified
+- Hover top-center zone -> panel expands; screenshot shows the white pointer clearly rendered over the panel.
+- Hover CURSOR LOCK: action button gets orange hover ring/icon; click executes `cursor_lock` (ClipCursor updated
+  3840x1200 -> 1920x1200 display rect).
+- Hover VOL - and click -> deck `volume {"delta":-2}` ok; MIC MUTE click -> deck `mic_mute` dispatched (host returns
+  `N/A in this build`).
+- Moving cursor away auto-collapses the panel; host unaffected (~119-120 fps streaming, 0 drops).
+
 ## 2026-12-15 - Session 13 (real 120 Hz presentation fix: GPU RGB video path)
 
 ### Root cause

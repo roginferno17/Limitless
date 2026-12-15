@@ -99,7 +99,9 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 - Island: Android overlay view, AGSL `RuntimeShader` pill; state `HIDDEN→ARMED(hover 250 ms)→EXPANDED→COLLAPSING`.
   Host knows activation zone + interactive rect (device reports after expand); while expanded host installs
   `WH_MOUSE_LL` swallowing clicks in rect and forwarding as Island pointer events; never steals focus; unhooks on
-  collapse/dismiss/mode change/disconnect; releases held buttons.
+  collapse/dismiss/mode change/disconnect; releases held buttons. **Pointer stays visible above the expanded panel**
+  (host never hides the cursor over the Island; `CursorView` is raised above `IslandView` on the tablet) and the
+  panel draws hover highlights on mode tabs / quick actions from real-time cursor coordinates.
 - Pointer Bridge (video suspended): host raw-input relative motion → Android-rendered cursor → synthetic touch on native UI.
 
 ## 8. Telemetry (Six Eyes)

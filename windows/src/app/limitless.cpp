@@ -1651,14 +1651,9 @@ static void cursorSenderThread() {
             if (GetCursorPos(&pt)) {
                 int sx, sy;
                 screenToStream(pt.x, pt.y, sx, sy);
+                // Keep the cursor visible over the expanded Island: the tablet draws the pointer above
+                // the panel (CursorView above IslandView) so the user can see and click the controls.
                 bool visible = pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();
-                if (visible) {
-                    // hide native cursor when it is over the expanded Island (Island draws its own highlight)
-                    if (g_app.islandExpanded.load()) {
-                        int l = g_app.islandRect[0].load(), t = g_app.islandRect[1].load(), r = g_app.islandRect[2].load(), b = g_app.islandRect[3].load();
-                        if (sx >= l && sx <= r && sy >= t && sy <= b) visible = false;
-                    }
-                }
                 if (sx != g_lastCursorX.load() || sy != g_lastCursorY.load() || (int)visible != g_lastCursorVis.load()) {
                     uint8_t p[8] = {};
                     putU16(p, (uint16_t)(int16_t)sx);
