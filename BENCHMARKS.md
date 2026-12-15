@@ -178,5 +178,25 @@ Native VDD extended display (capture 1920x1200@120 == stream 1920x1200@120): the
 - **Adaptive bitrate (Session 7)**: stress = credit-limiter skips >= 2/s for 3 consecutive seconds (single-second glitches ignored); steps down the `{25,40,60,80,120}` ladder via seamless NVENC reconfigure (2-step jump when >= 8 skips/s at >= 80 Mbps), step-down only, re-click preset to reset. Host UI shows `AUTO xx` while adapted; telemetry carries `targetMbps`/`presetMbps`. Verified: 120 preset → 60 (~5 s) → 40 (~5 s) → 120 fps / E2E 14–20 ms / 0 drops; 60 preset → 40 (~5 s).
 - **5-minute extended-display soak (default 40 Mbps preset, 2026-12-15)**: 299 samples; host sent avg **119.88 fps** (min 115.5, max 120.5), tablet presented avg **119.88 fps**, E2E min 12.9 / **p50 20.0 / p95 30.8 / p99 34.6 / max 38.1 ms**, **0 drops**, 34 credit skips (max 3/s), **0 adaptive step-downs** (target stayed 40), host CPU 78.1% of one core, WS 240.9→243.6 MB (+2.7 MB), actual bitrate avg 18.4 Mbps.
 - Not yet measured: 2560×1600@120 extended mode with v1.1 limiter, reboot persistence, 30–60 min soak + external glass-to-glass, gaming-content bitrate/latency matrix on the extended display.
-## 5. Phase 4 — startup timings (to fill)
+## 5. Phase 4 — Adaptive Power Sync + startup timings
+
+### Adaptive Power Sync (event-driven, 3 settings)
+- Settings persisted in `HKCU\Software\Limitless\syncMode`: **AUTO** (AC 120 / battery 60), **120 FPS** (always), **60 FPS** (always). Host UI `POWER SYNC` row shows mode + AC/battery + live target.
+- Host `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST` (no polling); AC state confirmed via `GetSystemPowerStatus`.
+- On target change: VDD monitor only switched with `ChangeDisplaySettingsEx` (same 1920x1200, position preserved), `DisplayInfo` control message sent, NVENC reconfigured to 120/60 fps (`nvEncReconfigureEncoder`, 0-1 ms), tablet `Surface.setFrameRate` + panel mode 1 (120 Hz) / mode 2 (60 Hz).
+- **120 → 60 Hz verified**: `power: VDD \.\DISPLAY9 1920x1200 -> 60Hz rc=0`; tablet logcat `host refresh request 60Hz (panel mode=2 60.000004Hz)`; stream **sentFps 60.0, presented 58.6-62.7, E2E 12.5-15.0 ms, 0 drops**; DISPLAY9 `1920x1200@60 pos=1920,0`, laptop panel primary unchanged.
+- **60 → 120 Hz verified**: `stream fps 60->120 (reconfigure ok)`, VDD 120 Hz, tablet panel mode 1 120.0 Hz, streaming back to ~120 fps (encoder rebound after GPU capture re-init). **AUTO** on AC returns target 120.
+- Note: on the detailed VDD wallpaper, returning to 120 Hz triggered sustained credit-limiter pressure at the 40 Mbps preset, so the adaptive bitrate ladder stepped 40→25 (bitrate/quality adapts first; presented fps stayed ~120, E2E ~11-13 ms). Reselecting a preset resets the effective target; auto-recovery steps back up after calm.
+
+### Startup timings (host `--autolaunch`, 3 runs each)
+| Stage | Cold (app force-stopped) | Warm (app already running) |
+|---|---|---|
+| host process start → `doLaunch begin` | 78-93 ms | 78-109 ms |
+| `am start` returns | 484-500 ms | 500-516 ms |
+| control channel connected | 687-719 ms | 516-532 ms |
+| **first frame sent after `doLaunch begin`** | **1046-1066 ms** | **875-881 ms** |
+| host process start → first frame sent | ≈ 1.13-1.15 s | ≈ 0.95-0.99 s |
+
+Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launch→visible→first frame < 1 s (warm ≈ 0.98 s meets; cold ≈ 1.05-1.07 s after doLaunch / ≈ 1.14 s from process start is ~50-150 ms over — could overlap capture/NVENC init with `am start`).
+
 ## 6. Phase 10 — game FPS impact matrix (to fill)

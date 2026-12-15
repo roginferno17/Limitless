@@ -34,9 +34,9 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 ## Phase 4 — Instant launch, connectivity, Adaptive Power Sync `[~]`
 - [x] Native Windows tray-less app (Direct2D UI), device guard, one-click Launch → `am start` with signed token, auto-connect 3 channels
 - [x] Mode-change driven video pause/resume without restarting apps
-- [~] Reconnection (unplug/sleep/reboot recovery) — basic only
-- [ ] Adaptive Power Sync (event-driven AC state, 3 settings, 120↔60 Hz)
-- [ ] Startup timing benchmarks (<500 ms app / <1 s launch→visible→first frame)
+- [~] Reconnection (unplug/sleep/reboot recovery) — basic only (next)
+- [x] Adaptive Power Sync: 3 settings AUTO / 120 FPS / 60 FPS (persisted), `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST` (no polling), VDD monitor switch preserving layout, NVENC fps reconfigure 120↔60, tablet `DisplayInfo` → Surface frame rate + panel mode 60/120; verified 120↔60→120 (60 fps / E2E 12.5-15 ms / 0 drops; tablet panel mode 2/1)
+- [x] Startup timing benchmarks: cold first frame 1046-1066 ms after doLaunch (≈1.14 s from host start), warm 875-881 ms (≈0.98 s); `am start` ≈500 ms; cold target <1 s marginally missed (~50-150 ms, overlap capture/NVENC init next)
 
 ## Phase 5 — Input & Smart Cursor Lock `[~]`
 - [x] Single-touch → PC mouse move/down/up (`SetCursorPos` + `SendInput`), cursor overlay from host stream (60 Hz)

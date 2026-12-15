@@ -37,7 +37,10 @@ data class PcTelemetry(
     val inFlight: Int?,
     val encoder: String?,
     val activeApp: String?,
-    val streamLive: Boolean = false
+    val streamLive: Boolean = false,
+    val targetFps: Int? = null,
+    val acOnline: Boolean? = null,
+    val syncMode: String? = null
 )
 
 object PcTelemetryStore {
@@ -90,6 +93,7 @@ object PcTelemetryStore {
                 }
             }
             val live = stream?.optBoolean("live", false) ?: false
+            val power = o.optJSONObject("power")
             latest = PcTelemetry(
                 gameFps = fps?.num("game"), avgFps = fps?.num("avg"), low1Fps = fps?.num("low1"),
                 cpuUtil = cpu?.num("util"), cpuTempC = cpu?.int("tempC"), cpuClockMhz = cpu?.int("clockMhz"),
@@ -108,7 +112,10 @@ object PcTelemetryStore {
                 inFlight = if (live) stream?.int("inFlight") else null,
                 encoder = if (live) stream?.str("encoder") else null,
                 activeApp = o.str("activeApp"),
-                streamLive = live
+                streamLive = live,
+                targetFps = power?.int("targetFps"),
+                acOnline = power?.bool("ac"),
+                syncMode = power?.str("syncMode")
             )
             lastUpdateMs = System.currentTimeMillis()
         } catch (_: Throwable) {

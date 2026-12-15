@@ -64,7 +64,7 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 | 7 | `IslandSuppress` | `u8 suppress` |
 | 8 | `DeckResult` | `u32 reqId; u8 ok; u8 reserved; u16 msgLen; char msg[]` |
 | 9 | `Hotkey` | `u16 id; u16 mods` |
-| 10 | `DisplayInfo` | `u16 width; u16 height; u16 refreshHz; u16 reserved; u32 flags` |
+| 10 | `DisplayInfo` | 12 bytes: `u16 width; u16 height; u16 refreshHz (60/120); u16 reserved; u32 flags` — sent on control connect and whenever Adaptive Power Sync changes the target frame rate (device applies `Surface.setFrameRate` + tablet panel mode) |
 | 11 | `RequestStats` | empty |
 | 12+ | reserved | input/cursor/deck details finalized in Phases 5-9 |
 
@@ -85,7 +85,7 @@ Counters are cumulative per video session; the device resets them when a new vid
 ## 3. Telemetry channel (JSON envelopes, 1 Hz)
 
 Host -> device `type=1` **PcTelemetry**:
-`{"ts":123,"fps":{...},"cpu":{...},"gpu":[...],"ram":{...},"vram":{...},"battery":{...},"ping":{...},"stream":{"bitrateMbps":60,"captureFps":120,"encodeFps":120,"sendFps":120,"dropped":0,"inFlight":1,"latencyMs":11.2,"encoder":"NVENC"},"power":{"syncMode":"auto","ac":true,"targetFps":120},"activeApp":"game.exe"}`
+`{"ts":123,"fps":{...},"cpu":{...},"gpu":[...],"ram":{...},"vram":{...},"battery":{...},"ping":{...},"stream":{"bitrateMbps":60,"captureFps":120,"encodeFps":120,"sendFps":120,"dropped":0,"inFlight":1,"latencyMs":11.2,"encoder":"NVENC"},"power":{"syncMode":"auto","ac":true,"targetFps":120}  // syncMode: auto | performance | saver; targetFps follows Adaptive Power Sync,"activeApp":"game.exe"}`
 
 Device -> host `type=2` **TabletTelemetry**:
 `{"ts":123,"battery":{"percent":46,"status":"charging","currentUa":2550000,"voltageMv":...,"tempC":28.7,"chargeCounterUah":3942867},"stream":{"width":1920,"height":1200,"refreshHz":120,"decoder":"OMX.qcom.video.decoder.hevc","presentedFps":119.8,"e2eMs":11.2,"decodeMs":6.4,"drops":0,"resets":0},"ui":{"mode":"SecondaryDisplay"},"app":{"version":"0.1.0"}}`

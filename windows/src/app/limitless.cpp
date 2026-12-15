@@ -65,6 +65,11 @@ static const int kPortVideo = 44001, kPortControl = 44002, kPortTelemetry = 4400
 static const int kStreamW = 1920, kStreamH = 1200, kStreamFps = 120;
 static HWND g_hwnd = nullptr;
 static HINSTANCE g_inst = nullptr;
+static std::mutex g_dispMu;
+static std::string g_vddDisplay; // GDI device name of the extended/VDD output (e.g. \\.\DISPLAY9)
+static std::atomic<uint64_t> g_launchBeginUs{0};
+static const GUID kGuidAcdcPowerSource = {0x5d3e9a59, 0xe9d5, 0x4b00, {0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48}};
+static HPOWERNOTIFY g_acNotify = nullptr;
 
 struct AppState {
     std::atomic<bool> running{true};
@@ -73,6 +78,9 @@ struct AppState {
     std::atomic<int> mode{0};
     std::atomic<int> bitrateMbps{40}; // VDD extended desktop (1920x1200@120): 40 Mbps CBR keeps tablet decode within budget
     std::atomic<int> effectiveBitrateMbps{40}; // adaptive target <= preset when the tablet decoder is under pressure
+    std::atomic<int> syncMode{0}; // Adaptive Power Sync: 0=auto (AC 120 / battery 60), 1=always 120, 2=always 60
+    std::atomic<int> targetFps{120};
+    std::atomic<bool> acOnline{true};
     std::atomic<uint32_t> presetNonce{0}; // bumped on every preset click so re-clicking the active preset re-applies it
     std::atomic<uint32_t> token{0};
     std::atomic<bool> stopWorker{false};
@@ -217,6 +225,101 @@ static void sendTelemetry(const std::string& json) {
     memcpy(pkt.data() + 8, json.data(), json.size());
     std::lock_guard<std::mutex> lk(g_telWriteMu);
     sendAll(s, pkt.data(), pkt.size());
+}
+
+// ============================================================================ Adaptive Power Sync
+static bool queryAcOnline() {
+    SYSTEM_POWER_STATUS sps{};
+    if (!GetSystemPowerStatus(&sps)) return true;
+    return sps.ACLineStatus != 0; // 1 = AC, 0 = DC/battery, 255 = unknown
+}
+
+static int loadSyncMode() {
+    DWORD v = 0, sz = sizeof(v), type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"syncMode", RRF_RT_REG_DWORD, &type, &v, &sz) == ERROR_SUCCESS) {
+        if (v <= 2) return (int)v;
+    }
+    return 0;
+}
+
+static void saveSyncMode(int m) {
+    DWORD v = (DWORD)m;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"syncMode", REG_DWORD, &v, sizeof(v));
+}
+
+static void detectVddDisplay() {
+    for (DWORD i = 0;; i++) {
+        DISPLAY_DEVICEA dd{};
+        dd.cb = sizeof(dd);
+        if (!EnumDisplayDevicesA(nullptr, i, &dd, 0)) break;
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        std::string s = dd.DeviceString;
+        if (s.find("Virtual Display") != std::string::npos) {
+            std::lock_guard<std::mutex> lk(g_dispMu);
+            if (g_vddDisplay.empty() || g_vddDisplay != dd.DeviceName) {
+                g_vddDisplay = dd.DeviceName;
+                llog(std::string("power: detected VDD display ") + dd.DeviceName);
+            }
+            return;
+        }
+    }
+}
+
+static void sendDisplayInfo() {
+    uint8_t p[12] = {};
+    putU16(p + 0, (uint16_t)kStreamW);
+    putU16(p + 2, (uint16_t)kStreamH);
+    putU16(p + 4, (uint16_t)g_app.targetFps.load());
+    putU16(p + 6, 0);
+    putU32(p + 8, 0);
+    sendCtrl(10, p, 12);
+}
+
+static bool vddSetRefresh(int hz) {
+    std::string dev;
+    {
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        dev = g_vddDisplay;
+    }
+    if (dev.empty()) return false;
+    DEVMODEA cur{};
+    cur.dmSize = sizeof(cur);
+    if (!EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &cur)) return false;
+    if ((int)cur.dmDisplayFrequency == hz) return true; // already there
+    DEVMODEA target{};
+    bool found = false;
+    for (int i = 0;; i++) {
+        DEVMODEA d{};
+        d.dmSize = sizeof(d);
+        if (!EnumDisplaySettingsA(dev.c_str(), i, &d)) break;
+        if (d.dmPelsWidth == cur.dmPelsWidth && d.dmPelsHeight == cur.dmPelsHeight && d.dmDisplayFrequency == (DWORD)hz && d.dmBitsPerPel == cur.dmBitsPerPel) {
+            target = d;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        llog("power: VDD " + std::to_string(hz) + "Hz mode not found on " + dev);
+        return false;
+    }
+    target.dmPosition = cur.dmPosition;
+    target.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    LONG rc = ChangeDisplaySettingsExA(dev.c_str(), &target, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    llog("power: VDD " + dev + " " + std::to_string(cur.dmPelsWidth) + "x" + std::to_string(cur.dmPelsHeight) + " -> " + std::to_string(hz) + "Hz rc=" + std::to_string((int)rc));
+    return rc == DISP_CHANGE_SUCCESSFUL;
+}
+
+static void applyPowerSync(const std::string& why, bool force) {
+    int mode = g_app.syncMode.load();
+    bool ac = g_app.acOnline.load();
+    int tgt = mode == 1 ? 120 : (mode == 2 ? 60 : (ac ? 120 : 60));
+    int old = g_app.targetFps.exchange(tgt);
+    llog("power sync (" + why + "): mode=" + std::to_string(mode) + " ac=" + std::to_string((int)ac) + " targetFps=" + std::to_string(tgt) + (old != tgt ? " (was " + std::to_string(old) + ")" : ""));
+    if (old != tgt || force) {
+        vddSetRefresh(tgt);
+        if (g_app.connected.load()) sendDisplayInfo();
+        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
 }
 
 // ============================================================================ ADB
@@ -706,6 +809,7 @@ struct Capture {
     bool hasFrame = false;
     // GPU path: D3D11 VideoProcessor BGRA -> NV12 texture, fed directly to NVENC (DIRECTX device).
     bool gpuPath = false;
+    int generation = 0; // incremented on every successful init (worker rebinds encoder when GPU textures change)
     ComPtr<ID3D11VideoDevice> vdev;
     ComPtr<ID3D11VideoContext> vctx;
     ComPtr<ID3D11VideoProcessorEnumerator> vpenum;
@@ -801,6 +905,13 @@ struct Capture {
         hr = output1->DuplicateOutput(dev.Get(), &dupl);
         if (FAILED(hr)) { llog("capture: DuplicateOutput failed " + std::to_string((int)hr) + " on " + c.devName); return false; }
         llog("capture: selected " + c.devName + " " + std::to_string(w) + "x" + std::to_string(h) + (c.primary ? " primary" : " secondary") + (c.vdd ? " vdd" : "") + " adapter=" + c.adapterName);
+        if (!c.primary) {
+            {
+                std::lock_guard<std::mutex> lk(g_dispMu);
+                g_vddDisplay = c.devName;
+            }
+            vddSetRefresh(g_app.targetFps.load());
+        }
 
         // Optional GPU zero-copy path: only when the captured desktop already matches the stream
         // geometry (native VDD 1920x1200@120). D3D11 VideoProcessor converts BGRA -> NV12 on the GPU
@@ -874,6 +985,7 @@ struct Capture {
             if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) { llog("capture: CreateTexture2D failed"); return false; }
             llog("capture: CPU staging path active");
         }
+        generation++;
         return true;
     }
 
@@ -1249,6 +1361,46 @@ struct Encoder {
         return true;
     }
 
+    /** Change encoder frame rate (Adaptive Power Sync 120 <-> 60) via seamless reconfigure. */
+    bool setFps(int newFps) {
+        if (!api || !session) return false;
+        NV_ENC_CONFIG cfg = baseCfg;
+        uint32_t vbvBytes = bitrate / (uint32_t)newFps;
+        if (vbvBytes < 16384) vbvBytes = 16384;
+        cfg.frameIntervalP = 1;
+        cfg.gopLength = 240;
+        cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        cfg.rcParams.averageBitRate = bitrate;
+        cfg.rcParams.maxBitRate = bitrate;
+        cfg.rcParams.vbvBufferSize = vbvBytes;
+        cfg.rcParams.vbvInitialDelay = vbvBytes;
+        NV_ENC_RECONFIGURE_PARAMS rp{};
+        rp.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        rp.reInitEncodeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        rp.reInitEncodeParams.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
+        rp.reInitEncodeParams.presetGUID = NV_ENC_PRESET_P2_GUID;
+        rp.reInitEncodeParams.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        rp.reInitEncodeParams.encodeWidth = (uint32_t)w;
+        rp.reInitEncodeParams.encodeHeight = (uint32_t)h;
+        rp.reInitEncodeParams.darWidth = (uint32_t)w;
+        rp.reInitEncodeParams.darHeight = (uint32_t)h;
+        rp.reInitEncodeParams.frameRateNum = (uint32_t)newFps;
+        rp.reInitEncodeParams.frameRateDen = 1;
+        rp.reInitEncodeParams.enableEncodeAsync = 0;
+        rp.reInitEncodeParams.enablePTD = 1;
+        rp.reInitEncodeParams.maxEncodeWidth = (uint32_t)w;
+        rp.reInitEncodeParams.maxEncodeHeight = (uint32_t)h;
+        rp.reInitEncodeParams.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+        rp.reInitEncodeParams.encodeConfig = &cfg;
+        rp.forceIDR = 0;
+        rp.resetEncoder = 0;
+        NVENCSTATUS rst = api->nvEncReconfigureEncoder(session, &rp);
+        if (rst != NV_ENC_SUCCESS) { llog("reconfig fps nvenc status=" + std::to_string((int)rst)); return false; }
+        fps = newFps;
+        baseCfg = cfg;
+        return true;
+    }
+
     void shutdown() {
         if (api && session) {
             if (bitstream) { api->nvEncDestroyBitstreamBuffer(session, bitstream); bitstream = nullptr; }
@@ -1339,7 +1491,9 @@ static void streamWorkerThread() {
     }
     Encoder enc;
     int curBitrate = g_app.bitrateMbps.load();
-    if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
+    int curFps = g_app.targetFps.load();
+    if (curFps != 60 && curFps != 120) curFps = kStreamFps;
+    if (!enc.init(kStreamW, kStreamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
         setStatus("NVENC init failed", enc.err);
         g_app.streaming.store(false);
         g_app.workerRunning.store(false);
@@ -1350,8 +1504,9 @@ static void streamWorkerThread() {
     std::vector<uint8_t> pkt;
     pkt.reserve(2 << 20);
     std::atomic<uint32_t> seq{0};
-    uint64_t frameDurUs = (uint64_t)(1000000.0 / kStreamFps + 0.5);
+    uint64_t frameDurUs = (uint64_t)(1000000.0 / curFps + 0.5);
     uint64_t nextDeadline = nowUs();
+    bool firstFrameLogged = false;
     bool forceIdr = false;
     uint64_t caps = 0, encs = 0, sends = 0;
     uint64_t bytes = 0, lastSecond = nowUs();
@@ -1370,6 +1525,7 @@ static void streamWorkerThread() {
     g_app.renderedSeq.store(-1);
     g_app.creditSkips.store(0);
     g_app.effectiveBitrateMbps.store(curBitrate);
+    int capGen = cap.generation;
     int curPreset = curBitrate;
     uint32_t seenPresetNonce = g_app.presetNonce.load();
     int holdSecs = 4, calmSecs = 0, calmNeed = 30, observeUpSecs = 0, upFailures = 0;
@@ -1433,6 +1589,23 @@ static void streamWorkerThread() {
             now = nowUs();
         }
 
+        // capture re-init (VDD refresh/topology change) invalidates GPU D3D11 device/textures -> rebind encoder
+        if (cap.generation != capGen) {
+            capGen = cap.generation;
+            if (cap.gpuPath || enc.d3dMode) {
+                enc.shutdown();
+                if (!enc.init(kStreamW, kStreamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
+                    setStatus("NVENC re-init after capture reset failed", enc.err);
+                    break;
+                }
+                forceIdr = true;
+                holdSecs = 6; // decoder/panel settle time after a refresh switch
+                skipWin[0] = skipWin[1] = skipWin[2] = 0; skipWinSum = 0;
+                calmSecs = 0;
+                llog(std::string("encoder rebound after capture re-init (") + (cap.gpuPath ? "gpu" : "cpu") + " gen=" + std::to_string(capGen) + ")");
+            }
+        }
+
         // user preset change -> adopt it as the new effective target (adaptive controller restarts)
         int presetReq = g_app.bitrateMbps.load();
         uint32_t nonceReq = g_app.presetNonce.load();
@@ -1444,6 +1617,27 @@ static void streamWorkerThread() {
             holdSecs = 2;
             skipWin[0] = skipWin[1] = skipWin[2] = 0; skipWinIdx = 0; skipWinSum = 0;
             calmSecs = 0; calmNeed = 30; observeUpSecs = 0; upFailures = 0; autoUp = true;
+        }
+
+        // Adaptive Power Sync: 120 <-> 60 fps changes (VDD refresh + encoder + tablet Surface are switched together)
+        int wantFps = g_app.targetFps.load();
+        if (wantFps != curFps && (wantFps == 60 || wantFps == 120)) {
+            int oldFps = curFps;
+            bool reconf = enc.setFps(wantFps);
+            bool okFps = reconf;
+            if (!okFps) {
+                enc.shutdown();
+                okFps = enc.init(kStreamW, kStreamH, wantFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr);
+            }
+            if (!okFps) { setStatus("NVENC fps re-init failed", enc.err); break; }
+            curFps = wantFps;
+            frameDurUs = (uint64_t)(1000000.0 / curFps + 0.5);
+            nextDeadline = nowUs();
+            forceIdr = true;
+            holdSecs = 6; // decoder/panel settle time after a refresh switch
+            skipWin[0] = skipWin[1] = skipWin[2] = 0; skipWinSum = 0;
+            calmSecs = 0;
+            llog("stream fps " + std::to_string(oldFps) + "->" + std::to_string(curFps) + (reconf ? " (reconfigure ok)" : " (encoder reinit)"));
         }
 
         // credit limiter (v1.1): keep in-flight frames bounded. If the device is momentarily behind,
@@ -1496,6 +1690,8 @@ static void streamWorkerThread() {
         if (g_app.forceIdr.exchange(false)) forceIdr = true;
         NalSummary nal;
         if (!enc.encode(cap.gpuPath ? nullptr : nv12.data(), captureUs, frameDurUs, forceIdr, bs, nal)) {
+            static int encErrLogs = 0;
+            if (encErrLogs < 3) { encErrLogs++; llog("encode error: " + enc.err); }
             setStatus("encode error", enc.err);
             Sleep(50);
             continue;
@@ -1537,6 +1733,10 @@ static void streamWorkerThread() {
             break;
         }
         uint64_t tS1 = nowUs();
+        if (!firstFrameLogged) {
+            firstFrameLogged = true;
+            llog("first frame sent +" + std::to_string((tS1 - g_launchBeginUs.load()) / 1000) + "ms after launch");
+        }
         if (got) { g_dbgGrabUs += (tG1 - tG0); g_dbgConvUs += (tC1 - tG1); g_dbgEncUs += (tE1 - tC1); g_dbgSendUs += (tS1 - tE1); g_dbgFrames++; }
         bytes += bs.size();
         sentFrames++;
@@ -1799,12 +1999,16 @@ static void telemetryThread() {
             "\"battery\":{\"percent\":%d,\"ac\":%s},"
             "\"ping\":{\"host\":\"1.1.1.1\",\"ms\":%.0f},"
             "\"stream\":{\"live\":%s,\"bitrateMbps\":%.2f,\"targetMbps\":%d,\"presetMbps\":%d,\"captureFps\":%.2f,\"encodeFps\":%.2f,\"sendFps\":%.2f,\"dropped\":%u,\"latencyMs\":%.2f,\"inFlight\":%u,\"encoder\":\"%s\"},"
+            "\"power\":{\"syncMode\":\"%s\",\"ac\":%s,\"targetFps\":%d},"
             "\"activeApp\":\"%s\"}",
             (unsigned long long)nowUs(), std::isnan(cpu) ? -1.0 : cpu, gpuJson.c_str(), ramUsedMb, ramTotalMb,
             battPct, ac ? "true" : "false", std::isnan(pingMs) ? 0.0 : pingMs,
             live ? "true" : "false", sMbps, g_app.effectiveBitrateMbps.load(), g_app.bitrateMbps.load(),
             sCap, sEnc, sSend, sDrop, sLat, sInFlight,
-            live ? "NVENC HEVC" : "idle", jsonEscape(app).c_str());
+            live ? "NVENC HEVC" : "idle",
+            g_app.syncMode.load() == 0 ? "auto" : (g_app.syncMode.load() == 1 ? "performance" : "saver"),
+            g_app.acOnline.load() ? "true" : "false", g_app.targetFps.load(),
+            jsonEscape(app).c_str());
         sendTelemetry(buf);
         Sleep(1000);
     }
@@ -1860,6 +2064,7 @@ static bool startVideoStream() {
 
 
 static void doLaunch() {
+    g_launchBeginUs.store(nowUs());
     llog("doLaunch begin");
     disconnectAll();
     std::string err;
@@ -1918,6 +2123,7 @@ static void doLaunch() {
     g_app.mode.store(0);
     uint8_t modePayload[4] = {0, 0, 0, 0};
     sendCtrl(2, modePayload, 4);
+    sendDisplayInfo();
     bool vs = startVideoStream();
     llog(std::string("startVideoStream=") + (vs ? "true" : "false"));
     InvalidateRect(g_hwnd, nullptr, FALSE);
@@ -2001,6 +2207,12 @@ static void uiBuildButtons(float w) {
         bool active = conn && g_app.mode.load() == i;
         float x = 40.0f + i * 168.0f;
         g_buttons.push_back({20 + i, D2D1::RectF(x, 206, x + 168, 256), modes[i], active ? 2 : (conn ? 0 : 3), conn});
+    }
+    const wchar_t* pmodes[3] = {L"AUTO", L"120 FPS", L"60 FPS"};
+    const float optX0P = w - 40 - 26 - 360;
+    for (int i = 0; i < 3; i++) {
+        bool active = g_app.syncMode.load() == i;
+        g_buttons.push_back({60 + i, D2D1::RectF(optX0P + i * 122.0f, 664, optX0P + i * 122.0f + 116, 704), pmodes[i], active ? 2 : 0, true});
     }
     const int rates[5] = {25, 40, 60, 80, 120};
     const float optX0 = w - 40 - 26 - 456;
@@ -2334,10 +2546,40 @@ static void uiRender() {
         drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bBlack.Get() : (hot ? bText.Get() : bDim.Get()));
     }
 
+    // ---------------------------------------------------------------- Adaptive Power Sync row
+    D2D1_RECT_F pwr = D2D1::RectF(m, 652, w - m, 716);
+    panel(pwr, 20);
+    drawText(L"POWER SYNC", D2D1::RectF(m + 28, 664, m + 180, 704), g_fmtMonoMed.Get(), bDim.Get());
+    float psW = measureW(L"POWER SYNC", g_fmtMonoMed.Get());
+    {
+        int sm = g_app.syncMode.load();
+        const wchar_t* psDesc = sm == 0 ? L"AC 120 / BATTERY 60" : (sm == 1 ? L"ALWAYS 120 FPS" : L"ALWAYS 60 FPS");
+        drawText(psDesc, D2D1::RectF(m + 28 + psW + 18, 664, m + 360, 704), g_fmtMono.Get(), bFaint.Get());
+        wchar_t live[48];
+        int tf = g_app.targetFps.load();
+        bool ac = g_app.acOnline.load();
+        swprintf(live, 48, L"%s  LIVE %d FPS", ac ? L"AC" : L"BATTERY", tf);
+        const float optX0P = w - 40 - 26 - 360;
+        drawText(live, D2D1::RectF(m + 250, 664, optX0P - 16, 704), g_fmtMonoRight.Get(), tf == 60 ? bAccent.Get() : bText.Get());
+    }
+    for (auto& b : g_buttons) {
+        if (b.id < 60 || b.id > 62) continue;
+        int activeMode = g_app.syncMode.load();
+        bool active = activeMode == (b.id - 60);
+        bool hot = g_hotButton == b.id;
+        if (active) {
+            fillRR(b.rect, 20, bText.Get());
+        } else if (hot) {
+            fillRR(b.rect, 20, bCoreHover.Get());
+            strokeRR(b.rect, 20, bLine.Get(), 1.0f);
+        }
+        drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bBlack.Get() : (hot ? bText.Get() : bDim.Get()));
+    }
+
     // ---------------------------------------------------------------- footer hint
     drawText(L"TAP THE TABLET HUD OR ISLAND > BENCH TO SHOW THIS BOARD OVER THE LIVE STREAM",
-             D2D1::RectF(m, 652, w - 290, 678), g_fmtHint.Get(), bFaint.Get());
-    drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 652, w - m, 678), g_fmtHintR.Get(), bFaint.Get());
+             D2D1::RectF(m, 728, w - 290, 754), g_fmtHint.Get(), bFaint.Get());
+    drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 728, w - m, 754), g_fmtHintR.Get(), bFaint.Get());
 
     HRESULT hr = g_rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -2437,6 +2679,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         const int rates[5] = {25, 40, 60, 80, 120};
                         g_app.bitrateMbps.store(rates[id - 40]);
                         g_app.presetNonce.fetch_add(1);
+                    } else if (id >= 60 && id <= 62) {
+                        int sm = id - 60;
+                        g_app.syncMode.store(sm);
+                        saveSyncMode(sm);
+                        applyPowerSync("manual mode " + std::to_string(sm), false);
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                     break;
@@ -2448,6 +2695,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!g_app.connected.load()) doLaunch();
             return 0;
         }
+        case WM_POWERBROADCAST: {
+            if (wp == PBT_POWERSETTINGCHANGE && lp) {
+                POWERBROADCAST_SETTING* pbs = (POWERBROADCAST_SETTING*)lp;
+                if (memcmp(&pbs->PowerSetting, &kGuidAcdcPowerSource, sizeof(GUID)) == 0) {
+                    bool ac = queryAcOnline();
+                    bool changed = (ac != g_app.acOnline.load());
+                    g_app.acOnline.store(ac);
+                    applyPowerSync(changed ? (ac ? "AC online" : "AC lost") : "power event", false);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            return TRUE;
+        }
+        case WM_APP + 14:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_APP + 10: // island state changed
             updateIslandHookOnUi();
             return 0;
@@ -2498,6 +2761,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     findAdb();
 
     loadUiFonts();
+    g_app.syncMode.store(loadSyncMode());
+    g_app.acOnline.store(queryAcOnline());
+    {
+        int sm = g_app.syncMode.load();
+        bool ac = g_app.acOnline.load();
+        g_app.targetFps.store(sm == 1 ? 120 : (sm == 2 ? 60 : (ac ? 120 : 60)));
+    }
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&g_d2dFactory));
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)g_dwFactory.GetAddressOf());
     createTextFormats();
@@ -2509,7 +2779,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"LimitlessWindow";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassExW(&wc);
-    RECT wr = {0, 0, 940, 690};
+    RECT wr = {0, 0, 940, 760};
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     g_hwnd = CreateWindowExW(0, L"LimitlessWindow", L"Limitless", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                              CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, inst, nullptr);
@@ -2523,6 +2793,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         DwmSetWindowAttribute(g_hwnd, 36, &textCol, sizeof(textCol));
         DwmSetWindowAttribute(g_hwnd, 34, &borderCol, sizeof(borderCol));
     }
+    g_acNotify = RegisterPowerSettingNotification(g_hwnd, &kGuidAcdcPowerSource, DEVICE_NOTIFY_WINDOW_HANDLE);
+    detectVddDisplay();
+    applyPowerSync("startup", true);
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     SetTimer(g_hwnd, 1, 500, nullptr);

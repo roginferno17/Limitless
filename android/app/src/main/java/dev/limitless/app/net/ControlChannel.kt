@@ -24,6 +24,7 @@ interface ControlListener {
     fun onIslandConfig(hoverMs: Int, dismissMs: Int, animMs: Int) {}
     fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {}
     fun onHotkey(id: Int) {}
+    fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {}
 }
 
 /** Control channel: duplex small messages on 127.0.0.1:44002. */
@@ -147,6 +148,12 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                     }
                     Proto.T_HOTKEY -> if (p.size >= 2) {
                         listener?.onHotkey(bb.getShort(0).toInt() and 0xFFFF)
+                    }
+                    Proto.T_DISPLAY_INFO -> if (p.size >= 12) {
+                        val w = bb.getShort(0).toInt() and 0xFFFF
+                        val h = bb.getShort(2).toInt() and 0xFFFF
+                        val hz = bb.getShort(4).toInt() and 0xFFFF
+                        if (hz == 60 || hz == 120) listener?.onDisplayInfo(w, h, hz)
                     }
                     else -> Log.d(TAG, "control msg type=${msg.type} len=${p.size}")
                 }

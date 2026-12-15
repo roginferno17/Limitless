@@ -38,6 +38,8 @@ object AppState {
     @Volatile var token: Int = 0
     @Volatile var mode: Int = Proto.MODE_SECONDARY
     @Volatile var refreshHz: Float = 0f
+    /** Target refresh requested by host Adaptive Power Sync (120 or 60). */
+    @Volatile var hostRefreshHz: Int = 120
     @Volatile var panelWidth: Int = 2560
     @Volatile var panelHeight: Int = 1600
     @Volatile var lastPcTelemetry: String = ""

@@ -346,7 +346,8 @@ class DashboardView(context: Context) : View(context) {
 
         Art.dot(c, x + 6f * u, top + 11f * u, 5f * u, if (valD != null) Palette.ACCENT else Palette.TEXT_FAINT)
         Art.text(c, label, x + 24f * u, top + 19f * u, 20f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.16f)
-        val rightTxt = pc?.encoder?.let { String.format(Locale.US, "%s  /  TARGET %d", it.uppercase(Locale.US), 120) } ?: "TARGET 120 FPS"
+        val targetFps = pc?.targetFps ?: AppState.hostRefreshHz
+        val rightTxt = pc?.encoder?.let { String.format(Locale.US, "%s  /  TARGET %d", it.uppercase(Locale.US), targetFps) } ?: String.format(Locale.US, "TARGET %d FPS", targetFps)
         Art.text(c, rightTxt, right, top + 19f * u, 16f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
 
         val numBase = top + 250f * u

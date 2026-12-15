@@ -99,6 +99,35 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         if (!secondary) cursorView.updateCursor(-100f, -100f, false)
         benchOverlay.visibility = if (secondary && AppState.benchVisible) View.VISIBLE else View.GONE
         if (benchOverlay.visibility == View.VISIBLE) benchOverlay.invalidate()
+        if (secondary) applyRefresh(AppState.hostRefreshHz)
+    }
+
+    /** Adaptive Power Sync: switch Surface frame rate + tablet panel refresh (120 <-> 60 Hz). */
+    private fun applyRefresh(hz: Int) {
+        val h = if (hz == 60) 60 else 120
+        AppState.hostRefreshHz = h
+        try {
+            surfaceView.holder.surface?.setFrameRate(h.toFloat(), android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+        } catch (_: Throwable) {
+        }
+        try {
+            @Suppress("DEPRECATION")
+            val d = display ?: windowManager.defaultDisplay
+            val modes = d.supportedModes
+            val target = modes.filter { Math.abs(it.refreshRate - h.toFloat()) < 1.5f }
+                .maxByOrNull { it.physicalWidth.toLong() * it.physicalHeight.toLong() }
+            if (target != null) {
+                if (window.attributes.preferredDisplayModeId != target.modeId) {
+                    val lp = window.attributes
+                    lp.preferredDisplayModeId = target.modeId
+                    window.attributes = lp
+                }
+                AppState.refreshHz = target.refreshRate
+            }
+            Log.i(TAG, "host refresh request ${h}Hz (panel mode=${target?.modeId} ${target?.refreshRate}Hz)")
+        } catch (t: Throwable) {
+            Log.w(TAG, "applyRefresh: $t")
+        }
     }
 
     private fun toggleBench() {
@@ -181,6 +210,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
                 2 -> setMode((AppState.mode + 1) % 4, true)
             }
         }
+    }
+
+    override fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {
+        runOnUiThread { applyRefresh(refreshHz) }
     }
 
     // ------------------------------------------------------------ IslandView.Listener
@@ -309,7 +342,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         AppState.surface = holder.surface
         if (Build.VERSION.SDK_INT >= 31) {
             try {
-                holder.surface.setFrameRate(120f, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                holder.surface.setFrameRate(AppState.hostRefreshHz.toFloat(), android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             } catch (t: Throwable) {
                 Log.w(TAG, "setFrameRate: $t")
             }
@@ -320,7 +353,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         AppState.surface = holder.surface
         if (Build.VERSION.SDK_INT >= 31) {
             try {
-                holder.surface.setFrameRate(120f, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                holder.surface.setFrameRate(AppState.hostRefreshHz.toFloat(), android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             } catch (_: Throwable) {
             }
         }
