@@ -218,11 +218,16 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   paper-white canvas, light DWM caption (`RGB 251,248,249`), white capsule CTA with crimson trailing circle,
   gradient rounded benchmark hero card with white/blush metrics and chart, white row cards with gradient active pills,
   and the infinity-loop brand mark.
-- **Icons**: `Textured Infinity Within Burgundy Brush Ring.png` is fitted to a deep-ink rounded square master and
-  exported to `windows/assets/limitless.ico` (16-256 px, embedded via `windows/limitless.rc`, `IDI` id 1 loaded into
-  `WNDCLASSEXW.hIcon/hIconSm`) and Android `res/mipmap-anydpi-v26/ic_launcher[_round].xml` adaptive icon
-  (`@color/ic_launcher_background` `#060304` + `drawable/ic_launcher_foreground.png` 432 px safe-zone art) plus legacy
-  `mipmap-*` PNGs; manifest declares `android:icon` + `android:roundIcon`.
+- **Icons**: `Textured Infinity Within Burgundy Brush Ring.png` is cropped to a tight square around the red brush ring +
+  infinity art (source alpha bbox ~973x941, crop side 985 px centered at 761,512) and scaled to fill the icon so only
+  the circle + infinity are visible (no wide padding/outer card). Windows `windows/assets/limitless.ico` (16/20/24/32/40/
+  48/64/128/256 px, each frame rendered from the high-res crop; embedded via `windows/limitless.rc`, `IDI` id 1 loaded
+  into `WNDCLASSEXW.hIcon/hIconSm`) and Android legacy `mipmap-*` normal/round PNGs (48..192 px) use a full-canvas dark
+  circular badge (`#060304`, transparent corners) with the enlarged art (~99% width); Android adaptive icon
+  (`res/mipmap-anydpi-v26/ic_launcher[_round].xml`, background `@color/ic_launcher_background` `#060304` +
+  `drawable/ic_launcher_foreground.png` 432 px transparent foreground with the art scaled to 280 px centered inside the
+  visible 72 dp / 288 px viewport) fills the launcher mask with the circle + infinity. Manifest declares
+  `android:icon` + `android:roundIcon`.
 
 ## 13. Tablet audio route (TABLET AUDIO)
 

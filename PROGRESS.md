@@ -623,3 +623,20 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Chord [ + ]**: with cursor at `1000,500` hold `[`+`]` -> locked Laptop `0,0-1920,1080`; with cursor at `2880,600` -> locked Tablet `1920,0-3840,1200`; sequential `[` then `]` produced 0 new lock log lines; `Ctrl+Alt+L` unlocked after each.
 - **UI**: host screenshot confirmed the new hint line fits without clipping.
 - **Streaming/final state**: ~120 fps sent, `devFps` ~119.5-120.5, drops 0, skip 0; final state unlocked, Secondary Display streaming, host running updated build.
+
+## 2026-12-15 - Session 25 (Zoom app icon so only the red brush circle + infinity fill the icon, Windows + Android)
+
+### Request
+- Increase the app icon scale so only the red circle and infinity icon are visible, for both devices (Windows host + Android tablet).
+
+### Fix
+- **Source crop/scale**: original icon generation fitted the whole 1536x1024 RGBA source canvas (huge transparent side margins), leaving the circle + infinity at only ~59-63% of icon width inside a wide deep-ink rounded square. Cropped the source to a tight square around the art (alpha bbox `275,42-1247,982` = 973x941, center `761,512`; crop side 985 px) and scaled it to fill.
+- **Windows `windows/assets/limitless.ico`**: regenerated all 9 frames `(16,20,24,32,40,48,64,128,256)` directly from the high-res crop with `#060304` dark circular badge and transparent corners; the red ring + infinity now fill ~99% of each icon frame. Rebuilt `Limitless.exe` (RC icon) and verified extracted 32 px executable icon.
+- **Android adaptive icon**: replaced `res/drawable/ic_launcher_foreground.png` (432x432 transparent) with the enlarged art resized to 280 px centered inside the visible 72 dp / 288 px viewport over `@color/ic_launcher_background` `#060304`; removed the small inner rounded-square tile. Verified previews with circle and rounded-square launcher masks.
+- **Android legacy mipmaps**: regenerated `mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher.png` and `ic_launcher_round.png` (48/72/96/144/192 px) as full-canvas dark circular badges with transparent corners and enlarged art (~99% width).
+- **Build/install**: rebuilt Windows host + `assembleDebug`, installed APK on `dd5697a0` (`lastUpdateTime=2026-12-15 19:25:08`), restarted host `--autolaunch`.
+- **Docs**: updated `ARCHITECTURE.md` section 12, `PIPELINE.md`, `BENCHMARKS.md`.
+
+### Verified
+- **Windows**: `limitless.ico` sizes confirmed `(16,20,24,32,40,48,64,128,256)`, 256 px corner `(0,0,0,0)`; extracted 32 px icon from rebuilt exe shows enlarged ring + infinity; host running/streaming ~120 fps, 0 drops.
+- **Android**: foreground 432x432 alpha bbox `78,82-354,349` (280 px art; ring ~277 px vs previous 171 px, ~1.62x); legacy 192 px icon circular badge with ring/infinity filling frame; APK entries updated (foreground 88,934 B; xxxhdpi 39,184 B) and install succeeded.
