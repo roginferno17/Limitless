@@ -23,9 +23,11 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [ ] QSV (oneVPL) encoder + A/B benchmark
 - [ ] PresentMon gaming-impact matrix
 
-## Phase 3 — Genuine extended display `[~]`
-- [~] Signed VDD 26.12.3 downloaded + signature Valid + Limitless `vdd_settings.xml` + elevated install script; `pnputil` hung / UpdateDriver error 0xE000020B → use VirtualDriverControl 2.0.1 or manual Device Manager "Add legacy hardware (Have Disk)" step
-- [ ] Capture VDD monitor (native 1920×1200@120, no letterbox); arrangement persistence; S23 unaffected verify
+## Phase 3 — Genuine extended display `[x]`
+- [x] Signed VDD 26.12.3 installed (driver package imported as `oem168.inf`, device `ROOT\MTTVDD\0000` OK, no reboot); `vdd_settings.xml` exposes 1920×1200@120/60, 2560×1600@120/60, 1600×1000@120/60
+- [x] Extend topology: laptop panel 1920×1080@144 primary + VDD 1920×1200@120 extended right at (1920,0); saved via SetDisplayConfig (SDC_SAVE_TO_DATABASE)
+- [x] Host captures the VDD/secondary DXGI output (adapter+output enumeration, primary fallback); native 1920×1200@120, no letterbox; verified with a window placed on the extended display showing only on the tablet (120 fps, 0 drops, E2E p50 20.7 / p95 31.6 ms at 40 Mbps preset)
+- [ ] Reboot persistence check; S23/tethering unaffected sanity; 2560×1600@120 extended mode re-test with v1.1 credit limiter; adaptive bitrate for 60–120 Mbps presets on high-entropy content
 
 ## Phase 4 — Instant launch, connectivity, Adaptive Power Sync `[~]`
 - [x] Native Windows tray-less app (Direct2D UI), device guard, one-click Launch → `am start` with signed token, auto-connect 3 channels

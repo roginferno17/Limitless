@@ -143,6 +143,14 @@ Measured on the same setup (i7-12700H + RTX 4060 Laptop, Xiaomi Pad 5 `dd5697a0`
 - Android changes: CursorView caches the HUD string and invalidates only the union of old/new cursor rects (? 70?60 px instead of full 2560?1600 at 60 Hz) and the HUD rect on change; `VideoServer` pools compressed-frame buffers (8-buffer pool, 128 KB min) and `VideoDecoder` keeps only `captureUs` per seq and recycles buffers right after queueing into MediaCodec (no per-frame ByteArray/Frame retention / GC churn).
 - Not yet measured / still open: full D3D11 zero-copy NVENC input (this pass keeps CPU AVX2 conversion + CUDA upload), QSV encode path, PresentMon gaming FPS impact, cold/warm startup timings, 30?60 min soak + external glass-to-glass latency.
 
-## 4. Phase 3 — extended display (to fill; VDD install pending)
+## 4. Phase 3 — genuine extended display (signed VDD 26.12.3, installed 2026-12-15)
+
+- **Install**: release-signed VDD 26.12.3 imported as `oem168.inf` (SignPath Foundation signature Valid); root device `ROOT\MTTVDD\0000` installed via SetupAPI + `UpdateDriverForPlugAndPlayDevicesW` — Status OK, no reboot. Modes enumerated on the VDD output: 1920×1200@120/60, 2560×1600@120/60, 1600×1000@120/60.
+- **Topology (saved)**: `\\.\DISPLAY1` Intel Iris Xe (laptop panel) 1920×1080@144 primary at (0,0); `\\.\DISPLAY9` VDD (NVIDIA RTX 4060 adapter) 1920×1200@120 extended at (1920,0).
+- **Capture**: `Limitless.exe` enumerates all attached DXGI outputs across hardware adapters and prefers the extended/VDD output (`\.\DISPLAY9 1920x1200 secondary`, selected in ~300 ms after launch); primary fallback kept for single-display mirroring. Stream is native 1920×1200 (letterbox bars removed; AVX2 converter fast path).
+- **Functional proof**: Notepad placed at screen coordinates (2100,120) (extended display) renders on the tablet at 1920×1200 full-screen and is absent from the laptop's primary desktop.
+- **Performance (default 40 Mbps CBR target, 20 s soak, VDD wallpaper desktop)**: host sent avg **119.89 fps** (min 118.8), tablet presented avg **119.52 fps**, E2E min 15.5 / **p50 20.7 / p95 31.6 ms**, **0 drops**, 2 credit skips, host CPU 64% of one core, actual bitrate ~18 Mbps. Fresh DXGI frames ~102.6/s (Desktop Duplication emits on change; encoder repeats last frame to keep 120 fps cadence).
+- **Bitrate vs decoder budget on high-entropy content**: on the detailed VDD wallpaper a 60 Mbps CBR target produced ~30 Mbps actual, pushing tablet decode to its 8.33 ms budget → E2E ~38–42 ms, credit limiter trimmed to ~112–115 fps (0 drops, latency bounded). 40 Mbps target (~18 Mbps actual) sustains 120 fps / E2E p50 20.7 ms. Default preset changed to 40 Mbps; 25/60/80/120 remain selectable. Adaptive bitrate (lower target when backlog grows) is the planned follow-up for 60–120 Mbps gaming presets.
+- Not yet measured: 2560×1600@120 extended mode with v1.1 limiter, reboot persistence, gaming-content bitrate/latency matrix on the extended display.
 ## 5. Phase 4 — startup timings (to fill)
 ## 6. Phase 10 — game FPS impact matrix (to fill)

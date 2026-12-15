@@ -71,7 +71,7 @@ struct AppState {
     std::atomic<bool> connected{false};
     std::atomic<bool> streaming{false};
     std::atomic<int> mode{0};
-    std::atomic<int> bitrateMbps{60};
+    std::atomic<int> bitrateMbps{40}; // VDD extended desktop (1920x1200@120): 40 Mbps CBR keeps tablet decode within budget
     std::atomic<uint32_t> token{0};
     std::atomic<bool> stopWorker{false};
     std::atomic<bool> workerRunning{false};
@@ -708,24 +708,81 @@ struct Capture {
         staging.Reset();
         ctx.Reset();
         dev.Reset();
+        mapped = nullptr;
+        mappedPitch = 0;
+        hasFrame = false;
+
+        // Enumerate every attached output on hardware adapters. When a secondary/extended display exists
+        // (the Limitless Virtual Display Driver), capture that output; otherwise fall back to the primary display.
+        ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) { llog("capture: CreateDXGIFactory1 failed"); return false; }
+        struct Cand {
+            ComPtr<IDXGIAdapter1> adapter;
+            ComPtr<IDXGIOutput> output;
+            DXGI_OUTPUT_DESC od{};
+            bool primary = false;
+            bool vdd = false;
+            std::string devName, adapterName, friendly;
+        };
+        std::vector<Cand> cands;
+        for (UINT ai = 0;; ai++) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 ad{};
+            adapter->GetDesc1(&ad);
+            if (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+            char an[128] = {};
+            WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, an, sizeof(an), nullptr, nullptr);
+            for (UINT oi = 0;; oi++) {
+                ComPtr<IDXGIOutput> output;
+                if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC od{};
+                if (FAILED(output->GetDesc(&od))) continue;
+                if (od.AttachedToDesktop) {
+                    Cand c;
+                    c.adapter = adapter;
+                    c.output = output;
+                    c.od = od;
+                    c.adapterName = an;
+                    char dn[64] = {};
+                    WideCharToMultiByte(CP_UTF8, 0, od.DeviceName, -1, dn, sizeof(dn), nullptr, nullptr);
+                    c.devName = dn;
+                    MONITORINFOEXW mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(od.Monitor, &mi)) c.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                    DISPLAY_DEVICEW dd{};
+                    dd.cb = sizeof(dd);
+                    if (EnumDisplayDevicesW(od.DeviceName, 0, &dd, 0)) {
+                        char fn[128] = {};
+                        WideCharToMultiByte(CP_UTF8, 0, dd.DeviceString, -1, fn, sizeof(fn), nullptr, nullptr);
+                        c.friendly = fn;
+                        if (c.friendly.find("Virtual Display") != std::string::npos) c.vdd = true;
+                    }
+                    int cw = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
+                    int ch = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
+                    llog("capture cand: " + c.devName + " " + std::to_string(cw) + "x" + std::to_string(ch) +
+                         (c.primary ? " primary" : " secondary") + (c.vdd ? " vdd" : "") + " adapter=" + c.adapterName + " friendly=" + c.friendly);
+                    cands.push_back(c);
+                }
+            }
+        }
+        if (cands.empty()) { llog("capture: no attached outputs found"); return false; }
+        int pick = -1;
+        for (int k = 0; k < (int)cands.size(); k++) if (cands[k].vdd && !cands[k].primary) { pick = k; break; }
+        if (pick < 0) for (int k = 0; k < (int)cands.size(); k++) if (!cands[k].primary) { pick = k; break; }
+        if (pick < 0) for (int k = 0; k < (int)cands.size(); k++) if (cands[k].primary) { pick = k; break; }
+        if (pick < 0) pick = 0;
+        Cand& c = cands[pick];
+        rect = c.od.DesktopCoordinates;
+        w = c.od.DesktopCoordinates.right - c.od.DesktopCoordinates.left;
+        h = c.od.DesktopCoordinates.bottom - c.od.DesktopCoordinates.top;
         D3D_FEATURE_LEVEL fl;
-        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
-        if (FAILED(hr)) return false;
-        ComPtr<IDXGIDevice> dxgiDev;
-        if (FAILED(dev.As(&dxgiDev))) return false;
-        ComPtr<IDXGIAdapter> adapter;
-        if (FAILED(dxgiDev->GetAdapter(&adapter))) return false;
-        ComPtr<IDXGIOutput> output;
-        if (FAILED(adapter->EnumOutputs(0, &output))) return false;
-        DXGI_OUTPUT_DESC od{};
-        output->GetDesc(&od);
-        rect = od.DesktopCoordinates;
-        w = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
-        h = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
+        HRESULT hr = D3D11CreateDevice(c.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+        if (FAILED(hr)) { llog("capture: D3D11CreateDevice failed " + std::to_string((int)hr)); return false; }
         ComPtr<IDXGIOutput1> output1;
-        if (FAILED(output.As(&output1))) return false;
+        if (FAILED(c.output.As(&output1))) { llog("capture: IDXGIOutput1 QI failed"); return false; }
         hr = output1->DuplicateOutput(dev.Get(), &dupl);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) { llog("capture: DuplicateOutput failed " + std::to_string((int)hr) + " on " + c.devName); return false; }
         D3D11_TEXTURE2D_DESC sd{};
         sd.Width = w;
         sd.Height = h;
@@ -735,10 +792,8 @@ struct Capture {
         sd.SampleDesc.Count = 1;
         sd.Usage = D3D11_USAGE_STAGING;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) return false;
-        mapped = nullptr;
-        mappedPitch = 0;
-        hasFrame = false;
+        if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) { llog("capture: CreateTexture2D failed"); return false; }
+        llog("capture: selected " + c.devName + " " + std::to_string(w) + "x" + std::to_string(h) + (c.primary ? " primary" : " secondary") + (c.vdd ? " vdd" : "") + " adapter=" + c.adapterName);
         return true;
     }
 

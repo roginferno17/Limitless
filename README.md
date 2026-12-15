@@ -16,7 +16,7 @@ Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `
 
 ## Status
 
-Feature MVP is live: 120 Hz HEVC desktop streaming to the tablet (~119–120 fps presented, 0 drops), Six Eyes telemetry, Control Deck RPCs, Hybrid mode, Limitless Island and native cursor overlay. Virtual Display Driver installation is pending the Windows Security confirmation prompt. See `PIPELINE.md` / `PROGRESS.md`.
+Feature MVP is live on a genuine extended display: the signed Virtual Display Driver is installed (1920×1200@120 extended to the right of the laptop panel), `Limitless.exe` captures the VDD output natively without letterbox (~119–120 fps presented, 0 drops), with Six Eyes telemetry, Control Deck RPCs, Hybrid mode, Limitless Island, live dual-screen benchmark board and native cursor overlay. See `PIPELINE.md` / `PROGRESS.md`.
 
 ## Quick build
 
