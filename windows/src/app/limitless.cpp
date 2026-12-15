@@ -405,11 +405,15 @@ struct DisplayLockState {
 static std::mutex g_dlMu;
 static DisplayLockState g_dl;
 
-static constexpr int kDisplayLockHotkeyId = 0x4C44;
+static constexpr int kDisplayLockHotkeyId = 0x4C44;          // Ctrl+Alt+L (configurable): toggle / unlock
+static constexpr int kDisplayLockLaptopHotkeyId = 0x4C45;    // Ctrl+[: lock Laptop / primary
+static constexpr int kDisplayLockTabletHotkeyId = 0x4C46;    // Ctrl+]: lock Tablet / VDD
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
 #endif
 static std::atomic<bool> g_dlHotkeyOk{false};
+static std::atomic<bool> g_dlLaptopHotkeyOk{false};
+static std::atomic<bool> g_dlTabletHotkeyOk{false};
 static std::string g_dlHotkeyLabel = "Ctrl+Alt+L";
 static UINT g_dlHotkeyMods = MOD_CONTROL | MOD_ALT;
 static UINT g_dlHotkeyVk = 'L';
@@ -524,6 +528,22 @@ static void registerDisplayLockHotkey(HWND hwnd) {
         llog("display lock: hotkey busy/unavailable: " + norm);
     }
     if (!ok) llog("display lock: ERROR no unlock hotkey could be registered");
+    // Dedicated target hotkeys: Ctrl+[ -> Laptop, Ctrl+] -> Tablet. The [ + ] chord (current display)
+    // is detected in the 4 ms cursor thread with GetAsyncKeyState (no keyboard hook).
+    struct TargetHotkey { int id; UINT mods; UINT vk; const char* label; std::atomic<bool>* okFlag; };
+    const TargetHotkey targets[] = {
+        {kDisplayLockLaptopHotkeyId, MOD_CONTROL, VK_OEM_4, "Ctrl+[ -> Laptop", &g_dlLaptopHotkeyOk},
+        {kDisplayLockTabletHotkeyId, MOD_CONTROL, VK_OEM_6, "Ctrl+] -> Tablet", &g_dlTabletHotkeyOk},
+    };
+    for (const auto& th : targets) {
+        if (RegisterHotKey(hwnd, th.id, th.mods | MOD_NOREPEAT, th.vk)) {
+            th.okFlag->store(true);
+            llog(std::string("display lock hotkey registered: ") + th.label);
+        } else {
+            th.okFlag->store(false);
+            llog(std::string("display lock: hotkey busy/unavailable: ") + th.label);
+        }
+    }
 }
 
 static std::string wideToUtf8Small(const wchar_t* ws) {
@@ -777,24 +797,29 @@ static bool applyDisplayLock(const DisplayTarget& t, bool moveInto, const char* 
         err = "no target display";
         return false;
     }
+    // Serialize the whole update with the 4 ms watchdog and release path so a target switch cannot be
+    // overwritten by the old rect mid-flight.
+    std::lock_guard<std::mutex> lk(g_dlMu);
+    // Decide whether the cursor must move before changing the clip (ClipCursor itself can clamp the
+    // cursor onto the new rect's edge). Then apply the clip first so SetCursorPos is not clamped by an
+    // old lock rectangle when switching targets (e.g. Tablet -> Laptop via Ctrl+[/Ctrl+]).
+    bool needMove = false;
     if (moveInto) {
         POINT pt{};
-        if (!GetCursorPos(&pt) || pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom) {
-            SetCursorPos(r.left + (r.right - r.left) / 2, r.top + (r.bottom - r.top) / 2);
-        }
+        needMove = !GetCursorPos(&pt) || pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom;
     }
     if (!ClipCursor(&r)) {
         err = "display lock failed (ClipCursor)";
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lk(g_dlMu);
-        g_dl.active = true;
-        g_dl.rect = r;
-        g_dl.kind = t.kind;
-        g_dl.device = t.device;
-        g_dl.label = t.label.empty() ? "Display" : t.label;
+    if (needMove) {
+        SetCursorPos(r.left + (r.right - r.left) / 2, r.top + (r.bottom - r.top) / 2);
     }
+    g_dl.active = true;
+    g_dl.rect = r;
+    g_dl.kind = t.kind;
+    g_dl.device = t.device;
+    g_dl.label = t.label.empty() ? "Display" : t.label;
     llog(std::string("display lock: locked to ") + t.label + " (" + t.device + ") rect=" +
          std::to_string(r.left) + "," + std::to_string(r.top) + "-" + std::to_string(r.right) + "," + std::to_string(r.bottom) +
          " by " + why + " hotkey=" + g_dlHotkeyLabel);
@@ -822,23 +847,58 @@ static void releaseDisplayLock(const char* why) {
     }
 }
 
+static bool lockCurrentDisplayAtCursor(const char* why) {
+    POINT pt{};
+    if (!GetCursorPos(&pt)) {
+        llog("display lock: hotkey failed to read cursor position");
+        return false;
+    }
+    DisplayTarget t;
+    if (!resolveDisplayAtPoint(pt, t)) {
+        llog("display lock: hotkey found no display under cursor");
+        return false;
+    }
+    std::string err;
+    if (!applyDisplayLock(t, false, why, err)) {
+        llog("display lock: " + err);
+        return false;
+    }
+    return true;
+}
+
 static void handleDisplayLockHotkey() {
     if (displayLockActive()) {
         releaseDisplayLock("hotkey");
         return;
     }
-    POINT pt{};
-    if (!GetCursorPos(&pt)) {
-        llog("display lock: hotkey failed to read cursor position");
-        return;
-    }
+    lockCurrentDisplayAtCursor("hotkey");
+}
+
+// Ctrl+[: lock cursor to the Laptop / primary display (moves it there if needed; switches an active lock).
+static void handleDisplayLockLaptopHotkey() {
     DisplayTarget t;
-    if (!resolveDisplayAtPoint(pt, t)) {
-        llog("display lock: hotkey found no display under cursor");
+    if (!resolveLaptopDisplay(t)) {
+        llog("display lock: Ctrl+[ found no laptop display");
         return;
     }
     std::string err;
-    if (!applyDisplayLock(t, false, "hotkey", err)) llog("display lock: " + err);
+    if (!applyDisplayLock(t, true, "hotkey Ctrl+[", err)) llog("display lock: " + err);
+}
+
+// Ctrl+]: lock cursor to the Tablet / VDD display (moves it there if needed; switches an active lock).
+static void handleDisplayLockTabletHotkey() {
+    DisplayTarget t;
+    if (!resolveTabletDisplay(t)) {
+        llog("display lock: Ctrl+] found no tablet display");
+        return;
+    }
+    std::string err;
+    if (!applyDisplayLock(t, true, "hotkey Ctrl+]", err)) llog("display lock: " + err);
+}
+
+// [ + ] chord: lock cursor to whichever display currently contains it (no unlock; Ctrl+Alt+L unlocks).
+static void handleDisplayLockChordHotkey() {
+    lockCurrentDisplayAtCursor("hotkey [ + ]");
 }
 
 static bool lockTabletFromDeck(std::string& msg) {
@@ -3059,8 +3119,23 @@ static void cursorSenderThread() {
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     bool prevLButton = false;
     bool prevCursorShown = true;
+    bool prevBracketChord = false;
     while (g_app.running.load()) {
         displayLockEnforce();
+        // Compact [ + ] chord: both bracket keys held together without Ctrl/Alt/Shift/Win locks the
+        // display under the cursor. Polled with documented GetAsyncKeyState (same 4 ms thread, no hook).
+        {
+            bool lb = (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
+            bool rb = (GetAsyncKeyState(VK_OEM_6) & 0x8000) != 0;
+            bool modDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+                           (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+                           (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
+                           (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+                           (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+            bool chord = lb && rb && !modDown;
+            if (chord && !prevBracketChord) handleDisplayLockChordHotkey();
+            prevBracketChord = chord;
+        }
         POINT pt;
         bool havePt = GetCursorPos(&pt) != FALSE;
         bool cursorShown = true;
@@ -4580,7 +4655,7 @@ static void uiRender() {
         std::wstring keyW = widenStr(g_dlHotkeyLabel);
         std::wstring desc;
         if (!g_dlHotkeyOk.load()) desc = L"HOTKEY UNAVAILABLE";
-        else if (!dlActive) desc = keyW + L" TOGGLE / LOCK CURRENT DISPLAY";
+        else if (!dlActive) desc = keyW + L" TOGGLE | CTRL+[ LAPTOP | CTRL+] TABLET | [ + ] CURSOR";
         else {
             std::wstring target = dlKind == 1 ? L"LAPTOP" : (dlKind == 2 ? L"TABLET" : L"DISPLAY");
             desc = L"LOCKED: " + target + L" - " + keyW + L" TO UNLOCK";
@@ -4669,6 +4744,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_HOTKEY:
             if (wp == kDisplayLockHotkeyId) {
                 handleDisplayLockHotkey();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == kDisplayLockLaptopHotkeyId) {
+                handleDisplayLockLaptopHotkey();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == kDisplayLockTabletHotkeyId) {
+                handleDisplayLockTabletHotkey();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -4827,6 +4908,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app.running.store(false);
             disconnectAll();
             UnregisterHotKey(hwnd, kDisplayLockHotkeyId);
+            UnregisterHotKey(hwnd, kDisplayLockLaptopHotkeyId);
+            UnregisterHotKey(hwnd, kDisplayLockTabletHotkeyId);
             releaseDisplayLock("host exit");
             KillTimer(hwnd, 1);
             PostQuitMessage(0);
@@ -4908,6 +4991,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_app.running.store(false);
     releaseDisplayLock("app exit");
     UnregisterHotKey(g_hwnd, kDisplayLockHotkeyId);
+    UnregisterHotKey(g_hwnd, kDisplayLockLaptopHotkeyId);
+    UnregisterHotKey(g_hwnd, kDisplayLockTabletHotkeyId);
     timeEndPeriod(1);
     WSACleanup();
     if (singleInst) CloseHandle(singleInst);

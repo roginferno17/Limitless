@@ -330,3 +330,11 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Six Eyes hover**: moving/opening cursor in top-center zone over the Six Eyes dashboard expanded the Island panel over the native UI (screenshot; status `LINKED 100% CHG`, SIX EYES tab selected, pointer visible above panel). Host-forwarded click on `DISPLAY` tab -> `island mode -> 0`, stream restarted (`first frame sent +732ms` after launch marker), steady 119.9-120.2 fps, `devFps` 119.3-120.9, drops 0, skip 0.
 - **Deck & Hybrid**: same hover-open + click sequence from each native mode: `island mode -> 2`, `-> 0`, `-> 3`, `-> 0`; stream resumed at ~119.8-120.0 sent fps, `devFps` 120.0, drops 0, skip 0 after warmup. (Temporary test-harness `ClipCursor` held the physical pointer at the target point during automated hover/click steps and was released after each step.)
 - **Final state**: tablet back in Secondary Display landscape, host streaming ~120 fps, 0 drops.
+
+### Session 24 Display Lock hotkey verification (2026-12-15)
+- **Registration**: host logged `display lock hotkey registered: Ctrl+Alt+L (configured)`, `Ctrl+[ -> Laptop`, `Ctrl+] -> Tablet`.
+- **Ctrl+[ Laptop**: cursor at `1000,500` -> clip `0,0-1920,1080` (Laptop), log `locked to Laptop (\\.\DISPLAY1) ... by hotkey Ctrl+[`.
+- **Ctrl+] Tablet + switch**: while locked Laptop -> Ctrl+] switched clip to `1920,0-3840,1200` (Tablet) and moved cursor to tablet center `2880,600`; Ctrl+[ switched back to Laptop clip `0,0-1920,1080` and moved cursor to laptop center `960,540`; `Ctrl+Alt+L` released lock (clip `0,0-3840,1200`).
+- **[ + ] chord**: cursor at `1000,500` (Laptop) -> hold `[`+`]` locked Laptop (`clip=0,0-1920,1080`); cursor at `2880,600` (Tablet) -> chord locked Tablet (`clip=1920,0-3840,1200`); sequential `[` then `]` keypresses produced no lock (0 new lock log lines). Unlock via Ctrl+Alt+L after each.
+- **UI**: host DISPLAY LOCK row rendered new hint `Ctrl+Alt+L TOGGLE | CTRL+[ LAPTOP | CTRL+] TABLET | [ + ] CURSOR` without clipping.
+- **Streaming**: ~119.8-120.2 sent fps, `devFps` ~119.5-120.5, drops 0, skip 0 before/during/after hotkey tests; final state unlocked, tablet streaming Secondary Display.

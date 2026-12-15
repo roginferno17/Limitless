@@ -20,7 +20,9 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    Hotkeys are sent as `SendInput` virtual-key combos from a fixed allowlist (modifier + single key).
 5. **No code injection** into games or other processes; no DLL loading into foreign processes; no kernel driver
    of our own. Hooks used by Island live only inside our process and only while Island is expanded; Display Lock uses
-   documented `ClipCursor` + a global `RegisterHotKey` unlock combo (default Ctrl+Alt+L, configurable via registry).
+   documented `ClipCursor` + global `RegisterHotKey` combos (default Ctrl+Alt+L toggle/unlock, configurable via registry;
+   Ctrl+[ Laptop; Ctrl+] Tablet) and detects the `[ + ]` current-display chord via documented `GetAsyncKeyState` polling
+   in the existing 4 ms cursor thread (no keyboard hook).
    Per-display app placement uses only documented Win32 polling/window-placement APIs (`GetAsyncKeyState`,
    `EnumWindows`, `GetWindowRect`, `SetWindowPos`/`SetWindowPlacement`) at the host's own integrity; it adds no
    hooks or injection and cannot move elevated windows (Windows UIPI) — those stay OS-placed and the failure is logged.

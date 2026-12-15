@@ -147,12 +147,17 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (touch + pen with pressure/tilt) for touch-aware apps; falls back to `SendInput` mouse for legacy.
 - Display Lock: keeps the cursor on one full display (Laptop/primary, Tablet/VDD, or whichever monitor is under the
   cursor) via `ClipCursor(monitorRect)`, re-asserted every 4 ms by the cursor-sender watchdog (clamps `SetCursorPos` and
-  restores the clip if Windows/another app releases or narrows it). Unlock only via the global `RegisterHotKey` combo
-  (default `Ctrl+Alt+L`, configurable as `HKCU\Software\Limitless\displayLockKey`, e.g. `Ctrl+Alt+Shift+F9`); hotkey
-  toggles lock-current-display / unlock. Host UI has a DISPLAY LOCK row (`LAPTOP`/`TABLET` buttons, disabled while
-  locked); tablet Deck/Hybrid/Island `DISPLAY LOCK` uses the `display_lock` RPC to lock to the tablet (refuses while
-  already locked and reports the unlock hotkey). Lock persists across stream stop/mode change/disconnect/tablet app loss;
-  released on unlock hotkey, host exit, or if the locked display disappears (`WM_DISPLAYCHANGE`).
+  restores the clip if Windows/another app releases or narrows it). Global hotkeys: `Ctrl+Alt+L` (default toggle/unlock,
+  configurable as `HKCU\Software\Limitless\displayLockKey`, e.g. `Ctrl+Alt+Shift+F9`) locks the display under the cursor
+  when unlocked and unlocks when locked; `Ctrl+[` locks the Laptop/primary display and `Ctrl+]` locks the Tablet/VDD
+  display (both move the cursor into the target if needed and can switch an active lock directly); holding `[` and `]`
+  together locks whichever display currently contains the cursor (4 ms `GetAsyncKeyState` polling in the cursor-sender
+  thread, no keyboard hook; modifiers excluded so Ctrl+[/Ctrl+] don't also trigger it). Lock state updates, cursor moves
+  and the watchdog are serialized so target switches cannot be overwritten by the old rect. Host UI has a DISPLAY LOCK
+  row (`LAPTOP`/`TABLET` buttons, disabled while locked; hint lists the hotkeys); tablet Deck/Hybrid/Island
+  `DISPLAY LOCK` uses the `display_lock` RPC to lock to the tablet (refuses while already locked and reports the unlock
+  hotkey). Lock persists across stream stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host
+  exit, or if the locked display disappears (`WM_DISPLAYCHANGE`).
 - Island: Android overlay view, AGSL `RuntimeShader` pill; state `HIDDEN→ARMED(hover 250 ms)→EXPANDED→COLLAPSING`.
   Available in every tablet mode (Android feeds host cursor coordinates to `IslandView` regardless of mode).
   Host knows activation zone + interactive rect (device reports after expand); while expanded host installs

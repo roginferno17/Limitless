@@ -600,3 +600,26 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Six Eyes hover + click**: cursor to top-center zone over Six Eyes expanded Island panel over the native dashboard (screenshot showed `LINKED 100% CHG`, SIX EYES selected, pointer visible above panel); click on `DISPLAY` tab logged `island mode -> 0`, stream restarted first frame +732 ms, steady ~120 fps, 0 drops, skip 0.
 - **Deck & Hybrid**: same hover-open + click flow logged `island mode -> 2`, `-> 0`, `-> 3`, `-> 0`; stream resumed ~119.8-120.0 sent fps, `devFps` 120.0, drops 0, skip 0. A test-harness `ClipCursor` temporarily held the pointer against unrelated physical mouse movement during automated steps and was released after each step.
 - **Final state**: tablet in Secondary Display landscape streaming ~120 fps, 0 drops; host running updated build.
+
+## 2026-12-15 - Session 24 (Dedicated Display Lock hotkeys: Ctrl+[ Laptop, Ctrl+] Tablet, [ + ] current cursor display)
+
+### Request
+- `Ctrl+[` should lock the cursor to the Laptop display.
+- `Ctrl+]` should lock the cursor to the Tablet display.
+- Holding `[` and `]` together should lock whichever display currently contains the cursor.
+
+### Fix
+- **Host (`windows/src/app/limitless.cpp`)**:
+  - Added global `RegisterHotKey` IDs for `Ctrl+[` (`VK_OEM_4`, id `0x4C45`) and `Ctrl+]` (`VK_OEM_6`, id `0x4C46`) next to the existing configurable `Ctrl+Alt+L` toggle/unlock hotkey. Each logs registration or busy/unavailable; all three are unregistered on `WM_DESTROY` and process exit.
+  - `handleDisplayLockLaptopHotkey()` resolves Laptop/primary via `resolveLaptopDisplay` and calls `applyDisplayLock(t, true, "hotkey Ctrl+[", ...)`; `handleDisplayLockTabletHotkey()` resolves Tablet/VDD via `resolveTabletDisplay` and calls `applyDisplayLock(t, true, "hotkey Ctrl+]", ...)`. Both move the cursor into the target if it is on another display and can switch an active lock directly (e.g. locked Tablet -> `Ctrl+[` switches to Laptop).
+  - `[ + ]` chord: detected in the existing 4 ms `cursorSenderThread` with documented `GetAsyncKeyState(VK_OEM_4/VK_OEM_6)` and edge latched on both-down; Ctrl/Alt/Shift/Win held excludes the chord so `Ctrl+[`/`Ctrl+]` cannot accidentally trigger it. Calls `handleDisplayLockChordHotkey()` -> `lockCurrentDisplayAtCursor("hotkey [ + ]")`. No new keyboard hook or input injection added. `Ctrl+Alt+L` remains toggle/unlock (`locked -> release`; unlock path unchanged).
+  - Fixed lock target switching: `applyDisplayLock` now records whether the cursor lies outside the target before changing the clip, applies `ClipCursor` first, then `SetCursorPos` to the target center so the old lock rect no longer clamps the move; the whole update runs under `g_dlMu` so the 4 ms watchdog cannot overwrite a new rect mid-switch.
+  - Host UI DISPLAY LOCK row hint updated to `Ctrl+Alt+L TOGGLE | CTRL+[ LAPTOP | CTRL+] TABLET | [ + ] CURSOR` (locked state still shows `LOCKED: <display> - Ctrl+Alt+L TO UNLOCK`).
+- **Docs**: updated `ARCHITECTURE.md` section 7, `SECURITY.md`, `PIPELINE.md` Phase 5, `BENCHMARKS.md`.
+
+### Verified
+- **Registration**: `display lock hotkey registered: Ctrl+Alt+L (configured)`, `Ctrl+[ -> Laptop`, `Ctrl+] -> Tablet`.
+- **Ctrl+[ / Ctrl+] / switch**: unlocked cursor `1000,500` + `Ctrl+[` -> clip `0,0-1920,1080` Laptop; `Ctrl+]` -> clip `1920,0-3840,1200` Tablet with cursor moved to center `2880,600`; `Ctrl+[` -> clip `0,0-1920,1080` Laptop with cursor moved to center `960,540`; `Ctrl+Alt+L` -> unlock clip `0,0-3840,1200`.
+- **Chord [ + ]**: with cursor at `1000,500` hold `[`+`]` -> locked Laptop `0,0-1920,1080`; with cursor at `2880,600` -> locked Tablet `1920,0-3840,1200`; sequential `[` then `]` produced 0 new lock log lines; `Ctrl+Alt+L` unlocked after each.
+- **UI**: host screenshot confirmed the new hint line fits without clipping.
+- **Streaming/final state**: ~120 fps sent, `devFps` ~119.5-120.5, drops 0, skip 0; final state unlocked, Secondary Display streaming, host running updated build.
