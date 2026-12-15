@@ -52,6 +52,7 @@
 #include <cstring>
 #include <cwchar>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -1681,17 +1682,25 @@ static void processPendingPlacements(std::unordered_map<HWND, PendingPlacement>&
 }
 
 // ============================================================================ Win+D: active-display-only show desktop
-// Windows' built-in Win+D toggles Show Desktop on every monitor at once (and minimizes maximized
-// windows in a delayed second wave). We detect the Win+D key edge with documented GetAsyncKeyState
-// polling (same technique as the [ + ] display-lock chord, no keyboard hook) and keep Show Desktop
-// scoped to the display under the cursor: every shell minimize/restore wave on the other display(s)
-// is put back to its pre-press placement immediately. A cache of top-level windows, placements and
-// monitors is refreshed by the existing windowPlacementThread poll and frozen during a Win+D
-// sequence so the pre-press state stays stable even if the shell reacts before our snapshot.
+// What Windows Win+D actually does: Explorer owns a single global Show Desktop toggle for the whole
+// virtual desktop. The first press minimizes every visible top-level app window on every monitor
+// (in two waves; delayed/maximized windows can arrive ~0.5-0.7 s later) and shows the desktop; the
+// second press restores the windows Explorer remembered (globally, not per monitor). There is no
+// public per-monitor Show Desktop API and the system already owns the Win+D chord (RegisterHotKey
+// fails with ERROR_HOTKEY_ALREADY_REGISTERED), and project rules forbid a keyboard hook. The host
+// therefore detects plain Win+D via documented GetAsyncKeyState polling, captures the display under
+// the cursor at the exact press edge, keeps a per-display hidden-window state, and enforces the
+// display-centered result while Explorer's global wave runs: the active display hides/restores its
+// own windows, every other display keeps its pre-press state (and any hidden state from an earlier
+// Win+D on it). Restores are non-activating (SetWindowPlacement SW_SHOWNOACTIVATE for normal
+// windows; minimize-with-WPF_RESTORETOMAXIMIZED + ShowWindowAsync(SW_SHOWNOACTIVATE) for maximized
+// windows) so other displays never steal focus and keep exact bounds/maximized state.
 struct WinDCacheEntry {
     HWND hwnd = nullptr;
     bool iconic = false;
+    bool zoomed = false;
     WINDOWPLACEMENT wp{};
+    RECT rect{};
     std::string monDevice;
     RECT monRect{};
 };
@@ -1699,15 +1708,29 @@ static std::mutex g_winDCacheMu;
 static std::vector<WinDCacheEntry> g_winDCache;
 static std::vector<WinDCacheEntry> g_winDCachePrev;
 static std::atomic<bool> g_winDBusy{false};
-static std::atomic<uint32_t> g_winDPressSeq{0};
 static HANDLE g_winDKeyEvent = nullptr;
+
+struct WinDPress {
+    uint32_t seq = 0;
+    std::string device;
+    std::string label;
+    POINT cursor{};
+    HWND preFg = nullptr;
+};
+static std::mutex g_winDPressMu;
+static std::deque<WinDPress> g_winDPresses;
+static uint32_t g_winDNextSeq = 0; // guarded by g_winDPressMu
+
 struct WinDSavedWindow {
     HWND hwnd = nullptr;
     WINDOWPLACEMENT wp{};
     bool hasWp = false;
+    bool maximized = false;
+    RECT rect{};
 };
 struct WinDDisplayState {
     bool hidden = false;
+    HWND savedFg = nullptr;             // app window that was foreground on this display before hiding
     std::vector<WinDSavedWindow> saved; // windows hidden on this display by our Win+D toggle
 };
 static std::map<std::string, WinDDisplayState> g_winDStates; // worker-thread only
@@ -1741,18 +1764,51 @@ static bool isWinDCandidateWindow(HWND hwnd) {
     return true;
 }
 
-static bool queryWindowMonitor(HWND hwnd, std::string& device, RECT& rect) {
-    HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+static bool sameMonitorDevice(const std::string& a, const std::string& b) {
+    return !a.empty() && !b.empty() && _stricmp(a.c_str(), b.c_str()) == 0;
+}
+
+static bool monitorInfoForRectCenter(const RECT& r, std::string& device, RECT& monRect) {
+    if (r.right <= r.left || r.bottom <= r.top) return false;
+    POINT c{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+    HMONITOR hm = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
     if (!hm) return false;
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(hm, &mi)) return false;
     device = wideToUtf8Small(mi.szDevice);
-    rect = mi.rcMonitor;
-    return !device.empty();
+    if (device.empty()) return false;
+    monRect = mi.rcMonitor;
+    return true;
+}
+
+// Display assignment is center-based: a window belongs to the display containing its center
+// (actual rect when visible, normal placement rect when minimized), falling back to MonitorFromWindow.
+static bool snapshotWinDWindow(HWND hwnd, WinDCacheEntry& e) {
+    e = WinDCacheEntry{};
+    e.hwnd = hwnd;
+    e.iconic = IsIconic(hwnd) != FALSE;
+    e.zoomed = IsZoomed(hwnd) != FALSE;
+    e.wp.length = sizeof(e.wp);
+    if (!GetWindowPlacement(hwnd, &e.wp)) e.wp = WINDOWPLACEMENT{};
+    if (!GetWindowRect(hwnd, &e.rect)) e.rect = RECT{};
+    RECT centered = e.rect;
+    if (e.iconic || centered.right <= centered.left || centered.bottom <= centered.top) centered = e.wp.rcNormalPosition;
+    if (!monitorInfoForRectCenter(centered, e.monDevice, e.monRect)) {
+        HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (!hm) return false;
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hm, &mi)) return false;
+        e.monDevice = wideToUtf8Small(mi.szDevice);
+        if (e.monDevice.empty()) return false;
+        e.monRect = mi.rcMonitor;
+    }
+    return true;
 }
 
 static void updateWinDCache(const std::vector<HWND>& handles) {
+    if (g_winDBusy.load()) return;
     std::unordered_map<HWND, WinDCacheEntry> prev;
     {
         std::lock_guard<std::mutex> lk(g_winDCacheMu);
@@ -1763,30 +1819,22 @@ static void updateWinDCache(const std::vector<HWND>& handles) {
     for (HWND h : handles) {
         if (!isWinDCandidateWindow(h)) continue;
         WinDCacheEntry e;
-        e.hwnd = h;
-        e.iconic = IsIconic(h) != FALSE;
-        e.wp.length = sizeof(e.wp);
-        if (!GetWindowPlacement(h, &e.wp)) e.wp = WINDOWPLACEMENT{};
-        bool haveMon = false;
+        if (!snapshotWinDWindow(h, e)) continue;
+        // Keep the last known center-monitor for iconic windows if their placement normal rect is unusable.
         if (e.iconic) {
             auto it = prev.find(h);
-            if (it != prev.end() && !it->second.monDevice.empty()) {
+            if ((e.monDevice.empty()) && it != prev.end() && !it->second.monDevice.empty()) {
                 e.monDevice = it->second.monDevice;
                 e.monRect = it->second.monRect;
-                haveMon = true;
             }
         }
-        if (!haveMon && !queryWindowMonitor(h, e.monDevice, e.monRect)) continue;
+        if (e.monDevice.empty()) continue;
         next.push_back(std::move(e));
     }
     std::lock_guard<std::mutex> lk(g_winDCacheMu);
     if (g_winDBusy.load()) return;
     g_winDCachePrev = g_winDCache;
     g_winDCache.swap(next);
-}
-
-static bool sameMonitorDevice(const std::string& a, const std::string& b) {
-    return !a.empty() && !b.empty() && _stricmp(a.c_str(), b.c_str()) == 0;
 }
 
 static bool readWinDCombo() {
@@ -1797,26 +1845,33 @@ static bool readWinDCombo() {
     return winDown && dDown && !mods;
 }
 
+static bool hasPendingWinDPressAfter(uint32_t seq) {
+    std::lock_guard<std::mutex> lk(g_winDPressMu);
+    for (auto& p : g_winDPresses) {
+        if (p.seq > seq) return true;
+    }
+    return false;
+}
+
 static std::vector<WinDCacheEntry> beginWinDSnapshot() {
     std::vector<WinDCacheEntry> snap;
     {
         std::lock_guard<std::mutex> lk(g_winDCacheMu);
         bool wasBusy = g_winDBusy.exchange(true);
         if (!wasBusy && !g_winDCache.empty()) {
-            bool usePrev = false;
+            bool shellWave = false;
             if (!g_winDCachePrev.empty()) {
                 std::unordered_map<HWND, bool> prevIc;
                 for (auto& e : g_winDCachePrev) prevIc[e.hwnd] = e.iconic;
-                int diff = 0;
                 for (auto& e : g_winDCache) {
                     auto it = prevIc.find(e.hwnd);
-                    if (it != prevIc.end() && it->second != e.iconic) diff++;
+                    if (it != prevIc.end() && !it->second && e.iconic) { shellWave = true; break; }
                 }
-                if (diff >= 2) usePrev = true; // a poll caught a shell wave just before our trigger
             }
-            snap = usePrev ? g_winDCachePrev : g_winDCache;
+            snap = shellWave ? g_winDCachePrev : g_winDCache;
+            if (snap.empty()) snap = g_winDCache;
         } else {
-            snap = g_winDCache; // retriggered press: keep using the frozen pre-sequence cache
+            snap = g_winDCache; // retriggered press: keep frozen pre-sequence cache
         }
     }
     std::unordered_set<HWND> have;
@@ -1831,11 +1886,7 @@ static std::vector<WinDCacheEntry> beginWinDSnapshot() {
         if (!isWinDCandidateWindow(h)) continue;
         if (IsIconic(h)) continue; // unknown pre-state; do not guess for a window the shell already hit
         WinDCacheEntry e;
-        e.hwnd = h;
-        e.iconic = false;
-        e.wp.length = sizeof(e.wp);
-        if (!GetWindowPlacement(h, &e.wp)) e.wp = WINDOWPLACEMENT{};
-        if (!queryWindowMonitor(h, e.monDevice, e.monRect)) continue;
+        if (!snapshotWinDWindow(h, e)) continue;
         snap.push_back(std::move(e));
     }
     return snap;
@@ -1843,57 +1894,109 @@ static std::vector<WinDCacheEntry> beginWinDSnapshot() {
 
 static void endWinDBusy() { g_winDBusy.store(false); }
 
+static void restoreWindowPlacementNoActivate(HWND hwnd, const WINDOWPLACEMENT& saved, bool hasWp, bool maximized) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (!hasWp) {
+        if (IsIconic(hwnd)) ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        return;
+    }
+    WINDOWPLACEMENT wp = saved;
+    wp.length = sizeof(wp);
+    DWORD_PTR res = 0;
+    bool responsive = SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &res) != 0;
+    if (maximized) {
+        // A window minimized from maximized state carries WPF_RESTORETOMAXIMIZED; SW_SHOWNOACTIVATE
+        // restores exact maximized geometry without activating. Otherwise mark the minimized state
+        // as restore-to-maximized first, then restore without activation.
+        bool curIconic = IsIconic(hwnd) != FALSE;
+        WINDOWPLACEMENT curWp{};
+        curWp.length = sizeof(curWp);
+        if (curIconic && GetWindowPlacement(hwnd, &curWp) && curWp.showCmd == SW_SHOWMINIMIZED &&
+            (curWp.flags & WPF_RESTORETOMAXIMIZED)) {
+            if (responsive) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            else ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            return;
+        }
+        WINDOWPLACEMENT m = wp;
+        m.showCmd = SW_SHOWMINIMIZED;
+        m.flags = WPF_RESTORETOMAXIMIZED | (responsive ? 0 : WPF_ASYNCWINDOWPLACEMENT);
+        SetWindowPlacement(hwnd, &m);
+        if (responsive) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        else ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+    } else {
+        wp.showCmd = SW_SHOWNOACTIVATE;
+        wp.flags = responsive ? 0 : WPF_ASYNCWINDOWPLACEMENT;
+        if (!SetWindowPlacement(hwnd, &wp)) {
+            if (IsIconic(hwnd)) {
+                if (responsive) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                else ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+}
+
+static void hideWindowNoActivate(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return;
+    ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
+}
+
 struct WinDWorkEntry {
     HWND hwnd = nullptr;
     bool preIconic = false;
     bool active = false;
-    bool savedRestore = false;
-    WINDOWPLACEMENT restoreWp{};
-    bool hasRestoreWp = false;
+    bool desired = false;
+    bool restoreSaved = false;
+    bool maximized = false;
+    bool hasWp = false;
+    WINDOWPLACEMENT wp{};
+    RECT expectedRect{};
+    bool touchedByUs = false;
+    bool shellTouched = false;
     uint64_t nextTryUs = 0;
-    bool touched = false;
 };
 
-// Restores a minimized window to its exact pre-press placement (maximized/normal, monitor, bounds)
-// without activating it. WPF_ASYNCWINDOWPLACEMENT keeps the worker from blocking on a hung app and
-// SetWindowPlacement itself is idempotent for repeated calls with the same placement.
-static void restoreWindowPlacement(HWND hwnd, const WINDOWPLACEMENT& saved) {
-    if (!hwnd || !IsWindow(hwnd)) return;
-    WINDOWPLACEMENT wp = saved;
-    wp.length = sizeof(wp);
-    // Synchronous SetWindowPlacement reliably cancels shell minimize waves and restores exact
-    // normal/maximized placement without activating; only fall back to async posting for a window
-    // whose thread is currently hung (so a stalled app cannot block the Win+D worker).
-    DWORD_PTR res = 0;
-    bool responsive = SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &res) != 0;
-    wp.flags = responsive ? 0 : WPF_ASYNCWINDOWPLACEMENT;
-    if (!SetWindowPlacement(hwnd, &wp)) {
-        if (!IsIconic(hwnd)) return;
-        ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+static bool windowGeometryMatches(HWND hwnd, const WinDWorkEntry& w) {
+    if (IsIconic(hwnd)) return false;
+    bool zoomed = IsZoomed(hwnd) != FALSE;
+    if (w.maximized != zoomed) return false;
+    if (w.expectedRect.right > w.expectedRect.left && w.expectedRect.bottom > w.expectedRect.top) {
+        RECT r{};
+        if (!GetWindowRect(hwnd, &r)) return false;
+        if (std::abs(r.left - w.expectedRect.left) > 3 || std::abs(r.top - w.expectedRect.top) > 3 ||
+            std::abs(r.right - w.expectedRect.right) > 3 || std::abs(r.bottom - w.expectedRect.bottom) > 3)
+            return false;
     }
+    return true;
 }
 
-// Returns true if a second Win+D press arrived while this sequence was still settling; the caller
-// then starts a fresh pass immediately (state is kept frozen across the pair).
-static bool handleWinDShortcut(uint32_t mySeq) {
-    POINT cur{};
-    if (!GetCursorPos(&cur)) return false;
+static bool handleWinDShortcut(const WinDPress& press) {
     DisplayTarget active;
-    if (!resolveDisplayAtPoint(cur, active)) return false;
+    active.device = press.device;
+    active.label = press.label;
+    if (active.device.empty()) {
+        POINT cur{};
+        if (!GetCursorPos(&cur) || !resolveDisplayAtPoint(cur, active)) return false;
+    }
     std::vector<WinDCacheEntry> snap = beginWinDSnapshot();
     if (snap.empty()) return false;
 
-    auto& st = g_winDStates[active.device];
-    st.saved.erase(std::remove_if(st.saved.begin(), st.saved.end(), [](const WinDSavedWindow& s) {
-        return !s.hwnd || !IsWindow(s.hwnd);
-    }), st.saved.end());
+    // Drop destroyed windows from every display's saved hidden set.
+    for (auto it = g_winDStates.begin(); it != g_winDStates.end();) {
+        auto& saved = it->second.saved;
+        saved.erase(std::remove_if(saved.begin(), saved.end(), [](const WinDSavedWindow& s) {
+            return !s.hwnd || !IsWindow(s.hwnd);
+        }), saved.end());
+        if (saved.empty() && !it->second.hidden) it = g_winDStates.erase(it);
+        else ++it;
+    }
+
+    auto& activeState = g_winDStates[active.device];
     std::unordered_map<HWND, WinDSavedWindow> savedMap;
-    for (auto& s : st.saved) savedMap[s.hwnd] = s;
+    for (auto& s : activeState.saved) savedMap[s.hwnd] = s;
 
     // Live active-display scan: finds new windows opened while a display is hidden and preserves
-    // toggle behaviour even when the cache is frozen from an earlier press.
-    std::vector<HWND> liveActiveVisible;
-    bool liveNewVisibleActive = false;
+    // Windows' toggle behavior even when the cache is frozen across a rapid retrigger burst.
+    std::vector<WinDCacheEntry> liveActive;
     {
         std::vector<HWND> live;
         EnumWindows([](HWND h, LPARAM lp) -> BOOL {
@@ -1902,171 +2005,203 @@ static bool handleWinDShortcut(uint32_t mySeq) {
         }, (LPARAM)&live);
         for (HWND h : live) {
             if (!isWinDCandidateWindow(h) || IsIconic(h)) continue;
-            std::string dev;
-            RECT mr{};
-            if (!queryWindowMonitor(h, dev, mr)) continue;
-            if (!sameMonitorDevice(dev, active.device)) continue;
-            liveActiveVisible.push_back(h);
-            if (!savedMap.count(h)) liveNewVisibleActive = true;
+            WinDCacheEntry e;
+            if (!snapshotWinDWindow(h, e)) continue;
+            if (!sameMonitorDevice(e.monDevice, active.device)) continue;
+            liveActive.push_back(std::move(e));
+        }
+    }
+    bool liveNewVisibleActive = false;
+    for (auto& e : liveActive) {
+        if (!savedMap.count(e.hwnd)) { liveNewVisibleActive = true; break; }
+    }
+
+    // Windows saved hidden on any other display must stay hidden during this press.
+    std::unordered_set<HWND> hiddenSavedByOther;
+    for (auto& kv : g_winDStates) {
+        if (sameMonitorDevice(kv.first, active.device) || !kv.second.hidden) continue;
+        for (auto& s : kv.second.saved) {
+            if (s.hwnd && IsWindow(s.hwnd)) hiddenSavedByOther.insert(s.hwnd);
         }
     }
 
     std::vector<WinDWorkEntry> work;
-    work.reserve(snap.size() + st.saved.size() + liveActiveVisible.size());
-    std::unordered_set<HWND> inWork;
-    bool cacheVisibleActiveUnsaved = false;
+    work.reserve(snap.size() + activeState.saved.size() + liveActive.size() + 8);
+    std::unordered_map<HWND, size_t> workIndex;
+    auto addWork = [&](WinDWorkEntry&& w) {
+        auto it = workIndex.find(w.hwnd);
+        if (it != workIndex.end()) return;
+        workIndex[w.hwnd] = work.size();
+        work.push_back(std::move(w));
+    };
+
     for (auto& e : snap) {
+        if (!IsWindow(e.hwnd)) continue;
         WinDWorkEntry w;
         w.hwnd = e.hwnd;
         w.preIconic = e.iconic;
         w.active = sameMonitorDevice(e.monDevice, active.device);
-        w.restoreWp = e.wp;
-        w.hasRestoreWp = e.wp.length == sizeof(WINDOWPLACEMENT);
-        if (w.active && !w.preIconic && !savedMap.count(w.hwnd)) cacheVisibleActiveUnsaved = true;
-        inWork.insert(w.hwnd);
-        work.push_back(w);
+        w.hasWp = e.wp.length == sizeof(WINDOWPLACEMENT);
+        w.wp = e.wp;
+        w.maximized = e.zoomed || e.wp.showCmd == SW_SHOWMAXIMIZED;
+        w.expectedRect = e.rect;
+        addWork(std::move(w));
     }
-    for (auto& s : st.saved) {
-        if (!s.hwnd || !IsWindow(s.hwnd) || inWork.count(s.hwnd)) continue;
+    for (auto& e : liveActive) {
+        if (!IsWindow(e.hwnd)) continue;
+        auto it = workIndex.find(e.hwnd);
+        if (it != workIndex.end()) continue;
         WinDWorkEntry w;
-        w.hwnd = s.hwnd;
-        w.preIconic = true;
-        w.active = true;
-        w.restoreWp = s.wp;
-        w.hasRestoreWp = s.hasWp;
-        inWork.insert(s.hwnd);
-        work.push_back(w);
-    }
-    for (HWND h : liveActiveVisible) {
-        if (inWork.count(h)) continue;
-        WinDWorkEntry w;
-        w.hwnd = h;
+        w.hwnd = e.hwnd;
         w.preIconic = false;
         w.active = true;
-        w.restoreWp.length = sizeof(w.restoreWp);
-        if (GetWindowPlacement(h, &w.restoreWp)) w.hasRestoreWp = true;
-        inWork.insert(h);
-        work.push_back(w);
+        w.hasWp = e.wp.length == sizeof(WINDOWPLACEMENT);
+        w.wp = e.wp;
+        w.maximized = e.zoomed || e.wp.showCmd == SW_SHOWMAXIMIZED;
+        w.expectedRect = e.rect;
+        addWork(std::move(w));
+    }
+    for (auto& kv : savedMap) {
+        if (workIndex.count(kv.first)) continue;
+        WinDWorkEntry w;
+        w.hwnd = kv.first;
+        w.preIconic = true;
+        w.active = true;
+        w.hasWp = kv.second.hasWp;
+        w.wp = kv.second.wp;
+        w.maximized = kv.second.maximized;
+        w.expectedRect = kv.second.rect;
+        addWork(std::move(w));
+    }
+    for (HWND h : hiddenSavedByOther) {
+        if (workIndex.count(h)) continue;
+        WinDWorkEntry w;
+        w.hwnd = h;
+        w.preIconic = true;
+        w.active = false;
+        addWork(std::move(w));
     }
     if (work.empty()) return false;
 
+    bool cacheVisibleActiveUnsaved = false;
+    for (auto& w : work) {
+        if (w.active && !w.preIconic && !savedMap.count(w.hwnd)) { cacheVisibleActiveUnsaved = true; break; }
+    }
     bool hide;
-    if (st.hidden) {
+    if (activeState.hidden) {
         // Toggle back to visible unless a new window appeared on this display while it was hidden;
-        // matching Windows behaviour, any new visible window makes the next press hide everything.
+        // matching Windows behavior, any new visible window makes the next press hide everything.
         hide = liveNewVisibleActive;
     } else {
-        hide = cacheVisibleActiveUnsaved || !liveActiveVisible.empty();
+        hide = cacheVisibleActiveUnsaved || !liveActive.empty();
     }
 
     if (hide) {
         for (auto& w : work) {
-            if (!w.active || w.preIconic) continue;
-            if (!savedMap.count(w.hwnd)) {
-                WinDSavedWindow s;
-                s.hwnd = w.hwnd;
-                s.wp = w.restoreWp;
-                s.hasWp = w.hasRestoreWp;
-                if (!s.hasWp) {
-                    s.wp.length = sizeof(s.wp);
-                    s.hasWp = GetWindowPlacement(s.hwnd, &s.wp) != FALSE;
-                }
-                savedMap.emplace(s.hwnd, s);
+            if (!w.active || w.preIconic || savedMap.count(w.hwnd)) continue;
+            WinDSavedWindow s;
+            s.hwnd = w.hwnd;
+            s.wp = w.wp;
+            s.hasWp = w.hasWp;
+            s.maximized = w.maximized;
+            s.rect = w.expectedRect;
+            if (!s.hasWp) {
+                s.wp.length = sizeof(s.wp);
+                s.hasWp = GetWindowPlacement(s.hwnd, &s.wp) != FALSE;
+                s.maximized = IsZoomed(s.hwnd) != FALSE;
+            }
+            if (s.rect.right <= s.rect.left || s.rect.bottom <= s.rect.top) GetWindowRect(s.hwnd, &s.rect);
+            savedMap.emplace(s.hwnd, s);
+        }
+        activeState.saved.clear();
+        for (auto& kv : savedMap) activeState.saved.push_back(kv.second);
+        activeState.hidden = true;
+        activeState.savedFg = nullptr;
+        if (press.preFg) {
+            auto it = workIndex.find(press.preFg);
+            if (it != workIndex.end()) {
+                auto& pw = work[it->second];
+                if (pw.active && !pw.preIconic) activeState.savedFg = press.preFg;
             }
         }
-        for (HWND h : liveActiveVisible) {
-            if (savedMap.count(h)) continue;
-            WinDSavedWindow s;
-            s.hwnd = h;
-            s.wp.length = sizeof(s.wp);
-            s.hasWp = GetWindowPlacement(h, &s.wp) != FALSE;
-            savedMap.emplace(h, s);
-        }
-        st.saved.clear();
-        for (auto& kv : savedMap) st.saved.push_back(kv.second);
-        st.hidden = true;
     } else {
         for (auto& w : work) {
             if (!w.active) continue;
             auto it = savedMap.find(w.hwnd);
-            if (it != savedMap.end()) {
-                w.savedRestore = true;
-                w.restoreWp = it->second.wp;
-                w.hasRestoreWp = it->second.hasWp;
-            }
+            if (it == savedMap.end()) continue;
+            w.restoreSaved = true;
+            w.hasWp = it->second.hasWp;
+            w.wp = it->second.wp;
+            w.maximized = it->second.maximized;
+            w.expectedRect = it->second.rect;
         }
-        st.hidden = false; // remember the toggle even if interrupted; saved is cleared on clean completion
+        activeState.hidden = false; // remember the toggle even if interrupted; saved is cleared on clean completion
     }
-    size_t activeDisplayTargets = hide ? st.saved.size() : savedMap.size();
+
+    for (auto& w : work) {
+        if (w.active) {
+            if (hide) w.desired = true;
+            else if (w.restoreSaved) w.desired = false;
+            else w.desired = w.preIconic;
+        } else {
+            w.desired = hiddenSavedByOther.count(w.hwnd) ? true : w.preIconic;
+        }
+        // Every saved window on the active display that should be hidden is in savedMap after the merge.
+        if (w.active && !hide && savedMap.count(w.hwnd)) w.desired = false;
+    }
+    size_t activeDisplayTargets = hide ? activeState.saved.size() : savedMap.size();
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     uint64_t start = nowUs();
     uint64_t lastMismatch = start;
+    uint64_t startClickNs = g_lastClick.ns.load();
     bool shellActed = false;
-    bool forceActive = false;
     bool retrigger = false;
     std::unordered_set<HWND> nonActiveRestored, activeRestored, minimizedSet;
     int corrections = 0;
-    int loopCount = 0;
     while (g_app.running.load()) {
-        if (g_winDPressSeq.load() > mySeq) { retrigger = true; break; }
+        if (hasPendingWinDPressAfter(press.seq)) { retrigger = true; break; }
         uint64_t now = nowUs();
-        if (!shellActed) {
-            for (auto& w : work) {
-                if (w.touched || !IsWindow(w.hwnd)) continue;
-                bool ic = IsIconic(w.hwnd) != FALSE;
-                if (ic != w.preIconic) { shellActed = true; break; }
-            }
-        }
-        forceActive = shellActed || (now - start >= 60000ULL);
         bool anyMismatch = false;
         for (auto& w : work) {
             if (!IsWindow(w.hwnd)) continue;
-            bool desired;
-            if (w.active) {
-                if (hide) {
-                    desired = true;
-                } else {
-                    if (!forceActive) continue;
-                    desired = w.savedRestore ? false : w.preIconic;
+            bool curIc = IsIconic(w.hwnd) != FALSE;
+            if (!w.touchedByUs && !w.active && curIc != w.preIconic) w.shellTouched = true;
+            if (!w.touchedByUs && w.active && w.preIconic && !curIc) w.shellTouched = true;
+            if (!w.touchedByUs && w.active && !w.preIconic && curIc) { w.shellTouched = true; shellActed = true; }
+            bool mismatch;
+            if (w.desired) {
+                mismatch = !curIc;
+            } else {
+                mismatch = curIc;
+                if (!mismatch && (w.restoreSaved || w.touchedByUs || w.shellTouched)) {
+                    if (!windowGeometryMatches(w.hwnd, w)) mismatch = true;
+                }
+            }
+            if (!mismatch) continue;
+            anyMismatch = true;
+            if (now < w.nextTryUs) continue;
+            w.nextTryUs = now + 25000ULL;
+            w.touchedByUs = true;
+            corrections++;
+            if (w.desired) {
+                if (!curIc) {
+                    hideWindowNoActivate(w.hwnd);
+                    minimizedSet.insert(w.hwnd);
                 }
             } else {
-                desired = w.preIconic; // preserve pre-press state on every other display
-            }
-            bool curIc = IsIconic(w.hwnd) != FALSE;
-            if (!w.touched && curIc != w.preIconic) {
-                shellActed = true;
-                forceActive = true;
-            }
-            if (curIc != desired) {
-                anyMismatch = true;
-                if (now >= w.nextTryUs) {
-                    w.nextTryUs = now + 25000ULL;
-                    w.touched = true;
-                    corrections++;
-                    if (desired) {
-                        if (!curIc) {
-                            ShowWindowAsync(w.hwnd, SW_SHOWMINNOACTIVE);
-                            minimizedSet.insert(w.hwnd);
-                        }
-                    } else {
-                        if (curIc) {
-                            if (w.hasRestoreWp) restoreWindowPlacement(w.hwnd, w.restoreWp);
-                            else ShowWindowAsync(w.hwnd, SW_SHOWNOACTIVATE);
-                            if (w.active) activeRestored.insert(w.hwnd);
-                            else nonActiveRestored.insert(w.hwnd);
-                        }
-                    }
-                }
+                restoreWindowPlacementNoActivate(w.hwnd, w.wp, w.hasWp, w.maximized);
+                if (w.active) activeRestored.insert(w.hwnd);
+                else nonActiveRestored.insert(w.hwnd);
             }
         }
         if (anyMismatch) lastMismatch = now;
         uint64_t elapsed = now - start;
-        bool settled = !anyMismatch && (now - lastMismatch >= 600000ULL);
-        if (shellActed && forceActive && settled && elapsed >= 150000ULL) break;
-        if (!shellActed && settled && elapsed >= 800000ULL) break;
-        if (elapsed >= 2500000ULL) break;
-        loopCount++;
+        // Keep watching long enough to catch Explorer's delayed minimized-window wave (~0.6 s), then
+        // stop once every display has matched its target for a full stability window.
+        bool stable = (now - lastMismatch) >= 550000ULL;
+        if (stable && elapsed >= 1100000ULL) break;
+        if (elapsed >= 3500000ULL) break;
         if (elapsed < 100000ULL) SwitchToThread();
         else Sleep(1);
     }
@@ -2076,10 +2211,43 @@ static bool handleWinDShortcut(uint32_t mySeq) {
         if (w.active || !IsWindow(w.hwnd)) continue;
         if (!w.preIconic && IsIconic(w.hwnd)) nonActiveLeftMinimized++;
     }
-    if (!hide && !retrigger) {
-        st.saved.clear();
-        g_winDStates.erase(active.device);
+
+    HWND stateFg = activeState.savedFg;
+    if (!retrigger) {
+        if (!hide) {
+            activeState.saved.clear();
+            g_winDStates.erase(active.device);
+        }
+        auto isHiddenInAnyState = [&](HWND h) {
+            if (!h) return true;
+            for (auto& kv : g_winDStates) {
+                if (!kv.second.hidden) continue;
+                for (auto& s : kv.second.saved) {
+                    if (s.hwnd == h) return true;
+                }
+            }
+            return false;
+        };
+        auto usableFg = [&](HWND h) {
+            return h && IsWindow(h) && IsWindowVisible(h) && !IsIconic(h) &&
+                   isWinDCandidateWindow(h) && !isHiddenInAnyState(h);
+        };
+        HWND targetFg = nullptr;
+        if (usableFg(press.preFg)) targetFg = press.preFg;
+        else if (!hide && usableFg(stateFg)) targetFg = stateFg;
+        bool userClickedDuring = g_lastClick.ns.load() != startClickNs;
+        if (targetFg && !userClickedDuring && GetForegroundWindow() != targetFg) {
+            DWORD fgPid = 0;
+            HWND curFg = GetForegroundWindow();
+            DWORD fgThread = curFg ? GetWindowThreadProcessId(curFg, &fgPid) : 0;
+            DWORD myThread = GetCurrentThreadId();
+            bool attached = fgThread && fgThread != myThread && AttachThreadInput(myThread, fgThread, TRUE) != FALSE;
+            BringWindowToTop(targetFg);
+            SetForegroundWindow(targetFg);
+            if (attached) AttachThreadInput(myThread, fgThread, FALSE);
+        }
     }
+
     uint64_t elapsedUs = nowUs() - start;
     std::string msg = "win+d: cursor display " + (active.label.empty() ? std::string("Display") : active.label) +
                       " (" + active.device + ") -> " + (hide ? "minimized " : "restored ") +
@@ -2087,6 +2255,7 @@ static bool handleWinDShortcut(uint32_t mySeq) {
                       std::to_string(nonActiveRestored.size()) + " activeRestored=" + std::to_string(activeRestored.size()) +
                       " minimized=" + std::to_string(minimizedSet.size()) + " corrections=" + std::to_string(corrections) +
                       " settle=" + std::to_string(elapsedUs / 1000) + "ms";
+    if (shellActed) msg += " shellWave=1";
     if (retrigger) msg += " retrigger=1";
     if (nonActiveLeftMinimized > 0 && !retrigger) msg += " WARNING nonActiveLeftMinimized=" + std::to_string(nonActiveLeftMinimized);
     llog(msg);
@@ -2094,19 +2263,39 @@ static bool handleWinDShortcut(uint32_t mySeq) {
     return retrigger;
 }
 
-// Dedicated 2 ms key watcher so Win+D presses are never missed while the handler is restoring a
-// window (SetWindowPlacement can block briefly on a busy app thread).
+// Dedicated 2 ms key watcher so Win+D presses (and the exact active display/cursor at the press edge)
+// are never missed while the handler is restoring a window.
 static void winDKeyThread() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     bool prevCombo = false;
+    // Track foreground while Win+D is not held so a press records the foreground window that
+    // existed immediately BEFORE Explorer's global Show Desktop wave could change focus.
+    HWND lastSeenFg = GetForegroundWindow();
     while (g_app.running.load()) {
         bool combo = readWinDCombo();
         if (combo && !prevCombo) {
-            g_winDPressSeq.fetch_add(1);
+            WinDPress press;
+            press.cursor = POINT{};
+            GetCursorPos(&press.cursor);
+            DisplayTarget active;
+            if (resolveDisplayAtPoint(press.cursor, active)) {
+                press.device = active.device;
+                press.label = active.label;
+            }
+            press.preFg = lastSeenFg ? lastSeenFg : GetForegroundWindow();
+            {
+                std::lock_guard<std::mutex> lk(g_winDPressMu);
+                press.seq = ++g_winDNextSeq;
+                g_winDPresses.push_back(press);
+            }
             if (g_winDKeyEvent) SetEvent(g_winDKeyEvent);
         }
         prevCombo = combo;
+        if (!combo) {
+            HWND fg = GetForegroundWindow();
+            if (fg) lastSeenFg = fg;
+        }
         if (timer) {
             LARGE_INTEGER due;
             due.QuadPart = -20000; // 2 ms
@@ -2121,28 +2310,31 @@ static void winDKeyThread() {
 
 static void winDThread() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    uint32_t handledSeq = 0;
     while (g_app.running.load()) {
         if (g_winDKeyEvent) WaitForSingleObject(g_winDKeyEvent, 100);
         else Sleep(25);
         if (!g_app.running.load()) break;
-        while (handledSeq < g_winDPressSeq.load() && g_app.running.load()) {
-            uint32_t seq = handledSeq + 1;
-            handleWinDShortcut(seq);
-            handledSeq = seq;
+        bool handledAny = false;
+        for (;;) {
+            WinDPress press;
+            {
+                std::lock_guard<std::mutex> lk(g_winDPressMu);
+                if (g_winDPresses.empty()) break;
+                press = g_winDPresses.front();
+                g_winDPresses.pop_front();
+            }
+            handledAny = true;
+            handleWinDShortcut(press);
         }
-        endWinDBusy();
+        if (handledAny) endWinDBusy();
     }
-    // Graceful host exit: put back any windows hidden by our Win+D state so nothing is left minimized.
+    // Graceful host exit: put back any windows hidden by our per-display Win+D state.
     bool restoredAny = false;
     for (auto& kv : g_winDStates) {
         for (auto& s : kv.second.saved) {
-            if (s.hwnd && IsWindow(s.hwnd)) {
-                if (!s.hasWp || IsIconic(s.hwnd)) {
-                    if (s.hasWp) restoreWindowPlacement(s.hwnd, s.wp);
-                    else if (IsIconic(s.hwnd)) ShowWindowAsync(s.hwnd, SW_SHOWNOACTIVATE);
-                    restoredAny = true;
-                }
+            if (s.hwnd && IsWindow(s.hwnd) && IsIconic(s.hwnd)) {
+                restoreWindowPlacementNoActivate(s.hwnd, s.wp, s.hasWp, s.maximized);
+                restoredAny = true;
             }
         }
     }

@@ -1124,3 +1124,73 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Relaunched Limitless (`--autolaunch`) and captured tablet screenshot (`2560x1600`): bottom-left HUD pill is gone
   (clean desktop/wallpaper, no FPS/MS/DROP capsule, no invisible touch block); host streaming ~120 fps / 0 drops.
   Bench overlay still reachable from Island `BENCH` (unchanged path).
+
+## 2026-12-16 - Session 38 (Display-centered Win+D overhaul)
+
+### Request
+- Win+D was malfunctioning; first understand what Windows Win+D actually does, then implement a display-centered active-display-only approach.
+
+### What Windows Win+D actually does (measured/confirmed)
+- Win+D is an **Explorer-owned global Show Desktop command**, not a per-monitor feature: a press minimizes all
+  visible top-level app windows on every monitor in up to two waves (delayed/maximized windows can arrive ~0.5–0.7 s
+  after the first wave) and shows the desktop globally. `RegisterHotKey(MOD_WIN, 'D')` fails with error 1409
+  (`ERROR_HOTKEY_ALREADY_REGISTERED`) because the system owns the chord, and project rules forbid a keyboard hook.
+- After the old worker programmatically restored windows on non-active displays, subsequent Win+D presses still acted
+  globally on every visible window (the shell does not maintain per-display Show Desktop state), so the host must
+  enforce the per-display result on every press. Previous implementation bugs observed: active display was resolved in
+  the worker instead of at the keypress edge (cursor could move before processing), restoring non-active windows via
+  `SetWindowPlacement(SW_SHOWNORMAL/MAXIMIZED)` activated them and stole foreground/cursor focus, grouped geometry was
+  only iconic-checked, and timing/settle was fragile.
+
+### Implementation (`windows/src/app/limitless.cpp`, `#include <deque>`)
+- **Key watcher (`winDKeyThread`)**: 2 ms `GetAsyncKeyState` polling (no keyboard hook; plain Win+D, modifiers excluded)
+  now captures a `WinDPress` queue entry at the exact press edge: cursor position/monitor device (`resolveDisplayAtPoint`),
+  and the pre-press foreground window from the previous non-held poll (`lastSeenFg` updated only while the chord is not
+  held, so Explorer cannot race the foreground capture).
+- **Window-to-display mapping by center**: `snapshotWinDWindow` computes each window's monitor from the center of its
+  actual rect when visible (normal placement `rcNormalPosition` when minimized), falling back to `MonitorFromWindow`.
+  Cache entries include iconic, zoomed, `WINDOWPLACEMENT`, actual rect, monitor device/rect.
+- **Per-display state**: `WinDDisplayState{hidden, savedFg, saved[]}` stores each hidden window's exact
+  `WINDOWPLACEMENT`, maximized flag, and actual rect, plus the foreground app window on that display before hiding.
+  Other displays' hidden states are preserved independently by HWND set during every press.
+- **Snapshot/cache**: 35 ms `windowPlacementThread` cache refresh; `beginWinDSnapshot` freezes the cache while busy,
+  uses the previous snapshot if any visible->iconic transition already appeared (shell wave started before our snapshot),
+  and appends live unknown visible windows. Rapid presses stay queued with `retrigger` and share the frozen snapshot.
+- **Display-centered transition**: active display hide saves visible windows and minimizes with
+  `ShowWindowAsync(SW_SHOWMINNOACTIVE)`; active restore returns saved windows via non-activating
+  `restoreWindowPlacementNoActivate`. Non-active displays get their pre-press iconic/zoomed/bounds state restored
+  (desired=preIconic, or hidden for their own stored hidden state). `restoreWindowPlacementNoActivate` uses
+  `SetWindowPlacement(SW_SHOWNOACTIVATE)` for normal windows and, for maximized windows, marks
+  `SW_SHOWMINIMIZED | WPF_RESTORETOMAXIMIZED` then `ShowWindow(SW_SHOWNOACTIVATE)` (synchronous when the window thread
+  is responsive after `SendMessageTimeout`, async fallback for hung windows) — verified no activation/focus stealing and
+  exact normal/maximized rects.
+- **Settling**: worker enforces desired iconic state and, for restores/corrected windows, zoomed state and exact rect
+  across a minimum 1.1 s observation window with 550 ms stability after the last mismatch (max 3.5 s), catching
+  Explorer's delayed wave. `nonActiveLeftMinimized` warning retained for UIPI-protected windows; graceful host exit
+  restores all saved windows with the same non-activating path.
+- **Foreground handling**: after settle (unless the user clicked during settle), restores the pre-press foreground
+  candidate if still visible/not hidden, otherwise the active display's saved foreground when restoring, using
+  `AttachThreadInput` + `BringWindowToTop`/`SetForegroundWindow`; never activates windows during the shell-wave
+  corrections themselves. Active-display hide with foreground elsewhere leaves that display's app focused; restoring an
+  active display whose pre-hide foreground was its app returns focus to it.
+- **Docs**: ARCHITECTURE, SECURITY, PIPELINE, README, BENCHMARKS, PROGRESS.
+
+### Verified (live host + tablet streaming, PTestL/PTestT test windows)
+- **Tablet active (cursor 2880,600), PTestL maximized foreground on Laptop, PTestT maximized on Tablet**:
+  - Hide: PTestT iconic; PTestL remained visible `-9,-9,1929,1029` maximized and **foreground stayed PTestL**; cursor
+    stayed `2880,600`; all 4 non-active windows restored each press; log `minimized 1 ... nonActiveRestored=4 ... settle=1116ms`.
+  - Show: PTestT restored to exact `1909,-11,3851,1139` maximized; PTestL stayed maximized/foreground; cursor unchanged;
+    `settle=1121ms`.
+- **Laptop active (cursor 900,500), PTestL maximized foreground, PTestT maximized on Tablet**:
+  - Hide: all 5 Laptop windows minimized (PTestL, Limitless, OpenCode, Brave, NVIDIA overlay); PTestT stayed visible
+    maximized exact `1909,-11,3851,1139`; cursor unchanged `900,500`; foreground desktop; `settle=1103ms`.
+  - Show: PTestL back to `-9,-9,1929,1029` maximized and foreground restored, OpenCode `160,0-1850,1028`, Brave
+    `-9,-9,1929,1029`, Limitless `160,113-1118,1080`, NVIDIA overlay `0,0,1919,1080`; PTestT untouched exact max;
+    `settle=1114–1121ms`.
+- **Display Lock Laptop** (`Ctrl+[`: clip `0,0-1920,1080`, cursor `960,540`): Win+D hide/restore affected Laptop only,
+  PTestT remained max; cursor `960,540` and clip unchanged through both presses; `Ctrl+[` unlock restored full
+  `0,0-3840,1200`.
+- **Rapid double press ~80 ms apart on Tablet**: first log `... settle=185ms retrigger=1`, second restored; final both
+  PTestT max `1909,-11,3851,1139` and PTestL max `-9,-9,1929,1029` visible, zero minimized leftovers.
+- **Final state**: host latest build streaming ~120 fps / 0 drops; test windows closed; user windows (Brave max,
+  OpenCode, Limitless, NVIDIA overlay) visible; cursor unlocked neutral.

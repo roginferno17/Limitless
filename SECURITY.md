@@ -33,12 +33,14 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    those stay OS-placed and the failure is logged. Escape-key cancellation for overlay dismissals uses the existing
    4 ms cursor thread's documented `GetAsyncKeyState` polling (including the pressed-since-last-poll bit; no keyboard
    hook).
-   Active-display-only Win+D likewise uses only documented polling/window APIs: a dedicated 2 ms `GetAsyncKeyState`
-   watcher (no keyboard hook; plain Win+D only) and top-level enumeration/placement via `EnumWindows`,
-   `GetWindowPlacement`/`SetWindowPlacement` and `ShowWindowAsync` at normal host integrity. It only reverts shell
-   Show Desktop changes on displays other than the cursor display and restores saved hidden windows on repeated press or
-   graceful host exit; it never injects input or bypasses UIPI (elevated windows protected from restore remain minimized
-   and are logged as `WARNING nonActiveLeftMinimized=...`).
+   Display-centered Win+D likewise uses only documented polling/window APIs: a dedicated 2 ms `GetAsyncKeyState`
+   watcher (no keyboard hook; plain Win+D only) captures the cursor display and pre-press foreground per press, and
+   top-level enumeration/placement uses `EnumWindows`, `GetWindowPlacement`/`SetWindowPlacement`,
+   `ShowWindow`/`ShowWindowAsync`, and `AttachThreadInput`/`BringWindowToTop` at normal host integrity. It maintains a
+   per-display hidden state: the active display hides/restores its own windows, every other display is restored to its
+   pre-press iconic/zoomed/bounds state without activation, geometry is re-verified while the shell wave settles, and
+   saved hidden windows restore on graceful host exit. It never injects input or bypasses UIPI (elevated windows
+   protected from restore remain minimized and are logged as `WARNING nonActiveLeftMinimized=...`).
    Tablet audio (`audio_to_tablet`) uses documented WASAPI loopback on the current default render endpoint; while
    active the host mutes that endpoint plus any other active Bluetooth render endpoints it detects via standard MMDevice
    property enumeration (to override Bluetooth audio), and restores all original mute states on toggle-off, connection

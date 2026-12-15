@@ -192,21 +192,28 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `DISPLAY LOCK` uses the `display_lock` RPC to lock to the tablet (refuses while already locked and reports the unlock
   hotkey). Lock persists across stream stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host
   exit, or if the locked display disappears (`WM_DISPLAYCHANGE`).
-- Win+D (Show Desktop) is scoped to the **active display** — the monitor containing the cursor at the keypress. Windows
-  itself still executes its global Show Desktop (often in two waves; maximized windows can reach minimized state
-  ~0.45-0.65 s after the first wave), so a dedicated 2 ms `GetAsyncKeyState` key watcher (plain Win+D only; Ctrl/Alt/Shift
-  excluded; **no keyboard hook**) queues every press, and a worker freezes the 35 ms top-level window/placement/monitor
-  cache at press time and reverses every shell state change on non-active displays using their saved `WINDOWPLACEMENT`
-  (`SetWindowPlacement` with `WPF_ASYNCWINDOWPLACEMENT` only as a hung-app fallback after a `SendMessageTimeout`
-  responsiveness check; `ShowWindowAsync(SW_SHOWMINNOACTIVE)` to enforce a minimized state without activation). Normal
-  or maximized geometry, monitor and bounds are restored exactly; the cursor/ClipCursor/Display Lock are never touched.
-  A display toggle stores its hidden windows/placements per monitor; restoring puts them back and clears the state. If a
-  new visible window appears on a hidden display, the next plain Win+D hides everything again (matching Windows
-  behaviour). Because the key watcher is independent of the settling worker, rapid repeated presses (`retrigger`) are
-  never missed. Non-active displays are reverted within the same polling cycle while the shell waves settle (low-CPU
-  Sleep(1) loop for 0.6-2.5 s). Elevated windows on a non-active display may be protected from restore by Windows UIPI
-  (normal host integrity) and are reported as `WARNING nonActiveLeftMinimized=...`; graceful host exit restores any
-  windows hidden by our Win+D state.
+- Win+D (Show Desktop) is **display-centered**: what Windows Win+D actually does is a single global Explorer Show
+  Desktop action (minimizes all visible windows on every monitor, often in two waves with delayed/maximized windows
+  arriving ~0.5–0.7 s later; subsequent presses act globally too; the system owns the chord — `RegisterHotKey` for
+  Win+D fails with `ERROR_HOTKEY_ALREADY_REGISTERED` and no keyboard hook is permitted). The host's dedicated 2 ms
+  `GetAsyncKeyState` watcher (plain Win+D only; Ctrl/Alt/Shift excluded; **no keyboard hook**) captures the cursor
+  monitor and the pre-press foreground window (from the previous poll, so Explorer cannot race it) at the exact press
+  edge and queues a `WinDPress`. The worker freezes the 35 ms top-level window/placement cache (using the previous
+  snapshot if a shell minimize wave already began), assigns each window by **window center** to a display (actual rect
+  when visible, normal placement rect when minimized), and maintains a per-display hidden-window state with exact
+  `WINDOWPLACEMENT` + maximized/rect metadata and the display's saved foreground window. Every press enforces the
+  active display's target (hide its visible windows; or restore its saved windows, unless a new visible window appeared
+  on that hidden display, in which case it hides everything again) while preserving every other display's pre-press
+  state (and any hidden state from an earlier press on it). Hides use `ShowWindowAsync(SW_SHOWMINNOACTIVE)`; restores
+  are non-activating — `SetWindowPlacement(SW_SHOWNOACTIVATE)` for normal windows and
+  `SetWindowPlacement(SW_SHOWMINIMIZED, WPF_RESTORETOMAXIMIZED)` + `ShowWindow(SW_SHOWNOACTIVATE)` for maximized
+  windows (synchronous when responsive, async fallback after `SendMessageTimeout`). Iconic/zoomed/rect state is
+  re-verified across the ~1.1 s settle window to catch Explorer's delayed wave; foreground is restored to the pre-press
+  app or the active display's saved foreground via `BringWindowToTop`/`SetForegroundWindow` with `AttachThreadInput`
+  unless the user clicked during settle. Cursor/`ClipCursor`/Display Lock are never touched. Rapid presses
+  (`retrigger`) share the frozen snapshot and are handled sequentially. Elevated windows on a non-active display may
+  be protected from restore by UIPI (logged `WARNING nonActiveLeftMinimized=...`); graceful host exit restores all
+  windows hidden by our per-display state.
 - Island: Android overlay view, AGSL `RuntimeShader` pill; state `HIDDEN→ARMED(hover 250 ms)→EXPANDED→COLLAPSING`.
   Available in every tablet mode (Android feeds host cursor coordinates to `IslandView` regardless of mode).
   Host knows activation zone + interactive rect (device reports after expand); while expanded host installs
