@@ -55,6 +55,8 @@ object AppState {
     @Volatile var orientationHeight: Int = 0
     @Volatile var orientationRotation: Int = 0
     @Volatile var orientationPortrait: Boolean = false
+    /** True while the host is streaming PC audio to the tablet speakers. */
+    @Volatile var audioToTablet: Boolean = false
     @Volatile var lastPcTelemetry: String = ""
     @Volatile var hudVisible: Boolean = true
     /** Live dual-screen benchmark board overlay (Secondary Display mode). */

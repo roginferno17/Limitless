@@ -22,6 +22,11 @@
 #include <initguid.h>
 #include <wincodec.h>
 #include <mmsystem.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <endpointvolume.h>
+#include <mmreg.h>
+#include <ksmedia.h>
 #include <wrl/client.h>
 
 #include <ffnvcodec/nvEncodeAPI.h>
@@ -66,7 +71,7 @@ using Microsoft::WRL::ComPtr;
 
 // ============================================================================ globals
 static const char* kSerial = "dd5697a0";
-static const int kPortVideo = 44001, kPortControl = 44002, kPortTelemetry = 44003;
+static const int kPortVideo = 44001, kPortControl = 44002, kPortTelemetry = 44003, kPortAudio = 44004;
 static const int kStreamFps = 120;
 static HWND g_hwnd = nullptr;
 static HINSTANCE g_inst = nullptr;
@@ -126,6 +131,17 @@ static std::atomic<bool> g_ctrlStop{false};
 static std::atomic<bool> g_telStop{false};
 static std::atomic<bool> g_wantStreaming{false}; // desired stream state (connected && Display mode && not stopped/failed)
 static std::thread g_ctrlThread, g_telThread, g_streamThread;
+// tablet-audio redirect state (WASAPI loopback + mute current PC output endpoint)
+static std::atomic<bool> g_audioActive{false};
+static std::mutex g_audioApiMu; // serializes toggle RPC calls
+static std::mutex g_audioToggleMu;
+static std::thread g_audioThread;
+static std::atomic<bool> g_audioStop{false};
+static std::atomic<bool> g_audioInitDone{false};
+static std::atomic<bool> g_audioInitOk{false};
+static std::string g_audioInitErr;
+static std::mutex g_audioCvMu;
+static std::condition_variable g_audioCv;
 
 // capture geometry (written by worker, read by control/telemetry/hook)
 struct Geometry {
@@ -1383,11 +1399,383 @@ static bool verifyTablet(std::string& err) {
 
 static bool ensureForwards() {
     std::string out;
-    for (int p : {kPortVideo, kPortControl, kPortTelemetry}) {
+    for (int p : {kPortVideo, kPortControl, kPortTelemetry, kPortAudio}) {
         char buf[64];
         snprintf(buf, sizeof(buf), "forward tcp:%d tcp:%d", p, p);
         if (!adb(std::string("-s ") + kSerial + " " + buf, out)) return false;
     }
+    return true;
+}
+
+
+// ============================================================================ audio to tablet (WASAPI loopback)
+// Streams the current Windows default render endpoint (speakers, headphones, Bluetooth, ...) to the
+// tablet speakers over loopback port 44004. While active the PC endpoint is muted so audio comes only
+// from the tablet; stopping restores its original mute state (also recovered at startup after a crash).
+static void sendAudioState() {
+    if (!g_app.connected.load()) return;
+    uint8_t p[4] = {(uint8_t)(g_audioActive.load() ? 1 : 0), 0, 0, 0};
+    sendCtrl(12, p, 4);
+}
+
+static void audioClearBackup() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Limitless", 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegDeleteValueW(k, L"audioMuteBackup");
+        RegCloseKey(k);
+    }
+}
+
+static void audioWriteBackup(const std::wstring& id, bool wasMuted) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Limitless", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    std::wstring val = id + (wasMuted ? L"|1" : L"|0");
+    RegSetValueExW(k, L"audioMuteBackup", 0, REG_SZ, (const BYTE*)val.c_str(), (DWORD)((val.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
+
+static std::wstring audioReadBackup() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Limitless", 0, KEY_READ, &k) != ERROR_SUCCESS) return L"";
+    wchar_t buf[1024] = {};
+    DWORD sz = sizeof(buf);
+    DWORD type = 0;
+    bool ok = RegQueryValueExW(k, L"audioMuteBackup", nullptr, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS && type == REG_SZ;
+    RegCloseKey(k);
+    if (!ok) return L"";
+    buf[1023] = 0;
+    return buf;
+}
+
+static void audioSetMuteById(const std::wstring& id, bool mute) {
+    if (id.empty()) return;
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return;
+    IMMDevice* dev = nullptr;
+    if (SUCCEEDED(en->GetDevice(id.c_str(), &dev)) && dev) {
+        IAudioEndpointVolume* vol = nullptr;
+        if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol)) && vol) {
+            vol->SetMute(mute ? TRUE : FALSE, nullptr);
+            vol->Release();
+        }
+        dev->Release();
+    }
+    en->Release();
+}
+
+// If a previous host process was force-killed while redirecting audio, undo our endpoint mute.
+static void restoreStaleAudioMuteOnStartup() {
+    std::wstring val = audioReadBackup();
+    if (val.empty()) return;
+    size_t pos = val.rfind(L'|');
+    if (pos != std::wstring::npos) {
+        std::wstring id = val.substr(0, pos);
+        bool wasMuted = val.substr(pos + 1) == L"1";
+        audioSetMuteById(id, wasMuted);
+        llog("audio: recovered stale PC output mute state on startup");
+    }
+    audioClearBackup();
+}
+
+struct AudioCap {
+    IMMDevice* dev = nullptr;
+    IAudioClient* client = nullptr;
+    IAudioCaptureClient* capture = nullptr;
+    IAudioEndpointVolume* vol = nullptr;
+    WAVEFORMATEX* mix = nullptr;
+    SOCKET sock = INVALID_SOCKET;
+    std::wstring deviceId;
+    bool isFloat = false;
+    bool mutedByUs = false;
+    bool originalMuted = false;
+
+    void close() {
+        if (client) client->Stop();
+        if (mutedByUs && vol) {
+            vol->SetMute(originalMuted ? TRUE : FALSE, nullptr);
+            mutedByUs = false;
+            audioClearBackup();
+        }
+        if (mix) { CoTaskMemFree(mix); mix = nullptr; }
+        if (capture) { capture->Release(); capture = nullptr; }
+        if (vol) { vol->Release(); vol = nullptr; }
+        if (client) { client->Release(); client = nullptr; }
+        if (dev) { dev->Release(); dev = nullptr; }
+        if (sock != INVALID_SOCKET) { shutdown(sock, SD_BOTH); closesocket(sock); sock = INVALID_SOCKET; }
+        deviceId.clear();
+        isFloat = false;
+        mutedByUs = false;
+        originalMuted = false;
+    }
+};
+
+static bool audioParseFormat(const WAVEFORMATEX* wf, bool& isFloat, std::string& err) {
+    if (!wf || wf->nChannels == 0 || wf->nSamplesPerSec < 8000 || wf->nSamplesPerSec > 192000) {
+        err = "unsupported mix format";
+        return false;
+    }
+    isFloat = false;
+    WORD tag = wf->wFormatTag;
+    if (tag == WAVE_FORMAT_IEEE_FLOAT) isFloat = true;
+    else if (tag == WAVE_FORMAT_PCM) isFloat = false;
+    else if (tag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
+        const auto* ex = (const WAVEFORMATEXTENSIBLE*)wf;
+        if (IsEqualGUID(ex->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) isFloat = true;
+        else if (IsEqualGUID(ex->SubFormat, KSDATAFORMAT_SUBTYPE_PCM)) isFloat = false;
+        else { err = "unsupported mix subformat"; return false; }
+    } else {
+        err = "unsupported mix format tag";
+        return false;
+    }
+    int bits = wf->wBitsPerSample;
+    if ((isFloat && bits != 32) || (!isFloat && bits != 16 && bits != 24 && bits != 32)) {
+        err = "unsupported mix bit depth";
+        return false;
+    }
+    return true;
+}
+
+static bool audioOpenEndpoint(IMMDeviceEnumerator* en, AudioCap& cap, std::string& err) {
+    IMMDevice* dev = nullptr;
+    HRESULT hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+    if (FAILED(hr) || !dev) { err = "no PC audio output device"; return false; }
+    cap.dev = dev;
+    hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&cap.client);
+    if (FAILED(hr) || !cap.client) { err = "WASAPI client failed"; return false; }
+    hr = cap.client->GetMixFormat(&cap.mix);
+    if (FAILED(hr) || !cap.mix) { err = "WASAPI mix format failed"; return false; }
+    if (!audioParseFormat(cap.mix, cap.isFloat, err)) return false;
+    hr = cap.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 300000, 0, cap.mix, nullptr);
+    if (FAILED(hr)) { err = "WASAPI loopback init failed (" + std::to_string((int)hr) + ")"; return false; }
+    hr = cap.client->GetService(IID_PPV_ARGS(&cap.capture));
+    if (FAILED(hr) || !cap.capture) { err = "WASAPI capture service failed"; return false; }
+    hr = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&cap.vol);
+    if (FAILED(hr) || !cap.vol) { err = "endpoint volume failed"; return false; }
+    BOOL wasMuted = FALSE;
+    if (FAILED(cap.vol->GetMute(&wasMuted))) { err = "endpoint mute query failed"; return false; }
+    cap.originalMuted = wasMuted != FALSE;
+    if (FAILED(cap.vol->SetMute(TRUE, nullptr))) { err = "PC output mute failed"; return false; }
+    cap.mutedByUs = true;
+    LPWSTR idStr = nullptr;
+    if (SUCCEEDED(dev->GetId(&idStr)) && idStr) {
+        cap.deviceId = idStr;
+        CoTaskMemFree(idStr);
+    }
+    audioWriteBackup(cap.deviceId, cap.originalMuted);
+    if (FAILED(cap.client->Start())) { err = "WASAPI loopback start failed"; return false; }
+    uint8_t cfg[16] = {};
+    putU32(cfg + 0, 0x4C445541u); // "AUDL"
+    putU32(cfg + 4, cap.mix->nSamplesPerSec);
+    putU16(cfg + 8, 2);
+    putU16(cfg + 10, 16);
+    if (!sendAll(cap.sock, cfg, sizeof(cfg))) { err = "tablet audio config write failed"; return false; }
+    llog("audio: PC output -> tablet: " + wideToUtf8Small(cap.deviceId.c_str()) + " " + std::to_string(cap.mix->nSamplesPerSec) + "Hz/" +
+         std::to_string(cap.mix->nChannels) + "ch/" + std::to_string(cap.mix->wBitsPerSample) + (cap.isFloat ? "f" : "i") +
+         " -> tablet stereo PCM16; PC endpoint muted");
+    return true;
+}
+
+static bool audioGetDefaultId(IMMDeviceEnumerator* en, std::wstring& id) {
+    if (!en) return false;
+    IMMDevice* d = nullptr;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &d)) || !d) return false;
+    LPWSTR s = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(d->GetId(&s)) && s) { id = s; CoTaskMemFree(s); ok = true; }
+    d->Release();
+    return ok;
+}
+
+static bool audioSendPcm(AudioCap& cap, const BYTE* data, UINT32 frames, DWORD flags) {
+    static thread_local std::vector<uint8_t> out;
+    out.resize((size_t)frames * 4);
+    uint8_t* o = out.data();
+    const int ch = cap.mix->nChannels;
+    const int bits = cap.mix->wBitsPerSample;
+    const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
+    auto clampSample = [](float v) -> int16_t {
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        return (int16_t)lrintf(v * 32767.0f);
+    };
+    for (UINT32 i = 0; i < frames; i++) {
+        float l = 0.0f, r = 0.0f;
+        if (!silent) {
+            if (cap.isFloat) {
+                const float* p = (const float*)(data + (size_t)i * ch * 4);
+                l = p[0];
+                r = ch > 1 ? p[1] : l;
+            } else if (bits == 16) {
+                const int16_t* p = (const int16_t*)(data + (size_t)i * ch * 2);
+                l = p[0] / 32768.0f;
+                r = ch > 1 ? p[1] / 32768.0f : l;
+            } else if (bits == 24) {
+                const uint8_t* p = data + (size_t)i * ch * 3;
+                auto s24 = [](const uint8_t* q) -> float {
+                    int32_t v = (int32_t)(q[0] | (q[1] << 8) | (q[2] << 16));
+                    if (v & 0x800000) v |= ~0xFFFFFF;
+                    return v / 8388608.0f;
+                };
+                l = s24(p);
+                r = ch > 1 ? s24(p + 3) : l;
+            } else {
+                const int32_t* p = (const int32_t*)(data + (size_t)i * ch * 4);
+                l = p[0] / 2147483648.0f;
+                r = ch > 1 ? p[1] / 2147483648.0f : l;
+            }
+        }
+        int16_t lv = clampSample(l);
+        int16_t rv = clampSample(r);
+        o[0] = (uint8_t)(lv & 0xFF);
+        o[1] = (uint8_t)((lv >> 8) & 0xFF);
+        o[2] = (uint8_t)(rv & 0xFF);
+        o[3] = (uint8_t)((rv >> 8) & 0xFF);
+        o += 4;
+    }
+    return sendAll(cap.sock, out.data(), out.size());
+}
+
+static void audioSetInit(bool ok, const std::string& err) {
+    {
+        std::lock_guard<std::mutex> lk(g_audioCvMu);
+        g_audioInitOk.store(ok);
+        g_audioInitErr = err;
+    }
+    g_audioInitDone.store(true);
+    g_audioCv.notify_all();
+}
+
+static void audioThreadProc() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    IMMDeviceEnumerator* en = nullptr;
+    AudioCap cap;
+    std::string err;
+    bool ok = false;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+    if (FAILED(hr) || !en) {
+        err = "WASAPI enumerator failed";
+    } else {
+        cap.sock = connectChannel(kPortAudio, 4, g_app.token.load(), 25);
+        if (cap.sock == INVALID_SOCKET) err = "tablet audio channel failed";
+        else if (audioOpenEndpoint(en, cap, err)) ok = true;
+    }
+    audioSetInit(ok, err);
+    if (!ok) {
+        cap.close();
+        if (en) en->Release();
+        CoUninitialize();
+        llog("audio: start failed: " + err);
+        return;
+    }
+    uint64_t lastCheck = nowUs();
+    while (!g_audioStop.load()) {
+        if (nowUs() - lastCheck >= 500000ULL) {
+            lastCheck = nowUs();
+            std::wstring curId;
+            if (audioGetDefaultId(en, curId) && curId != cap.deviceId) {
+                llog("audio: PC default output changed; switching tablet capture/mute");
+                cap.close();
+                if (g_audioStop.load()) break;
+                cap.sock = connectChannel(kPortAudio, 4, g_app.token.load(), 25);
+                if (cap.sock == INVALID_SOCKET) { err = "tablet audio reconnect failed"; ok = false; break; }
+                if (!audioOpenEndpoint(en, cap, err)) { ok = false; break; }
+                continue;
+            }
+        }
+        UINT32 packet = 0;
+        hr = cap.capture->GetNextPacketSize(&packet);
+        if (FAILED(hr)) { err = "loopback read failed"; ok = false; break; }
+        bool got = false;
+        while (packet > 0 && !g_audioStop.load()) {
+            BYTE* data = nullptr;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            hr = cap.capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            if (FAILED(hr)) { err = "loopback get buffer failed"; ok = false; break; }
+            if (frames > 0) {
+                got = true;
+                if (!audioSendPcm(cap, data, frames, flags)) { err = "tablet audio send failed"; ok = false; }
+            }
+            cap.capture->ReleaseBuffer(frames);
+            if (!ok) break;
+            hr = cap.capture->GetNextPacketSize(&packet);
+            if (FAILED(hr)) { err = "loopback read failed"; ok = false; break; }
+        }
+        if (!ok) break;
+        if (!got) Sleep(4);
+    }
+    cap.close();
+    if (en) en->Release();
+    CoUninitialize();
+    if (g_audioStop.load()) {
+        llog("audio: tablet audio route stopped; PC output restored");
+    } else {
+        llog("audio: tablet audio route ended (" + err + "); PC output restored");
+        g_audioActive.store(false);
+        sendAudioState();
+    }
+}
+
+static bool startAudioToTablet(std::string& err) {
+    std::lock_guard<std::mutex> lk(g_audioToggleMu);
+    if (g_audioActive.load()) return true;
+    if (g_audioThread.joinable()) g_audioThread.join();
+    g_audioStop.store(false);
+    g_audioInitDone.store(false);
+    g_audioInitOk.store(false);
+    {
+        std::lock_guard<std::mutex> cvlk(g_audioCvMu);
+        g_audioInitErr.clear();
+    }
+    g_audioThread = std::thread(audioThreadProc);
+    {
+        std::unique_lock<std::mutex> cvlk(g_audioCvMu);
+        if (!g_audioCv.wait_for(cvlk, std::chrono::seconds(6), []() { return g_audioInitDone.load(); })) {
+            err = "audio init timeout";
+            cvlk.unlock();
+            g_audioStop.store(true);
+            if (g_audioThread.joinable()) g_audioThread.join();
+            return false;
+        }
+        if (!g_audioInitOk.load()) {
+            err = g_audioInitErr.empty() ? std::string("audio init failed") : g_audioInitErr;
+            cvlk.unlock();
+            if (g_audioThread.joinable()) g_audioThread.join();
+            return false;
+        }
+    }
+    g_audioActive.store(true);
+    sendAudioState();
+    return true;
+}
+
+static void stopAudioToTablet(const char* why) {
+    std::lock_guard<std::mutex> lk(g_audioToggleMu);
+    if (!g_audioThread.joinable()) {
+        if (g_audioActive.exchange(false)) sendAudioState();
+        return;
+    }
+    g_audioStop.store(true);
+    if (g_audioThread.joinable()) g_audioThread.join();
+    bool was = g_audioActive.exchange(false);
+    sendAudioState();
+    if (was) llog(std::string("audio: tablet audio disabled (") + why + "); previous PC output restored");
+}
+
+static bool toggleAudioToTablet(std::string& msg) {
+    std::lock_guard<std::mutex> apiLk(g_audioApiMu);
+    if (g_audioActive.load()) {
+        stopAudioToTablet("tablet toggle");
+        msg = "PC audio restored to previous output";
+        return true;
+    }
+    std::string err;
+    if (!startAudioToTablet(err)) {
+        msg = "audio to tablet failed: " + err;
+        return false;
+    }
+    msg = "PC audio -> tablet speakers (tap again to restore)";
     return true;
 }
 
@@ -1708,6 +2096,9 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
                 msg = ok ? ("opened " + path) : "open_folder failed";
             }
         }
+    } else if (op == "audio_to_tablet") {
+        if (!noArgs()) msg = "audio_to_tablet blocked: invalid args";
+        else ok = toggleAudioToTablet(msg);
     } else if (op == "volume") {
         double dv = 0;
         if (!needNum("delta", dv)) { msg = "volume blocked: invalid args"; }
@@ -3433,6 +3824,7 @@ static void stopStreaming(bool closeSockets) {
 }
 
 static void disconnectAll() {
+    stopAudioToTablet("disconnect");
     g_app.stopWorker.store(true);
     g_ctrlStop.store(true);
     g_telStop.store(true);
@@ -3595,6 +3987,7 @@ static void doLaunch() {
     uint8_t modePayload[4] = {0, 0, 0, 0};
     sendCtrl(2, modePayload, 4);
     sendDisplayInfo();
+    sendAudioState();
     g_wantStreaming.store(true);
     bool vs = startVideoStream();
     llog(std::string("startVideoStream=") + (vs ? "true" : "false"));
@@ -4362,6 +4755,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             updateIslandHookOnUi();
             return 0;
         case WM_APP + 11: // control disconnected unexpectedly (tablet app gone / link lost)
+            stopAudioToTablet("control lost");
             if (g_app.connected.exchange(false)) {
                 if (g_app.streaming.load() || g_streamThread.joinable()) {
                     g_app.stopWorker.store(true);
@@ -4434,6 +4828,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         return 0;
     }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    restoreStaleAudioMuteOnStartup();
     timeBeginPeriod(1);
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);

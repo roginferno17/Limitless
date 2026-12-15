@@ -540,3 +540,31 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Native/stopped**: Six Eyes mode (stream worker stopped) -> **0 MB dedicated** for Limitless, confirming full release; returning to Secondary restores streaming ~88.7 MB.
 - **Performance unchanged**: host 120.0 fps sent, devFps 119-120, E2E ~37-62 ms, drops 0, credit skips 0; SurfaceFlinger steady batches 6x~125 intervals mean 8.333 ms (120.0 fps), 0 intervals >12 ms (a single first-batch 16.7 ms interval appears only at stream restart warmup). CPU fallback path (`LIMITLESS_GPU=0`) still works with lazy NV12 allocation.
 - **Note**: the Six Eyes/Six VRAM readout is system-wide GPU memory (NVML), including browsers/games/Windows, not Limitless's own footprint. Limitless itself is ~89 MB dedicated while streaming and 0 MB when not streaming.
+
+
+## 2026-12-15 - Session 21 (Island "TABLET AUDIO": route PC system audio to tablet speakers and restore on toggle)
+
+### Request
+- Add an option inside the Limitless Island to route the current PC audio output to the tablet speakers (which sound great), overriding any existing output (including Bluetooth) so only the tablet plays; tapping again turns it off and restores the previous audio path.
+
+### Fix
+- **Host (`windows/src/app/limitless.cpp`)**:
+  - Added audio loopback port `kPortAudio = 44004` and `adb forward` entry; audio thread uses WASAPI (`IMMDeviceEnumerator` default `eRender/eConsole` endpoint, shared `AUDCLNT_STREAMFLAGS_LOOPBACK`, 30 ms buffer, `IAudioCaptureClient` polling 4 ms).
+  - Format support: endpoint mix float32 / PCM16 / PCM24 / PCM32 (WAVEFORMATEXTENSIBLE subformats), any channel count downmixed to stereo, native sample rate preserved (no resampling). Sends 16-byte `AUDL` config (magic, sampleRate, 2ch, 16-bit) + raw little-endian stereo PCM16.
+  - **Override all PC output**: `IAudioEndpointVolume` records original mute state, sets endpoint mute TRUE while active, writes crash-recovery backup to `HKCU\Software\Limitless\audioMuteBackup`; `AudioCap::close()` stops loopback, restores original mute, clears backup. Default endpoint polled every 500 ms; if Windows switches output (Bluetooth connect/disconnect etc.) capture/mute switches to the new default and reconnects the audio socket with a new config. On host startup `restoreStaleAudioMuteOnStartup()` restores a leftover mute after a forced kill.
+  - Thread lifecycle serialized by `g_audioApiMu`/`g_audioToggleMu`; start waits up to 6 s for init result and returns `audio_to_tablet failed: <reason>` on errors. Stop is invoked by toggle-off, `disconnectAll`, control-loss (`WM_APP+11`) and host exit; unexpected socket/loopback errors restore mute and broadcast inactive state.
+  - New Deck RPC `audio_to_tablet {}` toggles the route; `sendAudioState()` (control type 12) sent on connect and on changes.
+- **Protocol**: added audio channel 4/port 44004 streaming format, host->device `AudioState` type 12, `audio_to_tablet` Deck whitelist/schema; docs updated.
+- **Android**:
+  - New `net/AudioServer.kt` on 127.0.0.1:44004 (standard token handshake channel 4): validates `AUDL` config, creates `AudioTrack` (USAGE_MEDIA/MUSIC, stereo PCM16, source sample rate, low-latency fast track, `max(minBuf, 40ms)` buffer), reads fixed 20 ms chunks and writes with blocking `write` on `THREAD_PRIORITY_URGENT_AUDIO`; releases track on socket close/stop.
+  - `MainActivity` starts/stops `AudioServer`, forwards token updates, maps `onIslandQuick("audio_to_tablet")` -> Deck RPC, updates `AppState.audioToTablet` from `onAudioState`, clears state on control disconnect.
+  - `IslandView`: added 7th quick action `TABLET AUDIO` with new `Icons.TABLET_AUDIO` icon (tablet + speaker/waves); active state from `AppState.audioToTablet` shows filled white circle with pink ring; ordering fits the expanded panel.
+  - `Proto.kt`/`State.kt`/`ControlChannel.kt` additions (`CH_AUDIO=4`, `T_AUDIO_STATE=12`, `audioToTablet`).
+
+### Verified
+- **Route on**: Island tap `TABLET AUDIO` -> host log `deck exec: audio_to_tablet`, `audio: PC output -> tablet: {0.0.0.00000000}.{6c71a619-...} 48000Hz/2ch/32f -> tablet stereo PCM16; PC endpoint muted`, `deck result: audio_to_tablet ok=1 PC audio -> tablet speakers (tap again to restore)`. Android logcat: `AUDIO_OUTPUT_FLAG_FAST successful; frameCount 3844`, `LimitlessAudio: tablet audio started rate=48000 stereo PCM16 buf=15376` (~80 ms); `dumpsys media.audio_flinger` showed an active fast track for `dev.limitless.app`; Island screenshot showed `TABLET AUDIO` highlighted (white circle + pink ring) with all 7 actions fitting.
+- **Override while muted**: played a 440 Hz stereo sine test WAV (0.3 peak, expected RMS ~0.212) on the PC while the route was active; WASAPI loopback capture measured RMS ~0.228-0.265 (pre-scaling) despite the endpoint being muted, confirming loopback still captures the mixed stream while the PC's physical/Bluetooth output is silenced. Backup value present while active (`{endpoint}|0`).
+- **Toggle off**: second Island tap -> host `audio: tablet audio route stopped; PC output restored` + `audio: tablet audio disabled (tablet toggle); previous PC output restored`, result `ok=1 PC audio restored to previous output`; registry backup cleared; AudioFlinger active tracks for app = 0. Default mute restore uses original state recorded at activation (including if the endpoint was already muted).
+- **Crash recovery**: force-killed host while active; backup remained; fresh host logged `audio: recovered stale PC output mute state on startup`, cleared backup, and no stale tablet AudioTrack remained (active tracks 0).
+- **Video/runtime**: during the active audio route video continued sending ~119.9-120.1 fps, drops 0, skips 0, devFps ~119-120; note host `capFps` was 103-110 under heavy external GPU load from other running apps, while stream cadence held 120 fps. Tablet logcat 0 fatal/codec errors.
+- **Bluetooth**: no Bluetooth audio device was attached for a live test, but Bluetooth A2DP is a normal default `eRender` endpoint using the same WASAPI loopback + `IAudioEndpointVolume` mute path and default-endpoint poll (500 ms) handles default device switches to/from Bluetooth.

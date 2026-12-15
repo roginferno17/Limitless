@@ -27,6 +27,7 @@ interface ControlListener {
     fun onHotkey(id: Int) {}
     fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {}
     fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int) {}
+    fun onAudioState(active: Boolean) {}
     fun onControlDisconnected() {}
 }
 
@@ -175,6 +176,9 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         val h = bb.getShort(2).toInt() and 0xFFFF
                         val hz = bb.getShort(4).toInt() and 0xFFFF
                         if (hz == 60 || hz == 120) listener?.onDisplayInfo(w, h, hz)
+                    }
+                    Proto.T_AUDIO_STATE -> if (p.isNotEmpty()) {
+                        listener?.onAudioState((p[0].toInt() and 0xFF) != 0)
                     }
                     else -> Log.d(TAG, "control msg type=${msg.type} len=${p.size}")
                 }

@@ -311,3 +311,11 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **After**: **88.74 MB** dedicated (-18.77 MB, -17.5%; nvidia-smi matched delta 2043 -> 2140 MiB = +97 MiB); native mode / stopped stream = **0 MB** dedicated. Ring 2 slots (both used), bitstream 2 MiB, lazy NV12.
 - **Smoothness**: steady SF batches mean 8.333 ms / 120.0-120.01 fps, 0 intervals >12 ms (6 batches of ~125 intervals; one first-batch 16.7 ms interval only during stream restart warmup); host sent 120.0 fps, devFps 119-120, drops 0, skip 0, E2E ~37-62 ms. CPU fallback still functional.
 - **Telemetry note**: Six Eyes `VRAM` reads system-wide NVML memory-used; Limitless's own dedicated footprint is ~89 MB streaming (~1.1% of 8 GB) and 0 MB in native modes/stopped.
+
+
+### Session 21 Tablet Audio route verification (2026-12-15)
+- **Route**: `audio_to_tablet` RPC enabled from Island; host captured default endpoint `{...}.{6c71a619-...}` mix format **48000 Hz / 2ch / 32-bit float**, sent 16-byte `AUDL` config + stereo PCM16. Android `AudioTrack` fast track `frameCount 3844` (15376 B, ~80 ms), `AUDIO_OUTPUT_FLAG_FAST successful`; active track confirmed in AudioFlinger.
+- **Override check**: endpoint muted during route (`PC endpoint muted`, backup `{id}|0`); 440 Hz test tone (0.3 peak) still captured via loopback at RMS ~0.228-0.265 (source expected ~0.212), confirming PC output is silenced while the mixed stream is sent to the tablet.
+- **Restore**: toggle off -> `tablet audio route stopped; PC output restored`, backup cleared, AudioFlinger active tracks 0. Force-kill while active -> next host startup logged `audio: recovered stale PC output mute state on startup`, backup cleared, no stale track.
+- **Video impact**: 119.9-120.1 sent fps, drops 0, skips 0, devFps ~119-120 while audio route active; audio thread is separate from pacing worker.
+- **Limits**: no Bluetooth audio endpoint attached to live-test BT specifically; per-app output routed to non-default endpoints and exclusive-mode audio bypass the default shared loopback stream.

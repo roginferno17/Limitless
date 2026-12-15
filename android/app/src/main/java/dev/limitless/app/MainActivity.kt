@@ -15,6 +15,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import dev.limitless.app.core.AppState
 import dev.limitless.app.core.Proto
+import dev.limitless.app.net.AudioServer
 import dev.limitless.app.net.ControlChannel
 import dev.limitless.app.net.ControlListener
 import dev.limitless.app.net.TelemetryChannel
@@ -39,6 +40,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var control: ControlChannel? = null
     private var telemetry: TelemetryChannel? = null
     private var video: VideoServer? = null
+    private var audio: AudioServer? = null
     private val reqSeq = AtomicInteger(1000)
     private var pausedStream = false
     private var activePointerId = -1
@@ -92,9 +94,12 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         telemetry = tel
         val vid = VideoServer(PORT_VIDEO, token) { reason -> ctl.sendRequestIdr(reason) }
         video = vid
+        val aud = AudioServer(PORT_AUDIO, token)
+        audio = aud
         ctl.start()
         tel.start()
         vid.start()
+        aud.start()
     }
 
     private fun applyMode(mode: Int) {
@@ -263,7 +268,16 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onControlDisconnected() {
         runOnUiThread {
+            AppState.audioToTablet = false
             if (island.isOpen()) island.collapseNow()
+            island.invalidate()
+        }
+    }
+
+    override fun onAudioState(active: Boolean) {
+        runOnUiThread {
+            AppState.audioToTablet = active
+            island.invalidate()
         }
     }
 
@@ -304,6 +318,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             "vol_up" -> sendDeck("Volume +", "volume", "{\"delta\":2}")
             "mic_mute" -> sendDeck("Mic Mute", "mic_mute", "{}")
             "display_lock" -> sendDeck("Display Lock", "display_lock", "{}")
+            "audio_to_tablet" -> sendDeck("Tablet audio", "audio_to_tablet", "{}")
             "bench_toggle" -> toggleBench()
             "disconnect" -> sendDeck("Disconnect stream", "stream_stop", "{}")
         }
@@ -398,6 +413,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             control?.token = token
             telemetry?.token = token
             video?.token = token
+            audio?.token = token
             Log.i(TAG, "session token updated")
         }
     }
@@ -491,6 +507,10 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         } catch (_: Throwable) {
         }
         try {
+            audio?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
             control?.stop()
         } catch (_: Throwable) {
         }
@@ -507,5 +527,6 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         const val PORT_VIDEO = 44001
         const val PORT_CONTROL = 44002
         const val PORT_TELEMETRY = 44003
+        const val PORT_AUDIO = 44004
     }
 }

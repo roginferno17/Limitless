@@ -12,6 +12,7 @@ ADB forward rules (host loopback only):
 - `tcp:44001 -> tcp:44001` **video** (host connects as TCP client; Android listens)
 - `tcp:44002 -> tcp:44002` **control** (duplex)
 - `tcp:44003 -> tcp:44003` **telemetry** (duplex)
+- `tcp:44004 -> tcp:44004` **audio** (host connects as TCP client; Android listens; PC system audio -> tablet speakers)
 
 On connect the host sends a handshake on every channel (28 bytes):
 `Handshake { u32 magic = 0x4C544D4C ("LMTL"); u16 version = 1; u8 channel (1 video, 2 control, 3 telemetry); u8 reserved; u32 sessionToken; char appVersion[16]; }`.
@@ -49,6 +50,17 @@ Rules:
 - Device -> host feedback (`VStats`, `RequestIdr`) travels on the control channel, never on the video socket.
 - **Implemented credit limiter:** `VStats` carries `u32 renderedSeq` (seq/`presentationTimeUs` of the latest frame released to SurfaceFlinger; `0xFFFFFFFF` = unknown) and is sent every 5 ms (~200 Hz). The host treats `renderedSeq` as a credit return: outstanding = frames sent after `renderedSeq`; before the first rendered frame the host limits to min(kCreditCap, 6), afterwards 12 (env `LIMITLESS_CREDIT` override for tuning). If outstanding >= cap the host skips that frame slot non-blockingly *before* capture/encode (never compressed refs). The device still applies blocking backpressure at pending cap 3 as a second line of defence. `RequestIdr` and new video sessions reset the credit baseline.
 
+## 1.1 Audio channel (host -> device, port 44004)
+
+Used while the Island **TABLET AUDIO** quick action is active (`audio_to_tablet` RPC).
+
+- Transport: host connects to loopback `tcp:44004` (ADB forward), standard 28-byte handshake with `channel = 4`, then:
+  - 16-byte config: `u32 magic = 0x4C445541 ("AUDL"); u32 sampleRate (Hz, e.g. 48000); u16 channels = 2; u16 bits = 16; u32 reserved = 0`
+  - followed by raw little-endian stereo signed 16-bit PCM frames at `sampleRate` (continuous stream, no per-frame header).
+- Host captures the current Windows default render endpoint with WASAPI loopback (native mix format float32/PCM16/24/32 converted to stereo PCM16; native sample rate preserved). While active the host mutes that default endpoint so audio comes only from the tablet speakers; it follows default endpoint changes (including Bluetooth A2DP devices) by polling every 500 ms and reconnecting the audio socket if the format changes. Closing the socket stops playback on the tablet.
+- Original endpoint mute state is restored when the route is toggled off, the stream/control connection drops, the host exits, or (after a crash) on next host startup via `HKCU\Software\Limitless\audioMuteBackup`.
+- Audio is live-only and never persisted/recorded.
+
 ## 2. Control channel
 
 Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 length; u8 payload[length];`
@@ -67,6 +79,7 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 | 9 | `Hotkey` | `u16 id; u16 mods` |
 | 10 | `DisplayInfo` | 12 bytes: `u16 width; u16 height; u16 refreshHz (60/120); u16 reserved; u32 flags` — sent on control connect, on orientation switch (width/height change between 1920x1200 and 1200x1920) and whenever Adaptive Power Sync changes the target frame rate; device updates stream mapping + SurfaceTexture buffer size and applies the tablet panel refresh |
 | 11 | `RequestStats` | empty |
+| 12 | `AudioState` | 1 byte: `u8 active` (1 = PC system audio is being routed to tablet speakers). Sent on control connect and whenever `audio_to_tablet` toggles. |
 | 12+ | reserved | input/cursor/deck details finalized in Phases 5-9 |
 
 ### Device -> host
@@ -102,6 +115,7 @@ Fields that are unsupported are omitted; the UI shows `N/A`.
 - All sockets bind 127.0.0.1 only and are reachable solely through adb forward tunnels over USB.
 - Session token handshake on every channel; handshakes and sends are time-bounded (host SO_RCVTIMEO 1.5 s, SO_SNDTIMEO video 2.5 s / control 0.4 s / telemetry 1 s; device handshake read timeout 3 s, performed per connection). Token 0 is rejected (launcher-launched app with no host token stays offline until the host launches it).
 - `DeckExec.op` is validated against a fixed whitelist; argument values are whitelisted too:
-  `task_manager`, `screenshot`, `open_folder` (only `%USERPROFILE%`), `open_url` (only `https://www.youtube.com`, `https://open.spotify.com`, `https://discord.com/app`), `launch_app` (only `notepad.exe`, `calc.exe`, `mspaint.exe`), `volume` (delta clamped -20..20), `mute_toggle`, `media` (prev/playpause/next/stop), `display_lock`, `move_window`, `power_profile` (high/saver), `sleep`/`restart`/`shutdown` (require `{"confirm":true}`; the tablet sends it only after the user confirms the confirm sheet), `stream_stop`, `stream_start`, `mic_mute` (N/A), `asus_profile` (N/A). Nothing is passed to a shell.
+  `task_manager`, `screenshot`, `open_folder` (only `%USERPROFILE%`), `open_url` (only `https://www.youtube.com`, `https://open.spotify.com`, `https://discord.com/app`), `launch_app` (only `notepad.exe`, `calc.exe`, `mspaint.exe`), `volume` (delta clamped -20..20), `mute_toggle`, `media` (prev/playpause/next/stop), `display_lock`, `audio_to_tablet`, `move_window`, `power_profile` (high/saver), `sleep`/`restart`/`shutdown` (require `{"confirm":true}`; the tablet sends it only after the user confirms the confirm sheet), `stream_stop`, `stream_start`, `mic_mute` (N/A), `asus_profile` (N/A). Nothing is passed to a shell.
 - DeckExec arguments must be a flat JSON object matching the exact schema for the op (single whitelisted key, strict type; extra keys, nested values, malformed JSON and duplicate keys are rejected). Ops that take no arguments require `{}`. Results reflect real API outcomes (ClipCursor/SetWindowPos/SendInput failures are reported as errors).
   `display_lock` takes `{}`: locks the host cursor to the Tablet/VDD display (moving it there if needed); if already locked it returns `ok=0` with the unlock hotkey hint and does not change or release the lock — release is host-hotkey only (default `Ctrl+Alt+L`).
+  `audio_to_tablet` takes `{}`: toggles the PC system audio route. First call captures the current default Windows output endpoint via WASAPI loopback, mutes that endpoint (so nothing plays on speakers/headphones/Bluetooth) and streams stereo PCM16 to the tablet speakers over port 44004; a second call stops the audio socket and restores the endpoint's previous mute state/output path. Only the current default endpoint is redirected; connection loss / host exit also restores it, with crash recovery on startup.

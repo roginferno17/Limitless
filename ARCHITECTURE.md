@@ -215,3 +215,28 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   `WNDCLASSEXW.hIcon/hIconSm`) and Android `res/mipmap-anydpi-v26/ic_launcher[_round].xml` adaptive icon
   (`@color/ic_launcher_background` `#060304` + `drawable/ic_launcher_foreground.png` 432 px safe-zone art) plus legacy
   `mipmap-*` PNGs; manifest declares `android:icon` + `android:roundIcon`.
+
+## 13. Tablet audio route (TABLET AUDIO)
+
+- **Island action**: the expanded Island's quick-action row includes `TABLET AUDIO` (icon + active ring highlight);
+  tapping sends Deck RPC `audio_to_tablet {}` and collapses the Island. Tapping it again toggles the route off and
+  restores the previous PC output. Host sends `AudioState` (control type 12) on connect/toggle so the active state
+  highlights immediately; state clears on control disconnect.
+- **Host capture (`windows/src/app/limitless.cpp`)**: a dedicated audio thread initializes WASAPI (MTA), connects
+  loopback audio channel 44004 (handshake channel 4, token), gets the current default `eRender/eConsole` endpoint,
+  opens `IAudioClient` in shared loopback mode (30 ms buffer, polling `IAudioCaptureClient` every 4 ms), converts the
+  endpoint mix format (float32 / PCM16 / PCM24 / PCM32, any channel count -> stereo) to signed PCM16 stereo at the
+  native sample rate (no resampling), and sends a 16-byte `AUDL` config (`sampleRate, 2ch, 16-bit`) followed by raw
+  PCM frames. `IAudioEndpointVolume` records the endpoint's original mute state, mutes it while active, and writes a
+  crash-recovery backup (`HKCU\Software\Limitless\audioMuteBackup`); every 500 ms it checks whether the default
+  endpoint changed (e.g. Bluetooth connect/disconnect) and switches capture/mute accordingly, reconnecting the audio
+  socket if the format changes. Stop/disconnect/control-loss/host-exit joins the thread, restores the original mute
+  state, and clears the backup; `restoreStaleAudioMuteOnStartup()` undoes a leftover mute after a forced kill.
+- **Android (`net/AudioServer.kt`)**: listens on loopback `127.0.0.1:44004` with the standard handshake (channel 4),
+  reads the `AUDL` config, creates an `AudioTrack` (USAGE_MEDIA/MUSIC, PCM16 stereo, source sample rate, low-latency
+  fast track, ~80 ms buffer), and writes incoming PCM chunks with urgent-audio thread priority. Closing the host
+  socket releases the track. `MainActivity` owns the server lifecycle and updates `AppState.audioToTablet` from
+  `AudioState`.
+- **Scope/limits**: redirects the current Windows default render endpoint (speakers, headphones, Bluetooth A2DP) via
+  loopback + endpoint mute; per-app audio routed by an app to a different endpoint and exclusive-mode audio bypassing
+  the shared mixer are not captured. Live-only; no recording.

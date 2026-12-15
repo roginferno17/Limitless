@@ -9,6 +9,7 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
 
 1. **Loopback only**: all Limitless sockets bind `127.0.0.1`; remote access is impossible except through the
    local ADB daemon tunnel over the USB cable. No UPnP, no LAN broadcast, no Wi-Fi transport in v1.
+   Channels: video 44001, control 44002, telemetry 44003, audio 44004 (host-initiated only).
 2. **Device guard**: every ADB invocation goes through `windows/src/adb/device_guard` which hard-codes
    serial `dd5697a0` and verifies `ro.product.model=21051182G`, `ro.product.device=nabu`; refuses anything else.
    The Samsung S23 is never a valid target.
@@ -23,6 +24,9 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    Per-display app placement uses only documented Win32 polling/window-placement APIs (`GetAsyncKeyState`,
    `EnumWindows`, `GetWindowRect`, `SetWindowPos`/`SetWindowPlacement`) at the host's own integrity; it adds no
    hooks or injection and cannot move elevated windows (Windows UIPI) — those stay OS-placed and the failure is logged.
+   Tablet audio (`audio_to_tablet`) uses documented WASAPI loopback on the current default render endpoint; while
+   active the host mutes that endpoint and restores its original mute state on toggle-off, connection loss, exit, and
+   on next startup after a crash (`audioMuteBackup`). No audio is recorded or persisted.
 6. **Signed driver only**: Virtual Display Driver (release-signed). Secure Boot, driver signature enforcement,
    HVCI, Defender stay enabled. No test-signing. No self-signed kernel driver.
 7. **No rooting / bootloader / ADB auth bypass / lock-screen bypass.**

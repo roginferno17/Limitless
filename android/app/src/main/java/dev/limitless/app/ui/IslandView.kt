@@ -74,6 +74,7 @@ class IslandView(context: Context) : View(context) {
         Quick("VOL +", Icons.VOL_UP, "vol_up"),
         Quick("MIC MUTE", Icons.MUTE, "mic_mute"),
         Quick("DISPLAY LOCK", Icons.CURSOR_LOCK, "display_lock"),
+        Quick("TABLET AUDIO", Icons.TABLET_AUDIO, "audio_to_tablet"),
         Quick("BENCH", Icons.GAUGE, "bench_toggle"),
         Quick("DISCONNECT", Icons.CLOSE, "disconnect", true)
     )
@@ -411,13 +412,20 @@ class IslandView(context: Context) : View(context) {
             val cx = left + i * cw + cw / 2f
             val pressed = downHit?.let { it.kind == 1 && it.value == i.toString() } == true
             val hot = hoverHit?.let { it.kind == 1 && it.value == i.toString() } == true
-            val active = pressed || hot
+            val persistentActive = q.action == "audio_to_tablet" && AppState.audioToTablet
+            val active = pressed || hot || persistentActive
             val r = 25f
             fillPaint.color = if (active) 0xF2FFFFFF.toInt() else 0x38FFFFFF
             c.drawCircle(cx, cy, r, fillPaint)
             borderPaint.color = if (active) Palette.ON_GRADIENT else 0x66FFFFFF
             borderPaint.strokeWidth = 1.5f
             c.drawCircle(cx, cy, r, borderPaint)
+            if (persistentActive) {
+                Art.stroke.pathEffect = null
+                Art.stroke.color = Palette.PINK
+                Art.stroke.strokeWidth = 2.0f
+                c.drawCircle(cx, cy, r + 4f, Art.stroke)
+            }
             val iconCol = if (active) (if (q.danger) Palette.ACCENT else Palette.BURGUNDY) else Palette.ON_GRADIENT
             Icons.draw(c, q.icon, cx, cy, 22f, iconCol, 2.1f)
             Art.text(c, q.label, cx, cy + 54f, 14f, if (active) Palette.ON_GRADIENT else Palette.ON_GRADIENT_DIM, Fonts.mono, Paint.Align.CENTER, 0.1f)

@@ -10,6 +10,8 @@ object Proto {
     const val CH_VIDEO = 1
     const val CH_CONTROL = 2
     const val CH_TELEMETRY = 3
+    const val CH_AUDIO = 4
+    const val AUDIO_MAGIC = 0x4C445541 // "AUDL"
 
     const val HANDSHAKE_SIZE = 28
     const val HANDSHAKE_ACK_SIZE = 12
@@ -32,6 +34,7 @@ object Proto {
     const val T_HOTKEY = 9
     const val T_DISPLAY_INFO = 10
     const val T_REQUEST_STATS = 11
+    const val T_AUDIO_STATE = 12 // host -> device: u8 active (PC audio routed to tablet speakers)
 
     // control message types (device -> host)
     const val T_PONG = 101

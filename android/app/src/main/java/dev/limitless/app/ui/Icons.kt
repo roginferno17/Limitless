@@ -26,6 +26,7 @@ object Icons {
     const val VOL_UP = 17
     const val MUTE = 18
     const val CLOSE = 19
+    const val TABLET_AUDIO = 20
 
     private val st = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -162,6 +163,21 @@ object Icons {
                 c.drawCircle(12f, 12f, 8.6f, st)
                 c.drawLine(8.9f, 8.9f, 15.1f, 15.1f, st)
                 c.drawLine(15.1f, 8.9f, 8.9f, 15.1f, st)
+            }
+            TABLET_AUDIO -> {
+                // tablet screen with speaker + waves
+                c.drawRoundRect(RectF(2.4f, 4.2f, 15.2f, 19.8f), 2.2f, 2.2f, st)
+                c.drawCircle(8.8f, 17.2f, 0.75f, fl)
+                val sp = Path()
+                sp.moveTo(5.8f, 10.7f); sp.lineTo(7.7f, 10.7f); sp.lineTo(10.1f, 8.6f)
+                sp.lineTo(10.1f, 15.2f); sp.lineTo(7.7f, 13.1f); sp.lineTo(5.8f, 13.1f); sp.close()
+                c.drawPath(sp, fl)
+                val w1 = Path()
+                w1.moveTo(16.8f, 9.2f); w1.cubicTo(18.3f, 10.5f, 18.3f, 13.5f, 16.8f, 14.8f)
+                c.drawPath(w1, st)
+                val w2 = Path()
+                w2.moveTo(19.2f, 7.2f); w2.cubicTo(22.0f, 9.5f, 22.0f, 14.5f, 19.2f, 16.8f)
+                c.drawPath(w2, st)
             }
         }
         c.restore()
