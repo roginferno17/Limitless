@@ -2,6 +2,7 @@ package dev.limitless.app.net
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -234,6 +235,21 @@ class AudioServer(private val context: Context, private val port: Int, @Volatile
             }
             track = t
             activeTrack = t
+            // Force the PC audio stream to the tablet's built-in speakers even if Android has a
+            // Bluetooth/USB/headset output connected/selected; the user asked TABLET AUDIO to
+            // override Bluetooth devices rather than silently follow Android's BT routing.
+            try {
+                val speakers = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: emptyArray()
+                val builtIn = speakers.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (builtIn != null) {
+                    val ok = t.setPreferredDevice(builtIn)
+                    Log.i(TAG, "audio output preferred device built-in speaker id=${builtIn.id} ok=$ok")
+                } else {
+                    Log.w(TAG, "no built-in speaker AudioDeviceInfo; using default media route")
+                }
+            } catch (ex: Throwable) {
+                Log.w(TAG, "preferred speaker routing failed: $ex")
+            }
             beginRouteAudio(audioManager)
             routeStarted = true
             t.play()

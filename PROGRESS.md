@@ -974,3 +974,48 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
   probe reported `endpoint muted=0`; Android logged `restored tablet media volume to vol=0 muted=true`; `dumpsys audio`
   showed `STREAM_MUSIC` restored to muted true/0; AudioFlinger app tracks active=0.
 - Host streaming unaffected (video ~120 fps / 0 drops); updated APK installed on `dd5697a0`.
+
+## 2026-12-15 - Session 35 (TABLET AUDIO Bluetooth override: mute PC Bluetooth render endpoints + force tablet built-in speaker)
+
+### Request
+- Does TABLET AUDIO override Bluetooth-connected devices? If not, implement it.
+
+### Implementation
+- **PC host (`windows/src/app/limitless.cpp`)**:
+  - The default render endpoint was already captured via WASAPI loopback and muted whenever it is Bluetooth.
+  - Extended the audio route to also enumerate all active render endpoints (`EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)`)
+    and detect Bluetooth endpoints via `PKEY_Device_EnumeratorName` (`BTH*`: `BTHENUM` A2DP, `BTHHFENUM` hands-free,
+    `BTHLEENUM` LE). Every active Bluetooth render endpoint other than the default is muted via `IAudioEndpointVolume`
+    and remembered with its original mute state; original state restored on `AudioCap::close()`.
+  - 500 ms route poll now also calls `audioSyncBluetoothMutes()`: newly connected Bluetooth endpoints are muted during
+    the active route; disconnected extra endpoints are restored/forgotten; existing extra endpoints are kept muted.
+  - `audioMuteBackup` registry format extended to semicolon-separated `<endpointId>|0|1` entries covering the default
+    endpoint plus extra Bluetooth endpoints (old single-entry value still parses); startup crash recovery restores all
+    entries and logs `audio: recovered N stale PC output mute state(s) on startup`.
+  - Logs `audio: muting Bluetooth render endpoint '<name>' (<id>) [was muted]` for each extra endpoint; route start log
+    mentions count when extra Bluetooth endpoints are muted.
+- **Tablet Android (`net/AudioServer.kt`)**:
+  - Before playing, finds the built-in speaker via `AudioManager.getDevices(GET_DEVICES_OUTPUTS)`
+    (`TYPE_BUILTIN_SPEAKER`) and calls `AudioTrack.setPreferredDevice(builtIn)` so tablet-side Bluetooth/USB/headset
+    outputs cannot take the PC audio stream: TABLET AUDIO overrides Bluetooth and always uses the tablet speakers.
+    If no built-in speaker device is reported, falls back to default media routing. Logs preferred device id/result.
+- **Docs**: ARCHITECTURE section 13 (capture + Android + scope/limits), PIPELINE, SECURITY, protocol audio channel,
+  README, BENCHMARKS, PROGRESS. No wire-protocol control changes.
+
+### Verified
+- **Active Windows render endpoints enumeration** (no Bluetooth audio endpoint was connected during test; paired
+  WH-CH720N/Mivi Play were not active audio endpoints): `enprobe` listed 2 active render endpoints -
+  `FxSound Speakers (FxSound Audio Enhancer)` enumerator `ROOT`, `Speakers (Realtek(R) Audio)` enumerator `INTELAUDIO`,
+  default = Realtek. Confirms `PKEY_Device_EnumeratorName` reads correctly and the `BTH*` predicate does not false-positive
+  on built-in/virtual endpoints. Live Bluetooth hardware mute could not be physically exercised because no Bluetooth
+  audio endpoint was active; code path is compiled and shares the verified `IAudioEndpointVolume::SetMute` + backup/restore
+  path used for the default endpoint.
+- **Tablet preferred speaker routing**: route ON logcat: `AudioTrack: createTrack_l(-1): AUDIO_OUTPUT_FLAG_FAST
+  successful; frameCount 3844`, `LimitlessAudio: audio output preferred device built-in speaker id=3 ok=true`,
+  `audio focus requested result=1`, `media volume was muted=true vol=0/150 -> raised to 90 muted=false`, second fast
+  track creation for speaker succeeded (`frameCount 3844 -> 3844`), `tablet audio started rate=48000 stereo PCM16
+  buf=15376`.
+- **Route off / restore**: host `audio: tablet audio route stopped; PC output restored`; backup cleared; Android
+  `restored tablet media volume to vol=0 muted=true`; AudioFlinger active app tracks 0; PC endpoint unmuted.
+- **Final state**: route off, host latest build running, streaming ~120 fps / 0 drops, updated APK installed on
+  `dd5697a0`, cursor neutral, backup empty.

@@ -295,8 +295,13 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   PCM frames. `IAudioEndpointVolume` records the endpoint's original mute state, mutes it while active, and writes a
   crash-recovery backup (`HKCU\Software\Limitless\audioMuteBackup`); every 500 ms it checks whether the default
   endpoint changed (e.g. Bluetooth connect/disconnect) and switches capture/mute accordingly, reconnecting the audio
-  socket if the format changes. Stop/disconnect/control-loss/host-exit joins the thread, restores the original mute
-  state, and clears the backup; `restoreStaleAudioMuteOnStartup()` undoes a leftover mute after a forced kill.
+  socket if the format changes. **Bluetooth override on PC**: it also enumerates all active render endpoints, detects
+  Bluetooth endpoints via `PKEY_Device_EnumeratorName` (`BTH*` -> A2DP/HFP/LE), and mutes every other active Bluetooth
+  render endpoint; newly connected Bluetooth devices are picked up by the 500 ms poll and disconnected ones
+  restored/forgotten. `audioMuteBackup` stores a semicolon-separated list of `<endpointId>|0|1` entries for the default
+  and extra Bluetooth endpoints (old single-entry format remains compatible). Stop/disconnect/control-loss/host-exit
+  joins the thread, restores the original mute state of all muted endpoints, and clears the backup;
+  `restoreStaleAudioMuteOnStartup()` undoes all leftover mutes after a forced kill.
 - **Android (`net/AudioServer.kt`)**: listens on loopback `127.0.0.1:44004` with the standard handshake (channel 4),
   reads the `AUDL` config, creates an `AudioTrack` (USAGE_MEDIA/MUSIC, PCM16 stereo, source sample rate, low-latency
   fast track, ~80 ms buffer), and writes incoming PCM chunks with urgent-audio thread priority. Before playing it
@@ -304,13 +309,17 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   the tablet is used as a secondary screen, which previously made the route silent even though PCM flowed), it
   temporarily unmutes / raises media volume to 60% of max (e.g. 90/150 on the Xiaomi Pad 5), remembering the original
   volume/mute state and restoring it when the last connection ends unless the user changed it in the meantime.
+  It also calls `AudioTrack.setPreferredDevice()` with the built-in speaker `AudioDeviceInfo` so tablet-side
+  Bluetooth/USB/headset outputs do not capture the PC audio stream - TABLET AUDIO always overrides Bluetooth and comes
+  out of the tablet speakers (falls back to default route only if no built-in speaker device is reported).
   Overlapping reconnect sockets are reference-counted so volume/focus is restored only after the last one closes;
   AudioFocus is abandoned on end. Logs volume changes and the first audible PCM chunk (`peak > 2048`) for diagnostics.
   Closing the host socket releases the track; `MainActivity` owns the server lifecycle (passing application context)
   and updates `AppState.audioToTablet` from `AudioState`.
 - **Scope/limits**: redirects the current Windows default render endpoint (speakers, headphones, Bluetooth A2DP) via
-  loopback + endpoint mute; per-app audio routed by an app to a different endpoint and exclusive-mode audio bypassing
-  the shared mixer are not captured. Live-only; no recording.
+  loopback + endpoint mute and mutes additional active Bluetooth endpoints so Bluetooth headphones/speakers are
+  overridden; per-app audio routed by an app to a different endpoint and exclusive-mode audio bypassing the shared
+  mixer are not captured into the tablet mix (extra Bluetooth endpoints are silenced, not mixed). Live-only; no recording.
 
 ## 14. Camera override (TABLET CAM)
 

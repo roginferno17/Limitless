@@ -36,11 +36,13 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    graceful host exit; it never injects input or bypasses UIPI (elevated windows protected from restore remain minimized
    and are logged as `WARNING nonActiveLeftMinimized=...`).
    Tablet audio (`audio_to_tablet`) uses documented WASAPI loopback on the current default render endpoint; while
-   active the host mutes that endpoint and restores its original mute state on toggle-off, connection loss, exit, and
-   on next startup after a crash (`audioMuteBackup`). On the tablet, `AudioServer` requests standard media audio focus
-   and, only if `STREAM_MUSIC` is muted or at volume 0, temporarily unmutes/raises media volume to 60% of max so the
-   route is audible; the original volume/mute state is restored when the route ends unless the user changed it. No
-   audio is recorded or persisted.
+   active the host mutes that endpoint plus any other active Bluetooth render endpoints it detects via standard MMDevice
+   property enumeration (to override Bluetooth audio), and restores all original mute states on toggle-off, connection
+   loss, exit, or next startup after a crash (`audioMuteBackup`, semicolon-separated endpoint list). On the tablet,
+   `AudioServer` requests standard media audio focus, routes the track to the built-in speaker via standard
+   `AudioTrack.setPreferredDevice`, and, only if `STREAM_MUSIC` is muted or at volume 0, temporarily unmutes/raises
+   media volume to 60% of max so the route is audible; the original volume/mute state is restored when the route ends
+   unless the user changed it. No audio is recorded or persisted.
    Tablet touch injection is strictly scoped to the Tablet/VDD display: the host maps to virtual-screen pixels, rejects
    any point not confirmed to be on the VDD/Tablet monitor (`MonitorFromPoint`, fail closed), and never targets the
    Laptop/other displays. When Display Lock targets another display, the host does not move, unclip, or click the mouse

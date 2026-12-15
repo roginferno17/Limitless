@@ -410,3 +410,9 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
   - 1.5 s 440 Hz tone on PC -> logcat `tablet audio first audible PCM received peak=22411` (during playback), confirming real audio samples reach AudioTrack.
   - Route OFF: host `audio: tablet audio route stopped; PC output restored`; backup cleared; endpoint muted=0; logcat `restored tablet media volume to vol=0 muted=true`; dumpsys restored `Muted: true streamVolume: 0`; active app AudioFlinger tracks 0.
 - **Final state**: route off, PC output unmuted, tablet media state restored to original muted/0, updated APK installed, host streaming ~120 fps / 0 drops.
+
+### Session 35 TABLET AUDIO Bluetooth override verification (2026-12-15)
+- **PC endpoint enumeration**: 2 active render endpoints detected - FxSound Speakers enumerator `ROOT`, Realtek Speakers enumerator `INTELAUDIO` (default); `PKEY_Device_EnumeratorName` retrieval works; no active `BTH*` endpoints present during test (paired Bluetooth devices not connected as audio endpoints), so no extra Bluetooth mute log line was triggered.
+- **Android preferred speaker**: logcat `LimitlessAudio: audio output preferred device built-in speaker id=3 ok=true`; fast track recreated for speaker `createTrack_l(63): AUDIO_OUTPUT_FLAG_FAST successful; frameCount 3844 -> 3844`; `tablet audio started rate=48000 stereo PCM16 buf=15376`.
+- **Restore/cleanup**: route off -> host `audio: tablet audio route stopped; PC output restored`; `audioMuteBackup` empty; logcat `restored tablet media volume to vol=0 muted=true`; AudioFlinger app tracks active=0; endpoint unmuted.
+- **Final**: host running latest build, video ~120 fps / 0 drops, updated APK installed.

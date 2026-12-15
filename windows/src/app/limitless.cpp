@@ -31,6 +31,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <endpointvolume.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <mmreg.h>
 #include <ksmedia.h>
 #include <wrl/client.h>
@@ -2078,24 +2079,16 @@ static void audioClearBackup() {
     }
 }
 
-static void audioWriteBackup(const std::wstring& id, bool wasMuted) {
-    HKEY k = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Limitless", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
-    std::wstring val = id + (wasMuted ? L"|1" : L"|0");
-    RegSetValueExW(k, L"audioMuteBackup", 0, REG_SZ, (const BYTE*)val.c_str(), (DWORD)((val.size() + 1) * sizeof(wchar_t)));
-    RegCloseKey(k);
-}
-
 static std::wstring audioReadBackup() {
     HKEY k = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Limitless", 0, KEY_READ, &k) != ERROR_SUCCESS) return L"";
-    wchar_t buf[1024] = {};
+    wchar_t buf[4096] = {};
     DWORD sz = sizeof(buf);
     DWORD type = 0;
     bool ok = RegQueryValueExW(k, L"audioMuteBackup", nullptr, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS && type == REG_SZ;
     RegCloseKey(k);
     if (!ok) return L"";
-    buf[1023] = 0;
+    buf[4095] = 0;
     return buf;
 }
 
@@ -2115,19 +2108,37 @@ static void audioSetMuteById(const std::wstring& id, bool mute) {
     en->Release();
 }
 
-// If a previous host process was force-killed while redirecting audio, undo our endpoint mute.
+// If a previous host process was force-killed while redirecting audio, undo our endpoint mute(s).
+// Backup value is a semicolon-separated list of `<endpointId>|0|1` entries (single-entry old format
+// remains compatible).
 static void restoreStaleAudioMuteOnStartup() {
     std::wstring val = audioReadBackup();
     if (val.empty()) return;
-    size_t pos = val.rfind(L'|');
-    if (pos != std::wstring::npos) {
-        std::wstring id = val.substr(0, pos);
-        bool wasMuted = val.substr(pos + 1) == L"1";
-        audioSetMuteById(id, wasMuted);
-        llog("audio: recovered stale PC output mute state on startup");
+    int restored = 0;
+    size_t start = 0;
+    while (start <= val.size()) {
+        size_t sep = val.find(L';', start);
+        std::wstring item = (sep == std::wstring::npos) ? val.substr(start) : val.substr(start, sep - start);
+        if (!item.empty()) {
+            size_t pos = item.rfind(L'|');
+            if (pos != std::wstring::npos) {
+                std::wstring id = item.substr(0, pos);
+                bool wasMuted = item.substr(pos + 1) == L"1";
+                audioSetMuteById(id, wasMuted);
+                restored++;
+            }
+        }
+        if (sep == std::wstring::npos) break;
+        start = sep + 1;
     }
+    if (restored > 0) llog("audio: recovered " + std::to_string(restored) + " stale PC output mute state(s) on startup");
     audioClearBackup();
 }
+
+struct AudioExtraMute {
+    std::wstring id;
+    bool originalMuted = false;
+};
 
 struct AudioCap {
     IMMDevice* dev = nullptr;
@@ -2137,17 +2148,25 @@ struct AudioCap {
     WAVEFORMATEX* mix = nullptr;
     SOCKET sock = INVALID_SOCKET;
     std::wstring deviceId;
+    std::vector<AudioExtraMute> extraMutes; // additional Bluetooth render endpoints muted while active
     bool isFloat = false;
     bool mutedByUs = false;
     bool originalMuted = false;
 
     void close() {
         if (client) client->Stop();
+        bool restoredAny = false;
         if (mutedByUs && vol) {
             vol->SetMute(originalMuted ? TRUE : FALSE, nullptr);
             mutedByUs = false;
-            audioClearBackup();
+            restoredAny = true;
         }
+        for (auto& e : extraMutes) {
+            audioSetMuteById(e.id, e.originalMuted);
+            restoredAny = true;
+        }
+        extraMutes.clear();
+        if (restoredAny) audioClearBackup();
         if (mix) { CoTaskMemFree(mix); mix = nullptr; }
         if (capture) { capture->Release(); capture = nullptr; }
         if (vol) { vol->Release(); vol = nullptr; }
@@ -2160,6 +2179,117 @@ struct AudioCap {
         originalMuted = false;
     }
 };
+
+static void audioWriteBackupAll(const AudioCap& cap) {
+    std::wstring val;
+    if (cap.mutedByUs && !cap.deviceId.empty()) {
+        val = cap.deviceId + (cap.originalMuted ? L"|1" : L"|0");
+    }
+    for (auto& e : cap.extraMutes) {
+        if (e.id.empty()) continue;
+        if (!val.empty()) val += L";";
+        val += e.id + (e.originalMuted ? L"|1" : L"|0");
+    }
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Limitless", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    if (val.empty()) RegDeleteValueW(k, L"audioMuteBackup");
+    else RegSetValueExW(k, L"audioMuteBackup", 0, REG_SZ, (const BYTE*)val.c_str(), (DWORD)((val.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
+
+static std::wstring audioDeviceFriendlyName(IMMDevice* dev) {
+    if (!dev) return L"";
+    ComPtr<IPropertyStore> ps;
+    if (FAILED(dev->OpenPropertyStore(STGM_READ, &ps)) || !ps) return L"";
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    std::wstring name;
+    if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) name = pv.pwszVal;
+    PropVariantClear(&pv);
+    return name;
+}
+
+// Bluetooth A2DP/LE/HFP audio endpoints all use BTHENUM/BTHHFENUM/BTHLEENUM enumerators.
+static bool audioIsBluetoothEndpoint(IMMDevice* dev) {
+    if (!dev) return false;
+    ComPtr<IPropertyStore> ps;
+    if (FAILED(dev->OpenPropertyStore(STGM_READ, &ps)) || !ps) return false;
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    bool bt = false;
+    if (SUCCEEDED(ps->GetValue(PKEY_Device_EnumeratorName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+        std::wstring en = pv.pwszVal;
+        for (auto& ch : en) ch = (wchar_t)towlower(ch);
+        bt = en.rfind(L"bth", 0) == 0;
+    }
+    PropVariantClear(&pv);
+    return bt;
+}
+
+// Mute every other active Bluetooth render endpoint while the route is active so Bluetooth
+// headphones/speakers cannot keep playing or steal output from the tablet. New Bluetooth devices
+// connected during the route are picked up by the 500 ms poll; original mute states are restored
+// when the route ends / endpoint disconnects / host exits / crash recovery on next start.
+static void audioSyncBluetoothMutes(IMMDeviceEnumerator* en, AudioCap& cap) {
+    if (!en) return;
+    IMMDeviceCollection* coll = nullptr;
+    if (FAILED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &coll)) || !coll) return;
+    std::unordered_set<std::wstring> activeBt;
+    UINT count = 0;
+    coll->GetCount(&count);
+    for (UINT i = 0; i < count; i++) {
+        IMMDevice* d = nullptr;
+        if (FAILED(coll->Item(i, &d)) || !d) continue;
+        LPWSTR idStr = nullptr;
+        std::wstring id;
+        if (SUCCEEDED(d->GetId(&idStr)) && idStr) { id = idStr; CoTaskMemFree(idStr); }
+        if (id.empty() || id == cap.deviceId || !audioIsBluetoothEndpoint(d)) {
+            d->Release();
+            continue;
+        }
+        activeBt.insert(id);
+        bool existing = false;
+        for (auto& e : cap.extraMutes) {
+            if (e.id == id) { existing = true; break; }
+        }
+        if (existing) {
+            audioSetMuteById(id, true);
+            d->Release();
+            continue;
+        }
+        IAudioEndpointVolume* bvol = nullptr;
+        if (SUCCEEDED(d->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&bvol)) && bvol) {
+            BOOL wasMuted = FALSE;
+            if (SUCCEEDED(bvol->GetMute(&wasMuted)) && SUCCEEDED(bvol->SetMute(TRUE, nullptr))) {
+                AudioExtraMute em;
+                em.id = id;
+                em.originalMuted = wasMuted != FALSE;
+                cap.extraMutes.push_back(em);
+                std::wstring fname = audioDeviceFriendlyName(d);
+                if (fname.empty()) fname = L"Bluetooth audio";
+                llog("audio: muting Bluetooth render endpoint '" + wideToUtf8Small(fname.c_str()) + "' (" +
+                     wideToUtf8Small(id.c_str()) + ")" + (em.originalMuted ? " [was muted]" : ""));
+                audioWriteBackupAll(cap);
+            }
+            bvol->Release();
+        }
+        d->Release();
+    }
+    coll->Release();
+    // A Bluetooth endpoint that disappeared while active: restore/forget it so a reconnect is
+    // treated as a fresh endpoint and muted cleanly again.
+    bool removed = false;
+    for (auto it = cap.extraMutes.begin(); it != cap.extraMutes.end();) {
+        if (!activeBt.count(it->id)) {
+            audioSetMuteById(it->id, it->originalMuted);
+            it = cap.extraMutes.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (removed) audioWriteBackupAll(cap);
+}
 
 static bool audioParseFormat(const WAVEFORMATEX* wf, bool& isFloat, std::string& err) {
     if (!wf || wf->nChannels == 0 || wf->nSamplesPerSec < 8000 || wf->nSamplesPerSec > 192000) {
@@ -2213,7 +2343,8 @@ static bool audioOpenEndpoint(IMMDeviceEnumerator* en, AudioCap& cap, std::strin
         cap.deviceId = idStr;
         CoTaskMemFree(idStr);
     }
-    audioWriteBackup(cap.deviceId, cap.originalMuted);
+    audioWriteBackupAll(cap);
+    audioSyncBluetoothMutes(en, cap);
     if (FAILED(cap.client->Start())) { err = "WASAPI loopback start failed"; return false; }
     uint8_t cfg[16] = {};
     putU32(cfg + 0, 0x4C445541u); // "AUDL"
@@ -2223,7 +2354,8 @@ static bool audioOpenEndpoint(IMMDeviceEnumerator* en, AudioCap& cap, std::strin
     if (!sendAll(cap.sock, cfg, sizeof(cfg))) { err = "tablet audio config write failed"; return false; }
     llog("audio: PC output -> tablet: " + wideToUtf8Small(cap.deviceId.c_str()) + " " + std::to_string(cap.mix->nSamplesPerSec) + "Hz/" +
          std::to_string(cap.mix->nChannels) + "ch/" + std::to_string(cap.mix->wBitsPerSample) + (cap.isFloat ? "f" : "i") +
-         " -> tablet stereo PCM16; PC endpoint muted");
+         " -> tablet stereo PCM16; PC endpoint muted" +
+         (cap.extraMutes.empty() ? std::string() : "; Bluetooth endpoints muted=" + std::to_string(cap.extraMutes.size())));
     return true;
 }
 
@@ -2334,6 +2466,7 @@ static void audioThreadProc() {
                 if (!audioOpenEndpoint(en, cap, err)) { ok = false; break; }
                 continue;
             }
+            audioSyncBluetoothMutes(en, cap);
         }
         UINT32 packet = 0;
         hr = cap.capture->GetNextPacketSize(&packet);
