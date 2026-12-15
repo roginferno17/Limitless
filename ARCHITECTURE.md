@@ -17,7 +17,7 @@
                                                                    │ USB 2.0 HS 480 Mbps (adb tunnel ~263 Mbps)
 ┌────────────────────────── Android (Kotlin, custom Views, AGSL, no AndroidX) ─────────────────────────┐
 │ MainActivity (fullscreen, immersive, keep-screen-on, 120 Hz)                                         │
-│  ├ VideoSurfaceView (MediaCodec c2.qti.hevc.decoder → Surface, direct)                              │
+│  ├ VideoGlView (MediaCodec → SurfaceTexture → GLSurfaceView RGB quad; HWC RGB surface 120 Hz)       │
 │  ├ Native UI layer: Six Eyes / Control Deck / Hybrid (custom Canvas + Choreographer)                │
 │  ├ Island overlay (AGSL RuntimeShader glass pill, invisible unless hovered)                         │
 │  └ Cursor overlay (host-driven, native 120 Hz)                                                       │
@@ -34,7 +34,7 @@
 | Control Deck | suspended | light | full | same |
 | Hybrid | suspended | full | full | grid of widgets + controls |
 
-Mode switch: single Android Activity; video SurfaceView visibility toggled; host pauses capture/encode and
+Mode switch: single Android Activity; video GLSurfaceView visibility toggled; host pauses capture/encode and
 requests fresh IDR on resume. VDD monitor stays alive → arrangement preserved. Cursor is parked on primary +
 clipped while suspended so it can't get stranded; tray/Island options: "move hidden windows to primary",
 "disconnect virtual monitor".
@@ -64,11 +64,17 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 
 ## 5. Android decode
 
-- `MediaCodec.createByCodecName("c2.qti.hevc.decoder")` (fallback: by type), async callback mode, Surface input.
-- Keys: `KEY_LOW_LATENCY=1`, `KEY_OPERATING_RATE=Integer.MAX_VALUE`, `KEY_PRIORITY=0`, `KEY_MAX_OUTPUT_BUFFERS`? minimal.
-- `SurfaceView` + `Surface.setFrameRate(120, FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)` (fallback:
-  `preferredDisplayModeId` for 120 Hz mode) + `FLAG_KEEP_SCREEN_ON`.
-- Stats: decoded, rendered (Choreographer), dropped, queued, latency (host clock synced via control channel).
+- `MediaCodec.createByCodecName("OMX.qcom.video.decoder.hevc")` (fallback AVCC / by type), async callback mode, Surface input.
+- Keys: `KEY_LOW_LATENCY=1`, `KEY_OPERATING_RATE=Integer.MAX_VALUE`, `KEY_PRIORITY=0`.
+- **Output path: MediaCodec → SurfaceTexture (external OES) → `VideoGlView` (GLSurfaceView, one textured quad, RENDERMODE_WHEN_DIRTY).**
+  The GLSurfaceView produces RGB buffers that the HWC scans out at the panel rate. A direct MediaCodec NV12 SurfaceView
+  overlay was measured latching only 60-90 fps on this HyperOS/Adreno tablet even at 120 Hz panel mode (SF `--latency`
+  median 16.6 ms); the GPU RGB path latches at median 8.33 ms (~118-119 fps) while preserving full 2560x1600 output.
+- Display refresh is selected only with `window.attributes.preferredDisplayModeId` (mode 1 = 120 Hz, mode 2 = 60 Hz);
+  `Surface.setFrameRate()` hints are intentionally not used (HyperOS treats them as producer caps on this device).
+  `FLAG_KEEP_SCREEN_ON` is set.
+- Stats: decoded, rendered, dropped, queued, latency (host clock synced via control channel); `lastPresentedUs` drives
+  the foreground/background stream pause logic.
 
 ## 6. Display integration (Windows)
 
@@ -79,7 +85,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 - Mode switching (Adaptive Power Sync / settings): `ChangeDisplaySettingsEx` on the VDD monitor only
   (same resolution, change Hz) — atomic, keeps arrangement.
 - Adaptive Power Sync: `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST`;
-  AC lost → 60 Hz VDD mode + 60 fps encode + Surface frame rate 60; AC restored → 120. Events, no polling.
+  AC lost → 60 Hz VDD mode + 60 fps encode + tablet DisplayInfo(60) → panel mode 60; AC restored → 120. Events, no polling.
 
 ## 7. Input, cursor, Island
 

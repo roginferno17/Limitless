@@ -8,8 +8,6 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.MotionEvent
-import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -25,11 +23,12 @@ import dev.limitless.app.ui.CursorView
 import dev.limitless.app.ui.DashboardView
 import dev.limitless.app.ui.Fonts
 import dev.limitless.app.ui.IslandView
+import dev.limitless.app.ui.VideoGlView
 import java.util.concurrent.atomic.AtomicInteger
 
-class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, IslandView.Listener, DashboardView.Listener {
+class MainActivity : Activity(), ControlListener, IslandView.Listener, DashboardView.Listener {
     private lateinit var root: FrameLayout
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var surfaceView: VideoGlView
     private lateinit var dashboard: DashboardView
     private lateinit var cursorView: CursorView
     private lateinit var benchOverlay: BenchOverlayView
@@ -52,8 +51,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
 
         root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
-        surfaceView = SurfaceView(this)
-        surfaceView.holder.addCallback(this)
+        surfaceView = VideoGlView(this)
+        // GPU RGB path: MediaCodec -> SurfaceTexture -> GLSurfaceView textured quad.
+        // This avoids the NV12 HWC video overlay path which latched at only 60-90 fps on this panel.
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
         dashboard = DashboardView(this)
         dashboard.listener = this
@@ -108,10 +108,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
     private fun applyRefresh(hz: Int) {
         val h = if (hz == 60) 60 else 120
         AppState.hostRefreshHz = h
-        try {
-            surfaceView.holder.surface?.setFrameRate(h.toFloat(), android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-        } catch (_: Throwable) {
-        }
+        // Preferred display mode switches the panel between 60 and 120 Hz. Frame presentation is
+        // paced by the GL video renderer (VideoGlView) + decoder output rate, not by Surface hints.
         try {
             @Suppress("DEPRECATION")
             val d = display ?: windowManager.defaultDisplay
@@ -345,6 +343,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (::surfaceView.isInitialized) surfaceView.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::surfaceView.isInitialized) surfaceView.onResume()
+    }
+
     override fun onStop() {
         super.onStop()
         // The SurfaceView surface is destroyed when the app leaves the foreground; stop the host stream
@@ -415,30 +423,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         }
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        AppState.surface = holder.surface
-        if (Build.VERSION.SDK_INT >= 31) {
-            try {
-                holder.surface.setFrameRate(AppState.hostRefreshHz.toFloat(), android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-            } catch (t: Throwable) {
-                Log.w(TAG, "setFrameRate: $t")
-            }
-        }
-    }
-
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        AppState.surface = holder.surface
-        if (Build.VERSION.SDK_INT >= 31) {
-            try {
-                holder.surface.setFrameRate(AppState.hostRefreshHz.toFloat(), android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        if (AppState.surface === holder.surface) AppState.surface = null
-    }
 
     override fun onDestroy() {
         try {

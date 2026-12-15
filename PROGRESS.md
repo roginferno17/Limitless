@@ -282,3 +282,27 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Decoder `lastError`/reset count still not surfaced in the tablet UI; `hudVisible` remains dead code; Game FPS / PresentMon, CPU temperature, fan RPM/ASUS ACPI, mic mute remain N/A/unimplemented; dynamic 2560x1600@120 stream mode not implemented.
 - `VideoServer` does not explicitly close a previous connection socket on a new connection (only stops the previous decoder); cached `acOnline` vs fresh battery `ac` in the same telemetry JSON can differ after a missed power event.
 - Not exercised: media keys, mute, task manager, YouTube/Spotify/Discord tiles, actual Sleep/Shutdown execution.
+
+
+## 2026-12-15 - Session 13 (real 120 Hz presentation fix: GPU RGB video path)
+
+### Root cause
+- User reported the tablet extension felt laggy/jittery and not 120 fps even though host/tablet counters showed ~120 fps.
+- Measured **actual on-screen presentation** with `dumpsys SurfaceFlinger --latency <BLAST layer>`: the MediaCodec SurfaceView video layer (NV12 tiled private format, HWC DEVICE overlay, ROT_90 + 1.333x scale) latched at only **60-90 fps** (median 16.6 ms, intervals exact 2x vsync) while the panel was genuinely in 120 Hz mode (120 Hz mode duration counter increasing; vsync period 8.33 ms) and the decoder was outputting 109-119 buffers/s (verified with temporary output-rate logging). Forcing 60 FPS host mode latched exactly 60.2 fps; forcing 120 gave 66-116 fps. Native-size (unscaled) video did not help; removing `Surface.setFrameRate()` hints did not help. The HWC/NV12 video-overlay path was the bottleneck, not host send/encode, decoder callbacks, or GPU scaling.
+- Launcher UI swipes latched at median 8.34 ms (~108 fps) proving the display/SF/GPU can do ~120 for RGB layers.
+
+### Fix
+- New `VideoGlView` (GLSurfaceView + GLES2 external OES texture): MediaCodec renders into a SurfaceTexture; a single textured quad draws it on the GPU and swaps RGB buffers through SurfaceView, so HWC handles an RGB layer instead of the NV12 video overlay. RENDERMODE_WHEN_DIRTY, one quad per decoded frame; `VideoServer`/`VideoDecoder` use the SurfaceTexture Surface (`AppState.surface`).
+- MainActivity switched from SurfaceView to `VideoGlView`; removed `Surface.setFrameRate()` hints (panel refresh remains controlled by `preferredDisplayModeId`); added `onPause/onResume` GL lifecycle calls; safe detach releases SurfaceTexture on the GL thread.
+- Also cleaned up decoder debug logging added during diagnosis.
+
+### Verified (SurfaceFlinger latch measurements at full 2560x1600@120)
+- Motion test (animated window on VDD): **118-119 fps latch, median 8.33 ms**, host sent ~120, tablet devFps ~119-121, drops 0, E2E 11-19 ms.
+- Idle static desktop: GL layer may idle at ~60-90 (no visible change); UI animations run at 120.
+- 60 FPS Power Sync: latch 60.2 fps median 16.66 ms; back to 120: latch 116.3 fps median 8.34 ms; panel modes switch.
+- Deck -> Display via touch Island: resumes at 115-117 fps latch (median 8.33 ms), 120 fps host.
+- Home/Back background pause -> return: `stream_stop` -> `stream_start`, first frame +175-445 ms, latch 117-118 fps, no crashes.
+- Force-stop -> single LAUNCH: reconnect works, latch 118.1 fps, no crashes.
+- Island expand animation: gfxinfo 28 frames, **0% janky**, 50th 8 ms / 90th 10 ms (previously 14 frames, 78% janky / 50th 21 ms).
+- Host adaptive stayed at preset 40 in fresh runs (tgt=40), tablet battery 100% charging, temp 26 C.
+

@@ -6,7 +6,7 @@ A wired 120 Hz secondary display, native Six Eyes gaming telemetry dashboard, Co
 Xiaomi Pad 5 (Snapdragon 860) driven by an ASUS TUF F15 (i7-12700H + RTX 4060) over USB 2.0 / ADB.
 
 - **Windows host**: C++20, Win32, Direct2D/DirectWrite UI, DXGI Desktop Duplication → D3D11 VideoProcessor (BGRA→NV12 on GPU) → NVENC HEVC DIRECTX zero-copy (AVX2 + CUDA CPU fallback).
-- **Android app**: Kotlin, zero-dependency custom Views + hardware-accelerated Canvas UI, MediaCodec hardware decode to SurfaceView at 120 Hz.
+- **Android app**: Kotlin, zero-dependency custom Views + hardware-accelerated Canvas UI, MediaCodec hardware decode → SurfaceTexture → GLSurfaceView RGB quad (real 120 Hz presentation at 2560x1600; median 8.33 ms frame latch).
 - **Virtual display**: release-signed IddCx Virtual Display Driver (MIT) — genuine Windows extended display.
 - **Design**: "Obsidian Instrument" — near-black warm ink, paper white, one signal orange, bundled Geist + Geist Mono type, custom line icons, machined double-bezel panels.
 - **Transport**: `adb forward` loopback tunnels (video 44001, control 44002, telemetry 44003), protocol in `protocol/protocol.md`.

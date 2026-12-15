@@ -222,4 +222,13 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - Bench HUD tap + board tap with cursor parked at (200,200): host cursor unchanged (no click-through / stray UP leak); bench toggles normally.
 - Strict Deck ops: screenshot ok, volume ok ("volume 2"), cursor_lock ok (ClipCursor 1920-3840 -> released), open_folder ok, sleep confirm+cancel no exec.
 
+### Session 13 real presentation measurements (SurfaceFlinger --latency, 2560x1600 panel @120 Hz)
+- Direct MediaCodec SurfaceView NV12 overlay (old path): 60-90 fps latch (median 16.6 ms; exact 2x-vsync intervals); at host 60 FPS it latched 59.3-60.2 fps. Decoder output callbacks were 109-119/s throughout, so HWC presentation was the bottleneck.
+- New GLSurfaceView RGB path (SurfaceTexture → textured quad):
+  - animated motion on VDD: **118.1-119 fps latch, median 8.33 ms**; host sent 119-120 fps, tablet devFps 119-121, 0 drops, E2E 11-19 ms.
+  - Power Sync 60 FPS: 60.2 fps latch / 16.66 ms median; 120 FPS: 116.3 fps latch / 8.34 ms median.
+  - Deck -> Display resume: 115.4-117.2 fps latch; Home/Back resume first frame +175-445 ms; force-stop -> Launch 118.1 fps latch.
+  - UI: Island expand animation 28 frames, 0% janky, 8 ms p50 / 10 ms p90 (was 14 frames, 78% janky, 21 ms p50).
+  - Host worker: grab 0.3-0.45 ms, enc 2.7-2.9 ms, send 0.05-0.1 ms; tgt stayed 40 (adaptive no false step).
+
 ## 6. Phase 10 — game FPS impact matrix (to fill)
