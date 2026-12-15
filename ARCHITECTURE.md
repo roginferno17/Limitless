@@ -98,6 +98,15 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (same resolution, change Hz) — atomic, keeps arrangement.
 - Adaptive Power Sync: `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST`;
   AC lost → 60 Hz VDD mode + 60 fps encode + tablet DisplayInfo(60) → panel mode 60; AC restored → 120. Events, no polling.
+- **Per-display app placement**: a host polling thread (~35 ms, no hooks/injection) routes newly opened top-level app
+  windows to the display they were opened from. Launch source: Control Deck launch intent → Tablet/VDD display;
+  otherwise the recent left-click recorded by the 4 ms cursor thread (`GetAsyncKeyState` + shell/taskbar/Start/desktop
+  classification via `WindowFromPoint`, covering mouse, touch-injected clicks and inside-app new-window triggers);
+  otherwise the foreground app/shell monitor for keyboard launches (background popups while Limitless is focused are
+  left alone). Placement keeps the window fully inside the target work area, centers/clamps as needed, reinforces for
+  ~0.8 s with a drag guard, and moves an existing window activated from another monitor's taskbar/Start to that display
+  (maximized state preserved via `SetWindowPlacement`). Windows open before host start are untouched; elevated
+  windows cannot be moved by the non-elevated host (Windows UIPI) and stay under OS placement (logged as failed).
 
 ## 7. Input, cursor, Island
 

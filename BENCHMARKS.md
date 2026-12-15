@@ -261,3 +261,22 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Host loop**: grab ~0.27 ms, encode ~2.65 ms, send ~0.06 ms; capFps 118.9-120.4 (mostly 119.9-120.4); tablet network/control path unaffected; tablet codec errors 0.
 - **Reported FPS**: host UI 120.0 (laptop) / 120.1 (tablet); tablet HUD 119.6 FPS / 59.0 ms E2E / 0 DROP in screenshot; flat dual FPS history. Previously 111-123 due to 250 ms sampling noise.
 - **Behavior**: host maintains 120 Hz cadence independent of source motion; if source content is 60 fps or heavy load slows content, displayed motion naturally follows the source while compositor keeps 120 Hz; adaptive bitrate lowers quality before frame pressure and 60 fps is used only via explicit Adaptive Power Sync or user choice (no silent 60 fps fallback).
+
+
+### Session 17 per-display app placement verification (2026-12-15)
+- **Mechanism**: 35 ms `EnumWindows` placement thread; launch source = recent left-click (4 ms cursor poll) / Control Deck launch intent (Tablet) / foreground window fallback; 3-pass reinforcement (~120/250/450 ms); no hooks/injection.
+
+| Test | Trigger | Result | Log / note |
+|---|---|---|---|
+| Notepad -> screen 1 | click (500,500) DISPLAY1 + launch | DISPLAY1 `205,175-1645,915` | `new window ... -> Laptop (click) ok` |
+| Notepad -> screen 2 | tablet touch tap 2400,1100 + launch | DISPLAY9 `2016,120-3744,1008` | `new window ... -> Tablet (click) moved` |
+| Calculator (UWP) -> screen 1 | click (400,700) DISPLAY1 + launch | DISPLAY1 `417,187-835,913` | `-> Laptop (click) ok` |
+| Calculator (UWP) -> screen 2 | click (3600,700) VDD desktop + launch | DISPLAY9 `2671,201-3173,1072` | `-> Tablet (shell click) moved` |
+| New File Explorer via VDD taskbar icon | real taskbar click DISPLAY9 | DISPLAY9 maximized `1909,-11-3851,1139` | `new window 'This PC - File Explorer' ... -> Tablet (shell click) moved` |
+| Existing maximized File Explorer move | primary taskbar folder click | DISPLAY1 maximized `-9,-9-1929,1029` | `moved existing ... -> Laptop (taskbar/shell click)` |
+| Existing maximized File Explorer move back | VDD taskbar folder click | DISPLAY9 maximized `1909,-11-3851,1139` | `moved existing ... -> Tablet (taskbar/shell click)` |
+| Deck Explorer tile | tablet Deck `open_folder` RPC | new File Explorer `Vishu - File Explorer` on DISPLAY9 | `-> Tablet (tablet deck) ok` |
+| Deck Task Manager tile | tablet Deck `task_manager` RPC | OS placed on DISPLAY1; move failed UIPI (`SetWindowPos` err 5) | `existing 'Task Manager' ... -> Tablet move failed (elevated window?)` |
+
+- **Limitation**: elevated windows (e.g., Task Manager) cannot be repositioned by the non-elevated host under Windows UIPI; they remain OS-placed and the failure is logged. Normal user apps (Notepad, Calculator/UWP, File Explorer, browsers, games) route correctly.
+- **Streaming**: unaffected; 119.8-120.2 fps sent, tablet devFps 120.0, E2E 46-48 ms, drops 0, credit skips 0 while placement thread runs.

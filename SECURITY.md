@@ -20,6 +20,9 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
 5. **No code injection** into games or other processes; no DLL loading into foreign processes; no kernel driver
    of our own. Hooks used by Island live only inside our process and only while Island is expanded; Display Lock uses
    documented `ClipCursor` + a global `RegisterHotKey` unlock combo (default Ctrl+Alt+L, configurable via registry).
+   Per-display app placement uses only documented Win32 polling/window-placement APIs (`GetAsyncKeyState`,
+   `EnumWindows`, `GetWindowRect`, `SetWindowPos`/`SetWindowPlacement`) at the host's own integrity; it adds no
+   hooks or injection and cannot move elevated windows (Windows UIPI) — those stay OS-placed and the failure is logged.
 6. **Signed driver only**: Virtual Display Driver (release-signed). Secure Boot, driver signature enforcement,
    HVCI, Defender stay enabled. No test-signing. No self-signed kernel driver.
 7. **No rooting / bootloader / ADB auth bypass / lock-screen bypass.**

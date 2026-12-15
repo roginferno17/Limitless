@@ -40,6 +40,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #pragma comment(lib, "ws2_32.lib")
@@ -808,6 +810,370 @@ static void displayLockHandleDisplayChange() {
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
+// ============================================================================ per-display app launch routing
+// New top-level app windows open on the display where the user opened them (clicked Start/taskbar/
+// desktop/shortcut or tapped the tablet screen). A short-lived launch intent lets Control Deck
+// launches target the tablet display. Polling only; no process injection or persistent input hooks.
+struct LastClickState {
+    std::atomic<LONG> x{0};
+    std::atomic<LONG> y{0};
+    std::atomic<uint64_t> ns{0}; // nowNs timestamp; 0 = never clicked
+    std::atomic<int> shell{0};   // 1 when the click landed on a shell/taskbar/desktop/Start surface
+};
+static LastClickState g_lastClick;
+static std::atomic<uint64_t> g_deckLaunchNs{0};
+static std::atomic<LONG> g_deckLaunchX{0}, g_deckLaunchY{0};
+
+static std::wstring asciiLowerWide(std::wstring s) {
+    for (auto& c : s) {
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+    }
+    return s;
+}
+
+static std::wstring windowClassName(HWND h) {
+    wchar_t buf[128] = {};
+    if (h) GetClassNameW(h, buf, 127);
+    return std::wstring(buf);
+}
+
+static std::wstring processBaseName(DWORD pid) {
+    if (!pid) return {};
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = MAX_PATH;
+    std::wstring out;
+    if (QueryFullProcessImageNameW(h, 0, buf, &n) && n > 0) {
+        std::wstring s(buf, n);
+        size_t p = s.find_last_of(L"\\/");
+        out = asciiLowerWide(p == std::wstring::npos ? s : s.substr(p + 1));
+    }
+    CloseHandle(h);
+    return out;
+}
+
+static bool isShellRootWindow(HWND root) {
+    if (!root) return false;
+    std::wstring cls = windowClassName(root);
+    static const wchar_t* shellClasses[] = {
+        L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"Progman", L"WorkerW",
+        L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow", L"TaskListThumbnailWnd",
+        L"MultitaskingViewFrame", L"ForegroundStaging", L"Shell_InputSwitchTopLevelWindow",
+        L"TopLevelWindowForOverflowXamlIsland"
+    };
+    for (auto* c : shellClasses) {
+        if (cls == c) return true;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(root, &pid);
+    std::wstring exe = processBaseName(pid);
+    if (exe == L"startmenuexperiencehost.exe" || exe == L"searchhost.exe" || exe == L"shellhost.exe" ||
+        exe == L"shellexperiencehost.exe" || exe == L"textinputhost.exe") return true;
+    if (exe == L"explorer.exe") {
+        // Desktop/taskbar/tray menus are shell; File Explorer windows are apps and must be routed.
+        if (cls == L"CabinetWClass" || cls == L"ExplorerWClass" || cls == L"ApplicationFrameWindow") return false;
+        return true;
+    }
+    return false;
+}
+
+static bool isShellClickPoint(POINT pt) {
+    HWND h = WindowFromPoint(pt);
+    if (!h) return false;
+    HWND root = GetAncestor(h, GA_ROOT);
+    return isShellRootWindow(root ? root : h);
+}
+
+static void recordLaunchClick(POINT pt) {
+    // Store payload before the timestamp so a reader seeing a fresh timestamp sees the same event.
+    g_lastClick.x.store(pt.x);
+    g_lastClick.y.store(pt.y);
+    g_lastClick.shell.store(isShellClickPoint(pt) ? 1 : 0);
+    g_lastClick.ns.store(nowNs());
+}
+
+static void setDeckLaunchIntent() {
+    DisplayTarget t;
+    POINT pt{};
+    if (resolveTabletDisplay(t)) {
+        pt.x = t.rect.left + (t.rect.right - t.rect.left) / 2;
+        pt.y = t.rect.top + (t.rect.bottom - t.rect.top) / 2;
+    } else if (!GetCursorPos(&pt)) {
+        pt = POINT{0, 0};
+    }
+    g_deckLaunchX.store(pt.x);
+    g_deckLaunchY.store(pt.y);
+    g_deckLaunchNs.store(nowNs());
+}
+
+static bool isRoutableAppWindow(HWND hwnd) {
+    if (!hwnd || hwnd == g_hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    if (GetAncestor(hwnd, GA_ROOT) != hwnd) return false;
+    if (GetWindow(hwnd, GW_OWNER)) return false; // owned dialogs/popups follow their owner
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if (style & WS_CHILD) return false;
+    if (style & WS_DISABLED) return false;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return false;
+    wchar_t title[256] = {};
+    int tn = GetWindowTextW(hwnd, title, 255);
+    if (tn <= 0) return false;
+    bool hasText = false;
+    for (int i = 0; i < tn; i++) {
+        if (title[i] > L' ') { hasText = true; break; }
+    }
+    if (!hasText) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    std::wstring cls = windowClassName(hwnd);
+    static const wchar_t* skipClasses[] = {
+        L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd",
+        L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow", L"MultitaskingViewFrame",
+        L"ForegroundStaging", L"Shell_InputSwitchTopLevelWindow", L"TaskListThumbnailWnd",
+        L"SysShadow", L"tooltips_class32", L"ApplicationManager_ImmersiveShellWindow",
+        L"TopLevelWindowForOverflowXamlIsland", L"NativeHWNDHost", L"IME", L"MSCTFIME UI"
+    };
+    for (auto* c : skipClasses) {
+        if (cls == c) return false;
+    }
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return false;
+    if (wr.right - wr.left < 80 || wr.bottom - wr.top < 40) return false;
+    return true;
+}
+
+static bool monitorAtPoint(POINT pt, MONITORINFOEXW& mi, HMONITOR& hmOut) {
+    HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!hm) return false;
+    mi = MONITORINFOEXW{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return false;
+    hmOut = hm;
+    return true;
+}
+
+enum class MoveResult { AlreadyOnTarget, Moved, Failed };
+
+// Moves a window so it is fully inside the work area of the monitor containing `source`.
+static MoveResult moveWindowToTarget(HWND hwnd, POINT source) {
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return MoveResult::Failed;
+    MONITORINFOEXW mi{};
+    HMONITOR targetHm = nullptr;
+    if (!monitorAtPoint(source, mi, targetHm)) return MoveResult::Failed;
+    RECT work = mi.rcWork;
+    int workW = work.right - work.left, workH = work.bottom - work.top;
+    if (workW <= 0 || workH <= 0) return MoveResult::Failed;
+    HMONITOR curHm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    bool sameMon = (curHm == targetHm);
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return MoveResult::Failed;
+    bool zoomed = IsZoomed(hwnd) != FALSE;
+    bool within = wr.left >= work.left && wr.top >= work.top && wr.right <= work.right && wr.bottom <= work.bottom;
+    if (sameMon && (zoomed || within)) return MoveResult::AlreadyOnTarget;
+    int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    if (w < 200) w = 800;
+    if (h < 120) h = 600;
+    int nw = std::min(w, workW), nh = std::min(h, workH);
+    int nx = work.left + (workW - nw) / 2;
+    int ny = work.top + (workH - nh) / 2;
+    if (zoomed) {
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        if (GetWindowPlacement(hwnd, &wp)) {
+            RECT normal = wp.rcNormalPosition;
+            int rw = normal.right - normal.left, rh = normal.bottom - normal.top;
+            if (rw >= 200 && rh >= 120) {
+                nw = std::min(rw, workW);
+                nh = std::min(rh, workH);
+                nx = work.left + (workW - nw) / 2;
+                ny = work.top + (workH - nh) / 2;
+            }
+            wp.rcNormalPosition = RECT{nx, ny, nx + nw, ny + nh};
+            wp.showCmd = SW_SHOWMAXIMIZED;
+            wp.flags = 0;
+            SetWindowPlacement(hwnd, &wp);
+            if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == targetHm) return MoveResult::Moved;
+        }
+        // Fallback for frames that ignore cross-monitor SetWindowPlacement.
+        ShowWindow(hwnd, SW_RESTORE);
+        BOOL ok = SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(hwnd, SW_MAXIMIZE);
+        return ok ? MoveResult::Moved : MoveResult::Failed;
+    }
+    return SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE) != FALSE
+               ? MoveResult::Moved
+               : MoveResult::Failed;
+}
+
+struct PendingPlacement {
+    POINT source{};
+    uint64_t nextNs = 0;
+    uint64_t deadlineNs = 0;
+    int checksLeft = 0;
+};
+
+static bool routeNewAppWindow(HWND hwnd, std::unordered_map<HWND, PendingPlacement>& pending) {
+    uint64_t now = nowNs();
+    POINT source{};
+    std::string how;
+    uint64_t deckT = g_deckLaunchNs.load();
+    if (deckT && now >= deckT && now - deckT <= 10000000000ULL) {
+        source.x = g_deckLaunchX.load();
+        source.y = g_deckLaunchY.load();
+        g_deckLaunchNs.store(0); // one launch intent per Deck action
+        how = "tablet deck";
+    } else {
+        uint64_t clickT = g_lastClick.ns.load();
+        POINT cp{g_lastClick.x.load(), g_lastClick.y.load()};
+        if (clickT && now >= clickT && now - clickT <= 8000000000ULL) {
+            source = cp;
+            how = g_lastClick.shell.load() ? "shell click" : "click";
+        } else {
+            // No recent mouse/touch action: allow keyboard/Start or app-driven launches when the
+            // foreground window gives a clear launch display; otherwise leave OS placement alone
+            // (e.g. background update popups while Limitless itself is focused).
+            HWND fg = GetForegroundWindow();
+            if (fg && fg != g_hwnd && fg != hwnd) {
+                RECT fr{};
+                if (GetWindowRect(fg, &fr) && fr.right > fr.left && fr.bottom > fr.top) {
+                    source.x = fr.left + (fr.right - fr.left) / 2;
+                    source.y = fr.top + (fr.bottom - fr.top) / 2;
+                    how = "foreground";
+                }
+            }
+            if (how.empty()) return false;
+        }
+    }
+    std::string targetLabel = "display";
+    DisplayTarget dt;
+    if (resolveDisplayAtPoint(source, dt)) targetLabel = dt.label;
+    MoveResult mr = moveWindowToTarget(hwnd, source);
+    wchar_t title[256] = {};
+    GetWindowTextW(hwnd, title, 255);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    const char* result = mr == MoveResult::Moved ? " moved" : (mr == MoveResult::AlreadyOnTarget ? " ok" : " move failed (elevated window?)");
+    llog("app placement: new window '" + wideToUtf8Small(title) + "' pid=" + std::to_string(pid) + " -> " + targetLabel +
+         " (" + how + ")" + result);
+    PendingPlacement pp;
+    pp.source = source;
+    pp.nextNs = now + 120000000ULL;
+    pp.deadlineNs = now + 1200000000ULL;
+    pp.checksLeft = 3;
+    pending[hwnd] = pp;
+    return true;
+}
+
+static void routeExistingForeground(HWND fg, std::unordered_map<HWND, PendingPlacement>& pending) {
+    if (!isRoutableAppWindow(fg)) return;
+    uint64_t clickT = g_lastClick.ns.load();
+    if (!clickT || !g_lastClick.shell.load()) return;
+    uint64_t now = nowNs();
+    if (now < clickT || now - clickT > 2500000000ULL) return;
+    POINT cp{g_lastClick.x.load(), g_lastClick.y.load()};
+    HMONITOR targetHm = MonitorFromPoint(cp, MONITOR_DEFAULTTONEAREST);
+    if (!targetHm || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == targetHm) return;
+    DisplayTarget dt;
+    resolveDisplayAtPoint(cp, dt);
+    wchar_t title[256] = {};
+    GetWindowTextW(fg, title, 255);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    MoveResult mr = moveWindowToTarget(fg, cp);
+    if (mr == MoveResult::Failed) {
+        llog("app placement: existing '" + wideToUtf8Small(title) + "' pid=" + std::to_string(pid) + " -> " + dt.label +
+             " move failed (elevated window?)");
+        return;
+    }
+    if (mr == MoveResult::AlreadyOnTarget) return;
+    llog("app placement: moved existing '" + wideToUtf8Small(title) + "' pid=" + std::to_string(pid) + " -> " + dt.label +
+         " (taskbar/shell click)");
+    PendingPlacement pp;
+    pp.source = cp;
+    pp.nextNs = now + 180000000ULL;
+    pp.deadlineNs = now + 800000000ULL;
+    pp.checksLeft = 2;
+    pending[fg] = pp;
+}
+
+static void processPendingPlacements(std::unordered_map<HWND, PendingPlacement>& pending, uint64_t now) {
+    for (auto it = pending.begin(); it != pending.end();) {
+        HWND h = it->first;
+        if (!IsWindow(h) || !IsWindowVisible(h) || now > it->second.deadlineNs) {
+            it = pending.erase(it);
+            continue;
+        }
+        if (now >= it->second.nextNs) {
+            bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            if (ldown) {
+                // Do not fight the user if they are already dragging the new window.
+                it->second.nextNs = now + 100000000ULL;
+            } else if (IsIconic(h)) {
+                it->second.nextNs = now + 120000000ULL;
+            } else {
+                if (isRoutableAppWindow(h)) moveWindowToTarget(h, it->second.source);
+                it->second.checksLeft--;
+                if (it->second.checksLeft <= 0) {
+                    it = pending.erase(it);
+                    continue;
+                }
+                it->second.nextNs = now + (it->second.checksLeft == 2 ? 250000000ULL : 450000000ULL);
+            }
+        }
+        ++it;
+    }
+}
+
+static void windowPlacementThread() {
+    // Everything already open when Limitless starts is left untouched; only windows appearing after
+    // startup are routed.
+    std::unordered_set<HWND> seen;
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        reinterpret_cast<std::unordered_set<HWND>*>(lp)->insert(h);
+        return TRUE;
+    }, (LPARAM)&seen);
+    std::unordered_map<HWND, PendingPlacement> pending;
+    HWND lastFg = GetForegroundWindow();
+    while (g_app.running.load()) {
+        std::vector<HWND> handles;
+        handles.reserve(256);
+        EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+            reinterpret_cast<std::vector<HWND>*>(lp)->push_back(h);
+            return TRUE;
+        }, (LPARAM)&handles);
+        std::unordered_set<HWND> newThisPoll;
+        for (HWND h : handles) {
+            if (seen.find(h) != seen.end()) continue;
+            if (!isRoutableAppWindow(h)) continue;
+            seen.insert(h);
+            newThisPoll.insert(h);
+            routeNewAppWindow(h, pending);
+        }
+        HWND fg = GetForegroundWindow();
+        if (fg && fg != lastFg) {
+            bool retry = false;
+            if (seen.find(fg) != seen.end() && !newThisPoll.count(fg)) {
+                if (IsIconic(fg)) retry = true; // taskbar activation may still be restoring it
+                else routeExistingForeground(fg, pending);
+            }
+            if (!retry) lastFg = fg;
+        }
+        std::unordered_set<HWND> current;
+        current.reserve(handles.size() * 2 + 16);
+        for (HWND h : handles) current.insert(h);
+        for (auto it = seen.begin(); it != seen.end();) {
+            if (!current.count(*it)) it = seen.erase(it);
+            else ++it;
+        }
+        processPendingPlacements(pending, nowNs());
+        Sleep(35);
+    }
+}
+
 // ============================================================================ ADB
 static bool runProcessCapture(const std::wstring& cmd, std::string& out, DWORD& exitCode) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
@@ -1214,6 +1580,7 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
             for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
             if (low != "notepad.exe" && low != "calc.exe" && low != "mspaint.exe") msg = "launch_app blocked: app not in whitelist";
             else {
+                setDeckLaunchIntent();
                 HINSTANCE r = ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 ok = ((INT_PTR)r > 32);
                 msg = ok ? ("launched " + path) : ("launch failed: " + path);
@@ -1224,6 +1591,7 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
         if (!needStr("url", url)) msg = "open_url blocked: invalid args";
         else if (url != "https://www.youtube.com" && url != "https://open.spotify.com" && url != "https://discord.com/app") msg = "open_url blocked: URL not in whitelist";
         else {
+            setDeckLaunchIntent();
             HINSTANCE r = ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             ok = ((INT_PTR)r > 32);
             msg = ok ? ("opened " + url) : "open_url failed";
@@ -1237,6 +1605,7 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
             path = expandEnv(path);
             if (plen == 0 || path.empty() || _stricmp(path.c_str(), prof) != 0) msg = "open_folder blocked: path not in whitelist";
             else {
+                setDeckLaunchIntent();
                 HINSTANCE r = ShellExecuteA(nullptr, "open", "explorer.exe", path.c_str(), nullptr, SW_SHOWNORMAL);
                 ok = ((INT_PTR)r > 32);
                 msg = ok ? ("opened " + path) : "open_folder failed";
@@ -1277,6 +1646,7 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
     } else if (op == "task_manager") {
         if (!noArgs()) msg = "task_manager blocked: invalid args";
         else {
+            setDeckLaunchIntent();
             HINSTANCE r = ShellExecuteA(nullptr, "open", "taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
             ok = ((INT_PTR)r > 32);
             msg = ok ? "task manager opened" : "task_manager failed";
@@ -2134,25 +2504,28 @@ static void cursorSenderThread() {
     // can draw the pointer at the freshest position on every 120 Hz vsync (the old 16 ms loop capped
     // pointer motion at ~60 Hz and felt jittery). Only changed coordinates are transmitted.
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    bool prevLButton = false;
     while (g_app.running.load()) {
         displayLockEnforce();
-        if (g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET) {
-            POINT pt;
-            if (GetCursorPos(&pt)) {
-                int sx, sy;
-                screenToStream(pt.x, pt.y, sx, sy);
-                bool visible = pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();
-                if (sx != g_lastCursorX.load() || sy != g_lastCursorY.load() || (int)visible != g_lastCursorVis.load()) {
-                    uint8_t p[8] = {};
-                    putU16(p, (uint16_t)(int16_t)sx);
-                    putU16(p + 2, (uint16_t)(int16_t)sy);
-                    p[4] = visible ? 1 : 0;
-                    p[5] = 0;
-                    sendCtrl(3, p, 8);
-                    g_lastCursorX.store(sx);
-                    g_lastCursorY.store(sy);
-                    g_lastCursorVis.store(visible ? 1 : 0);
-                }
+        POINT pt;
+        bool havePt = GetCursorPos(&pt) != FALSE;
+        bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (ldown && !prevLButton && havePt) recordLaunchClick(pt);
+        prevLButton = ldown;
+        if (havePt && g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET) {
+            int sx, sy;
+            screenToStream(pt.x, pt.y, sx, sy);
+            bool visible = pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();
+            if (sx != g_lastCursorX.load() || sy != g_lastCursorY.load() || (int)visible != g_lastCursorVis.load()) {
+                uint8_t p[8] = {};
+                putU16(p, (uint16_t)(int16_t)sx);
+                putU16(p + 2, (uint16_t)(int16_t)sy);
+                p[4] = visible ? 1 : 0;
+                p[5] = 0;
+                sendCtrl(3, p, 8);
+                g_lastCursorX.store(sx);
+                g_lastCursorY.store(sy);
+                g_lastCursorVis.store(visible ? 1 : 0);
             }
         }
         if (hTimer) {
@@ -3833,6 +4206,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (wcsstr(GetCommandLineW(), L"--autolaunch")) PostMessageW(g_hwnd, WM_APP + 20, 0, 0);
 
     std::thread([]() { cursorSenderThread(); }).detach();
+    std::thread([]() { windowPlacementThread(); }).detach();
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {

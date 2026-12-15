@@ -433,3 +433,25 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Motion (WPF 120 fps animation on VDD) + SF `--latency` 12 s**: SF 7505 intervals **mean 8.333 ms / 120.00 fps, max 9.38 ms, min 7.47 ms, 0 >12 ms, 0 <6 ms**; host sent 119.9-120.1 fps, devFps 117.0-120.8 (mostly 120.0-120.8), E2E 50-64 ms, drops 0, credit skips 0, inflight 7-10, tablet errors 0.
 - **Screenshots**: host console shows LAPTOP SCREEN 120.0 / TABLET SCREEN 120.1 / CAPTURE 120.0 / ENCODE 120.0 / E2E 60.0 ms / DROPS 0 / IN-FLIGHT 7 with flat dual history; tablet HUD shows ~119.6 FPS / 59.0 ms / 0 DROP and cursor overlay visible at frame (2400,500).
 - No changes to Display Lock, mode switching, Power Sync, RPC whitelist or security controls.
+
+
+## 2026-12-15 - Session 17 (per-display app/window placement: open apps on the screen you launch them from)
+
+### Request
+- Opening any app from a display should open that app/window on that specific display only (screen 1 = laptop primary, screen 2 = tablet/VDD), instead of Windows placing it on the primary or last-used monitor.
+
+### Fix
+- **Host (`windows/src/app/limitless.cpp`)**:
+  - Added `windowPlacementThread()` (35 ms polling via `EnumWindows`; no new hooks, no injection, no process attachment). Existing top-level windows are snapshotted at start and left untouched.
+  - Launch source selection for new visible top-level app windows: (1) Control Deck launch intent -> tablet/VDD display (set before `launch_app`, `open_url`, `open_folder`, `task_manager` ShellExecute); (2) most recent left-button down within 8 s recorded by the existing 4 ms cursor thread via `GetAsyncKeyState(VK_LBUTTON)` + `GetCursorPos` (covers local mouse, touch-injected clicks, desktop/taskbar/Start and inside-app new-window triggers); (3) when no recent click, the foreground app/shell window's monitor for keyboard/Start/app-spawned windows. If Limitless itself is foreground with no recent click, new windows are left untouched (avoids hijacking background update popups).
+  - Placement moves/centers the window fully inside the target monitor work area (size clamped to fit), with three reinforcement checks (~120/250/450 ms) to correct late OS/app placement; skipped while user is dragging. Filters skip shell/desktop/taskbar/Start surfaces, owned dialogs, tool windows, cloaked windows, tiny/untitled windows and our own process.
+  - Existing windows activated from another display's taskbar/Start surface are moved to that display via `routeExistingForeground()` (requires recent shell click <=2.5 s; shell classification uses `WindowFromPoint` + class/process checks). Maximized state is preserved with `SetWindowPlacement` (fallback restore/place/maximize); minimized-restore activations are retried while iconic. Normal windows keep their size clamped/centered. Elevated windows fail `SetWindowPos` with Windows UIPI (access denied) and are logged as `move failed (elevated window?)`.
+- **Docs**: README/ARCHITECTURE/SECURITY/PIPELINE/BENCHMARKS updated.
+
+### Verified
+- **Screen 1 (primary, DISPLAY1)**: Click at (500,500) + launch Notepad -> opened on `\\.\DISPLAY1` rect `205,175-1645,915`; log `new window 'Untitled - Notepad' ... -> Laptop (click) ok`. Click at (400,700) + launch Calculator (UWP ApplicationFrameWindow) -> `\\.\DISPLAY1` rect `417,187-835,913`; log `-> Laptop (click) ok`.
+- **Screen 2 (tablet/VDD, DISPLAY9)**: Synthetic tablet touch tap via `adb -s dd5697a0 shell input tap 2400 1100` (maps to VDD desktop click) + launch Notepad -> `\\.\DISPLAY9` rect `2016,120-3744,1008`; log `-> Tablet (click) moved`. Desktop click at (3600,700) + launch Calculator -> `\\.\DISPLAY9` rect `2671,201-3173,1072`; log `-> Tablet (shell click) moved`.
+- **Real taskbar launch**: VDD taskbar File Explorer icon click -> new maximized File Explorer on `\\.\DISPLAY9` rect `1909,-11-3851,1139`; log `new window 'This PC - File Explorer' ... -> Tablet (shell click) moved`.
+- **Existing-window taskbar activation**: primary taskbar File Explorer icon click moved existing maximized File Explorer from DISPLAY9 to `\\.\DISPLAY1` rect `-9,-9-1929,1029` (`moved existing ... -> Laptop (taskbar/shell click)`), then VDD taskbar icon click moved it back to DISPLAY9 maximized (`-> Tablet (taskbar/shell click)`).
+- **Control Deck launches**: tablet Deck Explorer tile -> `open_folder` result ok, new File Explorer `Vishu - File Explorer` on Tablet; log `-> Tablet (tablet deck)`. Task Manager tile launched `Task Manager` but it is elevated; host logged `existing 'Task Manager' ... -> Tablet move failed (elevated window?)` and the window remained at its OS position on DISPLAY1 (Windows UIPI limitation, documented).
+- **Streaming/regression**: host stream continued 120 fps (119.8-120.2 sent, devFps 120.0, E2E 46-48 ms, drops 0, skip 0) with placement thread running; Display Lock/Power Sync/security unchanged.

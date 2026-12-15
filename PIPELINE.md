@@ -41,6 +41,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 ## Phase 5 — Input & Display Lock `[~]`
 - [x] Single-touch → PC mouse move/down/up (`SetCursorPos` + `SendInput`), cursor overlay from host stream (host polls at ~250 Hz; measured ~115 fps UI draws, 0% janky)
 - [x] Display Lock via ClipCursor to Laptop/Tablet/current monitor (host UI LAPTOP/TABLET buttons + tablet Deck/Hybrid/Island `display_lock`); global unlock hotkey `RegisterHotKey` default Ctrl+Alt+L, combo configurable via `HKCU\Software\Limitless\displayLockKey` (e.g. Ctrl+Alt+Shift+F9), 4 ms clip watchdog, persists across stream/mode/disconnect, release on hotkey/host exit/display removal (verified session 15)
+- [x] Per-display app/window placement (session 17): new Windows apps open on the screen they were launched from (screen 1 click or screen 2 tablet/VDD click/touch), Taskbar/Start activation moves an existing window to the clicked display (maximized preserved), Deck launches target tablet; polling only, no new hooks; elevated windows remain OS-placed (Windows UIPI)
 - [ ] Multi-touch/scroll/pen, auto-lock on game focus/window, configurable keybind UI, accuracy tests
 
 ## Phase 6 — Six Eyes `[~]`
