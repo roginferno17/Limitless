@@ -357,3 +357,9 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Second mode tab without reopening**: clicked `DISPLAY` tab -> `island mode -> 0`; screenshot showed streaming Display with Island still expanded; host stream resumed ~119.6 fps, 0 drops.
 - **Collapse on cursor leave**: moved cursor outside panel to screen `2200,800`; after 0.9 s screenshot showed Island fully collapsed (panel gone) and desktop/stream visible.
 - **Final state**: Secondary Display streaming ~120.5 fps, 0 drops; host running, updated APK installed on `dd5697a0`.
+
+### Session 28 per-display placement Start/overlay dismissal bug verification (2026-12-15)
+- **Reproduction (before fix)**: Brave maximized on Laptop (`-9,-9-1929,1029`, monitor `0,0-1920,1080`) foreground; click Windows/Start icon on Tablet taskbar `(2408,1170)` -> Start/Search overlay `Windows.UI.Core.CoreWindow` title `Search` (pid 12092, rect `2280,54-3480,1128`, Tablet monitor); click Start icon again to dismiss -> focus returned to Brave and host logged `app placement: moved existing 'AWS Cloud Lessons - Brave' pid=7060 -> Tablet (taskbar/shell click)`, moving Brave to `1909,-11-3851,1139` on Tablet.
+- **After fix**: same sequence (Brave foreground maximized Laptop -> Start click -> overlay fg -> Start click -> Brave fg) produced **0 placement log lines**; Brave stayed maximized Laptop at rect `-9,-9-1929,1029`, monitor `0,0-1920,1080`.
+- **Intended taskbar activation preserved**: with Limitless host foreground on Laptop, clicking the Brave taskbar icon on Tablet taskbar `(2948,1164)` logged `app placement: moved existing 'AWS Cloud Lessons - Brave' pid=7060 -> Tablet (taskbar/shell click)` and moved Brave to Tablet `1909,-11-3851,1139`; Brave was restored to maximized Laptop afterward.
+- **Streaming/final**: host running updated build, tablet Secondary Display streaming ~120 fps / 0 drops; Brave restored to maximized Laptop.

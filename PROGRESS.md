@@ -682,3 +682,25 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Clicked `DISPLAY` tab while Island remained open: `island mode -> 0`; screenshot showed streaming Display with Island still expanded; stream resumed ~119.6 fps, 0 drops.
 - Moved cursor out of the panel to screen `2200,800`: after 0.9 s screenshot confirmed Island collapsed normally.
 - Final state: tablet in Secondary Display streaming ~120.5 fps, 0 drops; APK rebuilt and installed on `dd5697a0`, host restarted with updated APK.
+
+## 2026-12-15 - Session 28 (Fix per-display placement moving previously foreground app after dismissing Start/overlay on tablet)
+
+### Request
+- Bug: Brave open on Laptop, pressing the Windows icon on the Tablet then pressing it again to dismiss the Start/window screen suddenly moved/opened Brave on the Tablet. Fix this and similar placement bugs.
+
+### Root cause
+- `routeExistingForeground()` treated any foreground change to an existing app within 2.5 s of a shell click as a taskbar activation and moved the app to the clicked display. Pressing the Windows/Start icon on the Tablet opens the Start/Search overlay (`Windows.UI.Core.CoreWindow`, title `Search`); pressing it again closes the overlay and restores focus to the app that was foreground before (Brave on Laptop). The placement thread saw `overlay -> Brave` + recent shell click on Tablet and moved Brave to the Tablet.
+- Same class of bug applies to Search, Task View/Alt-Tab, Action Center, tray flyouts and any overlay dismissal returning focus to the prior app, or focus leaving an overlay via a stale earlier shell click.
+
+### Fix
+- **Host (`windows/src/app/limitless.cpp`, `windowPlacementThread`)**:
+  - Added `isShellOverlayWindow(HWND)`: identifies transient shell overlays (Start/Search/Task View/Action Center/flyouts/Alt-Tab: `Windows.UI.Core.CoreWindow`, `XamlExplorerHostIslandWindow`, `MultitaskingViewFrame`, `TaskListThumbnailWnd`, `ForegroundStaging`, `TopLevelWindowForOverflowXamlIsland`, `Shell_InputSwitchTopLevelWindow`, `ApplicationManager_ImmersiveShellWindow`, plus shell host processes StartMenuExperienceHost/SearchHost/ShellHost/ShellExperienceHost/TextInputHost), explicitly excluding desktop (`Progman`/`WorkerW`) and taskbars (`Shell_TrayWnd`/`Shell_SecondaryTrayWnd`).
+  - Placement thread now tracks `lastFg`, `lastNonOverlayFg` (last committed foreground that is not a shell overlay) and `overlaySinceNs` (when the current overlay became foreground). On a foreground change from an overlay to an existing routable app: suppress `routeExistingForeground()` if the target is the same app that was foreground before the overlay (`fg == lastNonOverlayFg`, i.e. return-to-prior-app), or if the recent shell click predates the overlay becoming foreground (stale-click guard, e.g. Alt-Tab out of Start). State updates are deferred while waiting for iconic windows to restore so minimized taskbar activation still routes.
+  - Genuine taskbar app activation (non-overlay foreground or different app selected from taskbar/Start with a fresh click) still calls `routeExistingForeground()` and moves the existing window as before.
+- **Docs**: updated `ARCHITECTURE.md` section 6 per-display placement, `PIPELINE.md` Phase 5, `BENCHMARKS.md`.
+
+### Verified
+- **Reproduced before fix**: Brave foreground maximized Laptop -> Start icon click on Tablet taskbar -> foreground `Windows.UI.Core.CoreWindow` title `Search` -> Start icon click again -> host logged `moved existing 'AWS Cloud Lessons - Brave' -> Tablet (taskbar/shell click)` and moved Brave to Tablet.
+- **After fix**: same sequence produced **no placement move**; Brave stayed maximized on Laptop (`-9,-9-1929,1029`, monitor `0,0-1920,1080`) after overlay dismissal.
+- **Intended behavior intact**: with Limitless host foreground, clicking Brave's taskbar icon on the Tablet moved existing Brave to Tablet (`1909,-11-3851,1139`, log `moved existing ... -> Tablet (taskbar/shell click)`); Brave was then restored to maximized Laptop.
+- **Final state**: host rebuilt/restarted with fix, tablet streaming Secondary Display ~120 fps / 0 drops; Brave restored to maximized Laptop.

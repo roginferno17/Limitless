@@ -1052,6 +1052,31 @@ static bool isShellClickPoint(POINT pt) {
     return isShellRootWindow(root ? root : h);
 }
 
+// Transient shell surfaces (Start/Search/Task View/Action Center/flyouts/Alt-Tab) that sit over the
+// desktop and can hand focus back to the previously active app when dismissed. Unlike the desktop
+// (Progman/WorkerW) and taskbars, a foreground change out of one of these overlays is not a taskbar
+// app activation signal.
+static bool isShellOverlayWindow(HWND h) {
+    if (!h || !IsWindow(h)) return false;
+    std::wstring cls = windowClassName(h);
+    if (cls == L"Progman" || cls == L"WorkerW" || cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd") return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    std::wstring exe = processBaseName(pid);
+    if (exe == L"startmenuexperiencehost.exe" || exe == L"searchhost.exe" || exe == L"shellhost.exe" ||
+        exe == L"shellexperiencehost.exe" || exe == L"textinputhost.exe") return true;
+    static const wchar_t* overlayClasses[] = {
+        L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow",
+        L"MultitaskingViewFrame", L"TaskListThumbnailWnd", L"ForegroundStaging",
+        L"TopLevelWindowForOverflowXamlIsland", L"Shell_InputSwitchTopLevelWindow",
+        L"ApplicationManager_ImmersiveShellWindow"
+    };
+    for (auto* c : overlayClasses) {
+        if (cls == c) return true;
+    }
+    return false;
+}
+
 static void recordLaunchClick(POINT pt) {
     // Store payload before the timestamp so a reader seeing a fresh timestamp sees the same event.
     g_lastClick.x.store(pt.x);
@@ -1305,6 +1330,8 @@ static void windowPlacementThread() {
     }, (LPARAM)&seen);
     std::unordered_map<HWND, PendingPlacement> pending;
     HWND lastFg = GetForegroundWindow();
+    HWND lastNonOverlayFg = (lastFg && !isShellOverlayWindow(lastFg)) ? lastFg : nullptr;
+    uint64_t overlaySinceNs = (lastFg && isShellOverlayWindow(lastFg)) ? nowNs() : 0;
     while (g_app.running.load()) {
         std::vector<HWND> handles;
         handles.reserve(256);
@@ -1322,12 +1349,33 @@ static void windowPlacementThread() {
         }
         HWND fg = GetForegroundWindow();
         if (fg && fg != lastFg) {
+            bool prevOverlay = isShellOverlayWindow(lastFg);
+            bool curOverlay = isShellOverlayWindow(fg);
             bool retry = false;
             if (seen.find(fg) != seen.end() && !newThisPoll.count(fg)) {
-                if (IsIconic(fg)) retry = true; // taskbar activation may still be restoring it
-                else routeExistingForeground(fg, pending);
+                if (IsIconic(fg)) {
+                    retry = true; // taskbar activation may still be restoring it
+                } else {
+                    // Dismissing a transient shell overlay (e.g. pressing the Windows/Start icon
+                    // twice to open then close Start/Search) restores focus to the app that was
+                    // already foreground before the overlay. That is not a taskbar activation of
+                    // that app, so never move it. Also ignore focus leaving an overlay without a
+                    // fresh click (e.g. Alt-Tab out of Start) using an older shell click.
+                    uint64_t clickT = g_lastClick.ns.load();
+                    bool returnedToPriorApp = prevOverlay && fg == lastNonOverlayFg;
+                    bool staleClickOutOfOverlay = prevOverlay && overlaySinceNs != 0 && (!clickT || clickT < overlaySinceNs);
+                    if (!returnedToPriorApp && !staleClickOutOfOverlay) routeExistingForeground(fg, pending);
+                }
             }
-            if (!retry) lastFg = fg;
+            if (!retry) {
+                lastFg = fg;
+                if (curOverlay) {
+                    if (!prevOverlay || overlaySinceNs == 0) overlaySinceNs = nowNs();
+                } else {
+                    overlaySinceNs = 0;
+                    lastNonOverlayFg = fg;
+                }
+            }
         }
         std::unordered_set<HWND> current;
         current.reserve(handles.size() * 2 + 16);

@@ -132,8 +132,14 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   otherwise the foreground app/shell monitor for keyboard launches (background popups while Limitless is focused are
   left alone). Placement keeps the window fully inside the target work area, centers/clamps as needed, reinforces for
   ~0.8 s with a drag guard, and moves an existing window activated from another monitor's taskbar/Start to that display
-  (maximized state preserved via `SetWindowPlacement`). Windows open before host start are untouched; elevated
-  windows cannot be moved by the non-elevated host (Windows UIPI) and stay under OS placement (logged as failed).
+  (maximized state preserved via `SetWindowPlacement`). **Shell-overlay guard**: transient shell surfaces (Start/Search
+  `Windows.UI.Core.CoreWindow`, Task View/Alt-Tab, Action Center/flyouts, ShellExperienceHost etc. — excluding desktop
+  and taskbars) are tracked as overlays; when one is dismissed and focus returns to the same app that was foreground
+  before the overlay (e.g. pressing the Windows/Start icon twice on the tablet), or focus leaves an overlay without a
+  fresh click (stale-click guard), that foreground restore is never treated as a taskbar activation and the app is not
+  moved. Genuine clicks on another display's taskbar app button still route the existing window. Windows open before
+  host start are untouched; elevated windows cannot be moved by the non-elevated host (Windows UIPI) and stay under OS
+  placement (logged as failed).
 
 ## 7. Input, cursor, Island
 
