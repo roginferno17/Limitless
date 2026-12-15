@@ -82,3 +82,30 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Return to Display resumes streaming (~117 fps, 0 drops).
 - Host window captured cleanly with Geist fonts, sparkline, 120 fps target and all metrics; DWM dark caption.
 - Note: a pending **Windows Security** driver-install dialog ("MikeTheTech Display adapters", SignPath Foundation) from the earlier VDD attempt remains on the desktop; needs the user's Install / Don't Install click (approved VDD, SignPath-signed).
+
+
+## 2026-12-15 — Session 4 (performance optimization pass + v1.1 credit limiter)
+
+### Host (`Limitless.exe`)
+- **Zero-copy capture**: `Capture::grab()` no longer copies the 8.3 MB staging texture into a `bgra` buffer; the AVX2 converter reads directly from the mapped staging texture (`srcPitch` aware). On Desktop Duplication `WAIT_TIMEOUT` the previous frame stays in staging and is re-mapped (no Acquire/CopyResource) so forced IDR / bitrate changes still encode real pixels. Removed two 8.3 MB frame buffers.
+- **AVX2 BGRA->NV12** in new `windows/src/app/nv12conv.cpp` (compiled `/arch:AVX2`): vectorized BT.601 limited-range Y (8 px/iter) and 2x2-averaged UV (4 chroma samples/iter), 4 bands (3 pool workers + caller), scalar fallbacks for tiled/odd geometry. conv 1.9 -> 1.28 ms wall with much lower CPU time.
+- **Pacing**: replaced the Sleep(0)/YieldProcessor busy-wait with a high-resolution waitable timer (`CreateWaitableTimerExW` + `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, wait to deadline - 50 us, fallback to old loop).
+- **Encoder**: Annex-B parse only on possible keyframes (`forceIdr || frameIdx==0 || pictureType IDR/I`) via `NV_ENC_LOCK_BITSTREAM::pictureType`. Bitrate presets now call `nvEncReconfigureEncoder` (full `reInitEncodeParams` filled, 1 ms, no stall) with full session re-init as fallback; verified 60->120 Mbps switch while streaming with no frame-rate dip.
+- **Credit limiter v1.1**: `VStats` extended with `u32 renderedSeq` (44 bytes), device sends ~100 Hz; host parses at payload+40, resets baseline on new session/`RequestIdr`, caps outstanding frames at 6 (env `LIMITLESS_CREDIT` override for tuning), waits up to 4 ms for a credit before skipping the capture/encode slot. `inFlight` telemetry now reflects real outstanding frames.
+- **Misc**: cursor packets sent only on change (removed unconditional 60 Hz), host UI repaint skipped while minimized, stats log gains `mbps`, `inflight`, `skip`; bitrate reconfigure logged to launch log.
+
+### Android
+- **VStats v1.1**: `StreamStats.renderedSeq` (reset -1), set in `VideoDecoder` on `releaseOutputBuffer(true)`; `ControlChannel.sendVStats()` 44 bytes, direct synchronized socket write from stats loop (~100 Hz, THREAD_PRIORITY_DISPLAY), fps/bitrate windows still 250 ms.
+- **CursorView**: cached HUD string (recomputed <= 2x/s), cursor motion now invalidates only the union of old/new cursor rects (~70x60 px) instead of the full 2560x1600 overlay at 60 Hz; HUD rect invalidated only when text/width changes; onDraw skips HUD when the clip doesn't overlap it.
+- **VideoDecoder / VideoServer**: compressed-frame buffer pool (8 buffers >= 128 KB, released after copy into MediaCodec input buffer), `frameMap` holds only `captureUs`, pending/frame buffers recycled on drop/stall/reset/stop.
+
+### Measured results (see BENCHMARKS §3.1)
+- Host CPU 153.5% -> **77.8%** of one core (180 s soak avg); working set 228.7 -> 216.6 MB; pipeline ~**6.1 ms/frame** (grab 1.05 + conv 1.28 + enc 3.77).
+- Tablet app CPU 90.3% -> **56.6-58.6%**.
+- 3-minute soak: sent avg **119.75 fps**, tablet presented avg **119.78 fps**, **0 drops**, 30 credit skips (0.17/s), E2E min 12.6 / **p50 19.5 / p95 31.8 / max 36.6 ms** (no more 70-100 ms spikes).
+- Mode switch Display -> Six Eyes -> Control Deck -> Display after soak: resumed 119.9-120.0 fps, 0 drops, E2E 16-19 ms; Screenshot PNG `Limitless_20261215_054724.png` created.
+- Bitrate switch while streaming via host UI: reconfigure ok 1 ms, stream uninterrupted.
+
+### Notes / next
+- Credit cap 6 includes feedback lag; cap 5 reduced avg fps to ~118.5 (skips), cap 6 hits ~119.8-120 with p95 <= ~32 ms. Device pending cap 3 remains as blocking backpressure safety net.
+- Still open: 30-60 min soak + external glass-to-glass measurement, D3D11 zero-copy NVENC input, QSV, PresentMon, VDD install (Windows Security prompt still pending user click).

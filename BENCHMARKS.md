@@ -89,9 +89,10 @@ continuous soak still pending (Phase 1 remaining item).
    measured at decode-complete (clock-synced). Codec-internal counters confirm ~120.1 fps rendered.
 5. Decoder HandlerThread priority raised to `URGENT_DISPLAY` (2560×1600 went from ~90 fps to ~118–120 fps at 60 Mbps).
 6. Host pacing loop unsigned-underflow bug fixed; host waits 700 ms after last frame to drain final stats.
-7. **Open issue (next):** no host-side in-flight credit limiter yet. When the decoder is at/below source fps, frames
-   accumulate in socket/adb buffers and latency grows unbounded while drops stay 0. Fix: device reports
-   `renderedSeq`; host limits in-flight frames (~3) and skips *capture before encoding* when the device is behind.
+7. **Credit limiter (resolved in Session 4, v1.1):** no host-side in-flight limit existed, so frames could accumulate
+   in socket/adb buffers with latency growing unbounded while drops stayed 0. Device now reports `renderedSeq` in
+   `VStats` at ~100 Hz; host bounds outstanding frames (default 6, env `LIMITLESS_CREDIT` override) with a 4 ms
+   credit wait before skipping a capture slot. See ?3.1.
 
 ## 3. Phase 2 — mirroring prototype (Limitless.exe, primary display → 1920×1200 letterbox, HEVC CBR 60 Mbps, 120 fps)
 
@@ -114,7 +115,33 @@ CUDA upload + NVENC HEVC ULL P2 encode ≈ **3.9–4.0 ms**, socket send ≈ **0
 
 Re-verified after the UI redesign and `stream.live` telemetry change (2026-12-15): host sent 116.3–120.0 fps, tablet ~119.8 fps presented, 0 drops, E2E 15–41 ms; live mode switching Display → Six Eyes → Control Deck → Hybrid → Display resumed streaming at ~117 fps, 0 drops; Control Deck Screenshot wrote `Pictures\Limitless\Limitless_20261215_045446.png`.
 
-Not yet measured: QSV encode path, PresentMon gaming FPS impact, cold/warm startup timings (Phase 4 targets).
+### 3.1 Optimization pass (2026-12-15, v1.1 credit limiter + host/Android hot-path tuning)
+
+Measured on the same setup (i7-12700H + RTX 4060 Laptop, Xiaomi Pad 5 `dd5697a0` on USB 2.0, 1920?1200@120 HEVC, 60 Mbps CBR target, desktop mirror content).
+
+| Metric | Before (Session 2/3) | After (Session 4) |
+|---|---|---|
+| Host grab (DXGI acquire + copy + map) | 2.0?2.5 ms | **1.05?1.08 ms** (zero-copy: converts directly from the mapped staging texture; 8.3 MB `bgra` memcpy + buffer removed; staging re-mapped on desktop WAIT_TIMEOUT) |
+| Host BGRA?NV12 convert | 1.5?1.9 ms scalar, 6 bands (7?12 ms single-thread) | **1.28 ms** AVX2 4 bands / 0.98 ms with 6 bands |
+| Host NVENC encode (CUDA upload + ULL P2 + lock) | 3.3?4.0 ms | 3.7?3.9 ms (Annex-B config parse now only on keyframes) |
+| Host per-frame pipeline sum | 8.3?8.5 ms (at the 8.33 ms budget edge) | **? 6.1 ms** (? 2.2 ms headroom) |
+| Host CPU (Limitless.exe, % of one core) | **153.5 %** (15 s sample) | **77.8 %** (180 s soak average; 64?96 % per-second range) |
+| Host working set | 228.7 MB | 216.6 MB (two 8.3 MB frame buffers removed) |
+| Host pacing | spin/yield busy-wait to deadline | high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, ? 50 ?s spin) |
+| Tablet app CPU (`dev.limitless.app`) | 90.3 % (top) | **56.6?58.6 %** (top) |
+| Bitrate preset switch while streaming | full NVENC session re-init (stream stall ~0.3?0.5 s) | **seamless `NvEncReconfigureEncoder`** (1 ms, IDR forced, no stall) |
+
+**Credit limiter v1.1 + 3-minute continuous soak (180 samples):**
+- Device `VStats` 44 bytes at ~100 Hz (direct write from stats thread; fps/bitrate windows still 250 ms); `renderedSeq` updated at `releaseOutputBuffer(true)`.
+- Host caps outstanding frames (sent after last `renderedSeq`) at 6 including feedback lag; when at cap it waits ? 4 ms for a credit, otherwise skips that slot before capture/encode. Reset on `RequestIdr`/new session.
+- **Host sent fps**: avg 119.75, min 104.3 (one transient second at t=89.7, 0 skips, likely OS scheduling), max 120.2; steady samples 118?120.
+- **Tablet presented fps (`VStats`)**: avg 119.78.
+- **Dropped frames**: 0. **Credit skips**: 30 over 180 s (? 0.17/s).
+- **E2E latency (clock-synced decode-complete EMA)**: min 12.6, **p50 19.5 ms, p95 31.8 ms, max 36.6 ms** (previously 14?33 ms typical with 70?100 ms spikes on resume/backlog).
+- Mode switching after soaking (Display ? Six Eyes ? Control Deck ? Display): resumed at 119.9?120.0 fps, 0 drops, E2E 16?19 ms; Control Deck Screenshot wrote `Limitless_20261215_054724.png`.
+- Other host changes: cursor packets only sent on change (was unconditional 60 Hz), host UI repaint skipped while minimized, host UI window dark-caption/timer unchanged.
+- Android changes: CursorView caches the HUD string and invalidates only the union of old/new cursor rects (? 70?60 px instead of full 2560?1600 at 60 Hz) and the HUD rect on change; `VideoServer` pools compressed-frame buffers (8-buffer pool, 128 KB min) and `VideoDecoder` keeps only `captureUs` per seq and recycles buffers right after queueing into MediaCodec (no per-frame ByteArray/Frame retention / GC churn).
+- Not yet measured / still open: full D3D11 zero-copy NVENC input (this pass keeps CPU AVX2 conversion + CUDA upload), QSV encode path, PresentMon gaming FPS impact, cold/warm startup timings, 30?60 min soak + external glass-to-glass latency.
 
 ## 4. Phase 3 — extended display (to fill; VDD install pending)
 ## 5. Phase 4 — startup timings (to fill)

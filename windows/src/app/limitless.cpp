@@ -89,6 +89,8 @@ struct AppState {
     std::atomic<int64_t> clockOffsetUs{0};
     std::atomic<uint32_t> idrRequests{0};
     std::atomic<bool> forceIdr{false};
+    std::atomic<int64_t> renderedSeq{-1}; // last frame seq released to SurfaceFlinger (VStats v1.1)
+    std::atomic<uint32_t> creditSkips{0};
     // island
     std::atomic<bool> islandExpanded{false};
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
@@ -635,9 +637,14 @@ static void controlReaderThread() {
             g_app.devDecodeAvgUs.store(getU32(payload.data() + 20));
             g_app.devE2eAvgUs.store(getU32(payload.data() + 24));
             g_app.devFpsX100.store(getU32(payload.data() + 28));
+            if (len >= 44) {
+                uint32_t rs = getU32(payload.data() + 40);
+                g_app.renderedSeq.store(rs == 0xFFFFFFFFu ? -1 : (int64_t)rs);
+            }
         } else if (type == 104) {
             g_app.idrRequests.fetch_add(1);
             g_app.forceIdr.store(true);
+            g_app.renderedSeq.store(-1); // device dropped frames / awaits key: reset credit baseline
         } else if (type == 105 && len >= 10) {
             uint8_t state = payload[0];
             int x = (int16_t)getU16(payload.data() + 2);
@@ -692,8 +699,8 @@ struct Capture {
     ComPtr<ID3D11Texture2D> staging;
     int w = 0, h = 0;
     RECT rect{};
-    std::vector<uint8_t> bgra;
-    std::vector<uint8_t> last;
+    const uint8_t* mapped = nullptr;
+    int mappedPitch = 0;
     bool hasFrame = false;
 
     bool init() {
@@ -729,174 +736,53 @@ struct Capture {
         sd.Usage = D3D11_USAGE_STAGING;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) return false;
-        bgra.resize((size_t)w * h * 4);
+        mapped = nullptr;
+        mappedPitch = 0;
         hasFrame = false;
         return true;
     }
 
-    /** Non-blocking grab: returns true if a new desktop frame was copied into `bgra`. */
-    bool grab() {
+    /** Maps the staging texture for zero-copy conversion. `fresh` is true when a new desktop frame was copied.
+     *  On WAIT_TIMEOUT the previous frame stays in staging and is re-mapped as-is (re-encode without CopyResource). */
+    bool grab(bool& fresh) {
+        fresh = false;
         if (!dupl) return false;
+        if (mapped) { ctx->Unmap(staging.Get(), 0); mapped = nullptr; }
         DXGI_OUTDUPL_FRAME_INFO fi{};
         ComPtr<IDXGIResource> res;
         HRESULT hr = dupl->AcquireNextFrame(0, &fi, &res);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
-        if (FAILED(hr)) {
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            if (!hasFrame) return false;
+        } else if (FAILED(hr)) {
             if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) init();
             return false;
-        }
-        ComPtr<ID3D11Texture2D> tex;
-        if (SUCCEEDED(res.As(&tex))) {
-            ctx->CopyResource(staging.Get(), tex.Get());
-        }
-        dupl->ReleaseFrame();
-        D3D11_MAPPED_SUBRESOURCE map{};
-        if (SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
-            for (int y = 0; y < h; y++) memcpy(bgra.data() + (size_t)y * w * 4, (const uint8_t*)map.pData + (size_t)y * map.RowPitch, (size_t)w * 4);
-            ctx->Unmap(staging.Get(), 0);
-            hasFrame = true;
-            return true;
-        }
-        return false;
-    }
-};
-
-// ============================================================================ NV12 conversion (multithreaded)
-class BandPool {
-    std::mutex mu;
-    std::condition_variable cvStart, cvDone;
-    int gen = 0;
-    int remaining = 0;
-    bool quit = false;
-    std::function<void(int)> job;
-    std::vector<std::thread> threads;
-public:
-    explicit BandPool(int workers) {
-        for (int i = 0; i < workers; i++) {
-            threads.emplace_back([this, i]() {
-                int seen = 0;
-                for (;;) {
-                    std::function<void(int)> j;
-                    {
-                        std::unique_lock<std::mutex> lk(mu);
-                        cvStart.wait(lk, [&] { return quit || gen != seen; });
-                        if (quit) return;
-                        seen = gen;
-                        j = job;
-                    }
-                    j(i + 1);
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        if (--remaining == 0) cvDone.notify_one();
-                    }
-                }
-            });
-        }
-    }
-    void run(const std::function<void(int)>& j, int totalBands) {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            job = j;
-            remaining = totalBands - 1;
-            gen++;
-        }
-        cvStart.notify_all();
-        j(0);
-        std::unique_lock<std::mutex> lk(mu);
-        cvDone.wait(lk, [&] { return remaining == 0; });
-    }
-    ~BandPool() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            quit = true;
-        }
-        cvStart.notify_all();
-        for (auto& th : threads) th.join();
-    }
-};
-static BandPool g_convPool(5); // 6 bands total (5 workers + calling thread)
-
-static void convertBgraToNv12(const uint8_t* bgra, int sw, int sh, uint8_t* nv12, int dw, int dh, int activeH, int barTop) {
-    uint8_t* Y = nv12;
-    uint8_t* UV = nv12 + (size_t)dw * dh;
-    for (int y = 0; y < barTop && y < dh; y++) memset(Y + (size_t)y * dw, 16, dw);
-    for (int y = barTop + activeH; y < dh; y++) memset(Y + (size_t)y * dw, 16, dw);
-    for (int uy = 0; uy < dh / 2; uy++) {
-        int y0 = uy * 2;
-        if (y0 < barTop || y0 >= barTop + activeH) memset(UV + (size_t)uy * dw, 128, dw);
-    }
-    const bool fast = (sw == dw && activeH == sh);
-    const float fy = (float)sh / (float)(activeH > 0 ? activeH : 1);
-    std::vector<int> xmap;
-    if (!fast) {
-        xmap.resize(dw);
-        for (int x = 0; x < dw; x++) {
-            int sx = (int)((float)x * sw / dw);
-            if (sx >= sw) sx = sw - 1;
-            xmap[x] = sx * 4;
-        }
-    }
-    const int BANDS = 6;
-    auto bandJob = [&](int band) {
-        int yStart = (activeH * band / BANDS) & ~1;
-        int yEnd = (band == BANDS - 1) ? (activeH & ~1) : ((activeH * (band + 1) / BANDS) & ~1);
-        if (fast) {
-            for (int y = yStart; y < yEnd; y += 2) {
-                int dy = barTop + y;
-                int sy1 = (y + 1 < sh) ? y + 1 : y;
-                const uint8_t* r0 = bgra + (size_t)y * sw * 4;
-                const uint8_t* r1 = bgra + (size_t)sy1 * sw * 4;
-                uint8_t* yRow0 = Y + (size_t)dy * dw;
-                uint8_t* yRow1 = (dy + 1 < dh) ? Y + (size_t)(dy + 1) * dw : nullptr;
-                const uint8_t* p = r0;
-                for (int x = 0; x < dw; x++, p += 4) yRow0[x] = (uint8_t)(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
-                if (yRow1) {
-                    p = r1;
-                    for (int x = 0; x < dw; x++, p += 4) yRow1[x] = (uint8_t)(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
-                }
-                uint8_t* uvRow = UV + (size_t)(dy / 2) * dw;
-                for (int x = 0; x < dw; x += 2) {
-                    const uint8_t* a = r0 + x * 4;
-                    const uint8_t* b = r1 + x * 4;
-                    int B = (a[0] + b[0] + a[4] + b[4]) >> 2;
-                    int G = (a[1] + b[1] + a[5] + b[5]) >> 2;
-                    int R = (a[2] + b[2] + a[6] + b[6]) >> 2;
-                    uvRow[x] = (uint8_t)(((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128);
-                    uvRow[x + 1] = (uint8_t)(((112 * R - 94 * G - 18 * B + 128) >> 8) + 128);
-                }
-            }
         } else {
-            for (int y = yStart; y < yEnd; y++) {
-                int dy = barTop + y;
-                int sy = (int)(y * fy);
-                if (sy >= sh) sy = sh - 1;
-                const uint8_t* srcRow = bgra + (size_t)sy * sw * 4;
-                uint8_t* yRow = Y + (size_t)dy * dw;
-                for (int x = 0; x < dw; x++) {
-                    const uint8_t* p = srcRow + xmap[x];
-                    yRow[x] = (uint8_t)(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
-                }
-                if ((y & 1) == 0 && (sy + 1) < sh) {
-                    const uint8_t* r1 = bgra + (size_t)(sy + 1) * sw * 4;
-                    uint8_t* uvRow = UV + (size_t)(dy / 2) * dw;
-                    for (int x = 0; x < dw; x += 2) {
-                        int xi = (x + 1 < dw) ? x + 1 : x;
-                        const uint8_t* p0 = srcRow + xmap[x];
-                        const uint8_t* p1 = r1 + xmap[x];
-                        const uint8_t* p2 = srcRow + xmap[xi];
-                        const uint8_t* p3 = r1 + xmap[xi];
-                        int B = (p0[0] + p1[0] + p2[0] + p3[0]) >> 2;
-                        int G = (p0[1] + p1[1] + p2[1] + p3[1]) >> 2;
-                        int R = (p0[2] + p1[2] + p2[2] + p3[2]) >> 2;
-                        uvRow[x] = (uint8_t)(((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128);
-                        uvRow[x + 1] = (uint8_t)(((112 * R - 94 * G - 18 * B + 128) >> 8) + 128);
-                    }
-                }
+            ComPtr<ID3D11Texture2D> tex;
+            if (SUCCEEDED(res.As(&tex))) {
+                ctx->CopyResource(staging.Get(), tex.Get());
+                fresh = true;
+                hasFrame = true;
             }
+            dupl->ReleaseFrame();
+            if (!fresh) return false;
         }
-    };
-    g_convPool.run(bandJob, BANDS);
-}
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
+        mapped = (const uint8_t*)map.pData;
+        mappedPitch = (int)map.RowPitch;
+        return true;
+    }
+
+    void unmap() {
+        if (mapped) {
+            ctx->Unmap(staging.Get(), 0);
+            mapped = nullptr;
+        }
+    }
+};
+
+// NV12 conversion lives in nv12conv.cpp (AVX2 fast path, compiled with /arch:AVX2).
+void convertBgraToNv12(const uint8_t* bgra, int srcPitch, int sw, int sh, uint8_t* nv12, int dw, int dh, int activeH, int barTop);
 
 // ============================================================================ NVENC (CUDA input via nvcuda.dll, proven in Phase 1)
 typedef int CUresult;
@@ -978,6 +864,7 @@ struct Encoder {
     void* session = nullptr;
     NV_ENC_REGISTERED_PTR registered = nullptr;
     NV_ENC_OUTPUT_PTR bitstream = nullptr;
+    NV_ENC_CONFIG baseCfg{};
     int w = 0, h = 0, fps = 120;
     uint32_t bitrate = 0;
     uint32_t frameIdx = 0;
@@ -1031,6 +918,7 @@ struct Encoder {
         hc.outputAUD = 0;
         hc.idrPeriod = 240;
         hc.enableIntraRefresh = 0;
+        baseCfg = cfg;
         NV_ENC_INITIALIZE_PARAMS ip{};
         ip.version = NV_ENC_INITIALIZE_PARAMS_VER;
         ip.encodeGUID = codecGuid;
@@ -1109,10 +997,57 @@ struct Encoder {
             return false;
         }
         out.assign((const uint8_t*)lb.bitstreamBufferPtr, (const uint8_t*)lb.bitstreamBufferPtr + lb.bitstreamSizeInBytes);
-        nal = parseAnnexBHevc(out.data(), out.size());
+        bool maybeKey = forceIdr || frameIdx == 0 || lb.pictureType == NV_ENC_PIC_TYPE_IDR || lb.pictureType == NV_ENC_PIC_TYPE_I;
+        if (maybeKey) {
+            nal = parseAnnexBHevc(out.data(), out.size());
+        } else {
+            nal.key = false;
+            nal.config.clear();
+        }
         api->nvEncUnlockBitstream(session, bitstream);
         api->nvEncUnmapInputResource(session, mapIn.mappedResource);
         frameIdx++;
+        return true;
+    }
+
+    /** Seamless CBR bitrate change without tearing down the CUDA/NVENC session (used by preset buttons). */
+    bool reconfigureBitrate(double mbps) {
+        if (!api || !session) return false;
+        uint32_t newBr = (uint32_t)(mbps * 1000000.0);
+        NV_ENC_CONFIG cfg = baseCfg;
+        uint32_t vbvBytes = newBr / (uint32_t)fps;
+        if (vbvBytes < 16384) vbvBytes = 16384;
+        cfg.frameIntervalP = 1;
+        cfg.gopLength = 240;
+        cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        cfg.rcParams.averageBitRate = newBr;
+        cfg.rcParams.maxBitRate = newBr;
+        cfg.rcParams.vbvBufferSize = vbvBytes;
+        cfg.rcParams.vbvInitialDelay = vbvBytes;
+        NV_ENC_RECONFIGURE_PARAMS rp{};
+        rp.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        rp.reInitEncodeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        rp.reInitEncodeParams.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
+        rp.reInitEncodeParams.presetGUID = NV_ENC_PRESET_P2_GUID;
+        rp.reInitEncodeParams.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        rp.reInitEncodeParams.encodeWidth = (uint32_t)w;
+        rp.reInitEncodeParams.encodeHeight = (uint32_t)h;
+        rp.reInitEncodeParams.darWidth = (uint32_t)w;
+        rp.reInitEncodeParams.darHeight = (uint32_t)h;
+        rp.reInitEncodeParams.frameRateNum = (uint32_t)fps;
+        rp.reInitEncodeParams.frameRateDen = 1;
+        rp.reInitEncodeParams.enableEncodeAsync = 0;
+        rp.reInitEncodeParams.enablePTD = 1;
+        rp.reInitEncodeParams.maxEncodeWidth = (uint32_t)w;
+        rp.reInitEncodeParams.maxEncodeHeight = (uint32_t)h;
+        rp.reInitEncodeParams.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+        rp.reInitEncodeParams.encodeConfig = &cfg;
+        rp.forceIDR = 0;
+        rp.resetEncoder = 0;
+        NVENCSTATUS rst = api->nvEncReconfigureEncoder(session, &rp);
+        if (rst != NV_ENC_SUCCESS) { llog("reconfig nvenc status=" + std::to_string((int)rst)); return false; }
+        bitrate = newBr;
+        baseCfg = cfg;
         return true;
     }
 
@@ -1150,7 +1085,7 @@ static void cursorSenderThread() {
                         if (sx >= l && sx <= r && sy >= t && sy <= b) visible = false;
                     }
                 }
-                if (sx != g_lastCursor[0] || sy != g_lastCursor[1] || (int)visible != g_lastCursor[2] || true) {
+                if (sx != g_lastCursor[0] || sy != g_lastCursor[1] || (int)visible != g_lastCursor[2]) {
                     uint8_t p[8] = {};
                     putU16(p, (uint16_t)(int16_t)sx);
                     putU16(p + 2, (uint16_t)(int16_t)sy);
@@ -1208,50 +1143,118 @@ static void streamWorkerThread() {
     uint64_t bytes = 0, lastSecond = nowUs();
     uint32_t sentFrames = 0;
     uint32_t capInSec = 0, encInSec = 0, sendInSec = 0;
+    uint32_t skipsInSec = 0;
     bool resetStats = true;
+    int64_t kCreditCap = 6; // max frames sent but not yet rendered on the tablet (env LIMITLESS_CREDIT overrides for tuning)
+    {
+        wchar_t cb[16];
+        if (GetEnvironmentVariableW(L"LIMITLESS_CREDIT", cb, 16) > 0) {
+            int v = _wtoi(cb);
+            if (v >= 1 && v <= 16) kCreditCap = v;
+        }
+    }
+    g_app.renderedSeq.store(-1);
+    g_app.creditSkips.store(0);
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    HANDLE hPace = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    auto paceWait = [&]() {
+        int64_t rem = (int64_t)nextDeadline - (int64_t)nowUs();
+        if (rem <= 0) return;
+        if (hPace) {
+            int64_t waitUs = rem - 50;
+            if (waitUs > 0) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(LONGLONG)(waitUs * 10);
+                if (SetWaitableTimer(hPace, &due, 0, nullptr, nullptr, FALSE)) {
+                    WaitForSingleObject(hPace, 120);
+                }
+            }
+            while ((int64_t)nextDeadline - (int64_t)nowUs() > 0) YieldProcessor();
+        } else {
+            while (true) {
+                int64_t r2 = (int64_t)nextDeadline - (int64_t)nowUs();
+                if (r2 <= 0) break;
+                if (r2 > 1800) Sleep((DWORD)((r2 - 900) / 1000));
+                else if (r2 > 250) Sleep(0);
+                else YieldProcessor();
+            }
+        }
+    };
 
     while (!g_app.stopWorker.load() && g_app.running.load()) {
         uint64_t now = nowUs();
         if (now < nextDeadline) {
-            while (true) {
-                int64_t rem = (int64_t)nextDeadline - (int64_t)nowUs();
-                if (rem <= 0) break;
-                if (rem > 1800) Sleep((DWORD)((rem - 900) / 1000));
-                else if (rem > 250) Sleep(0);
-                else YieldProcessor();
-            }
+            paceWait();
+            now = nowUs();
         } else if (now > nextDeadline + frameDurUs * 2) {
             nextDeadline = now;
+        } else {
+            now = nowUs();
         }
-        now = nowUs();
 
-        // bitrate change -> restart encoder session
+        // bitrate change -> seamless NVENC reconfigure (fallback: full session restart)
         int wantBitrate = g_app.bitrateMbps.load();
         if (wantBitrate != curBitrate) {
-            enc.shutdown();
-            curBitrate = wantBitrate;
-            if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)curBitrate)) {
-                setStatus("NVENC re-init failed", enc.err);
-                break;
+            uint64_t rb0 = nowUs();
+            bool reconf = enc.reconfigureBitrate((double)wantBitrate);
+            uint64_t rb1 = nowUs();
+            llog("bitrate " + std::to_string(curBitrate) + "->" + std::to_string(wantBitrate) + (reconf ? " reconfigure ok " : " reconfigure FAIL, full reinit ") + std::to_string((rb1 - rb0) / 1000) + "ms");
+            if (!reconf) {
+                enc.shutdown();
+                if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)wantBitrate)) {
+                    setStatus("NVENC re-init failed", enc.err);
+                    break;
+                }
             }
+            curBitrate = wantBitrate;
             forceIdr = true;
         }
 
-        // grab latest desktop frame (single non-blocking acquire), reuse last if none
+        // credit limiter (v1.1): keep in-flight frames bounded. If the device is momentarily behind,
+        // wait up to 4 ms for a credit (smooth pacing, no dropped frame) before skipping this slot.
+        {
+            uint32_t nextSeq = seq.load();
+            int64_t r = g_app.renderedSeq.load();
+            int64_t outstanding = (r >= 0 && r < (int64_t)nextSeq) ? ((int64_t)nextSeq - 1 - r) : -1;
+            if (outstanding >= kCreditCap) {
+                uint64_t ws = nowUs();
+                while (outstanding >= kCreditCap && (int64_t)(nowUs() - ws) < 4000) {
+                    r = g_app.renderedSeq.load();
+                    outstanding = (r >= 0 && r < (int64_t)nextSeq) ? ((int64_t)nextSeq - 1 - r) : -1;
+                    if (outstanding < kCreditCap) break;
+                    Sleep(0);
+                }
+                if (outstanding >= kCreditCap) {
+                    skipsInSec++;
+                    g_app.creditSkips.fetch_add(1);
+                    g_app.inFlight.store((uint32_t)outstanding);
+                    nextDeadline += frameDurUs;
+                    continue;
+                }
+            }
+            now = nowUs();
+        }
+
+        // grab latest desktop frame (zero-copy: convert directly from the mapped staging texture)
         uint64_t tG0 = nowUs();
-        bool got = false;
-        if (cap.grab()) { got = true; capInSec++; }
-        uint64_t tG1 = nowUs();
-        if (!cap.hasFrame) {
+        bool fresh = false;
+        if (!cap.grab(fresh)) {
             // wait for first frame
             nextDeadline = now;
             Sleep(1);
             continue;
         }
+        uint64_t tG1 = nowUs();
+        bool got = fresh;
+        if (fresh) capInSec++;
 
         uint64_t captureUs = now;
         int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
-        convertBgraToNv12(cap.bgra.data(), cap.w, cap.h, nv12.data(), kStreamW, kStreamH, activeH, barTop);
+        convertBgraToNv12(cap.mapped, cap.mappedPitch, cap.w, cap.h, nv12.data(), kStreamW, kStreamH, activeH, barTop);
+        cap.unmap();
         uint64_t tC1 = nowUs();
         uint64_t submitUs = tC1;
         if (g_app.forceIdr.exchange(false)) forceIdr = true;
@@ -1303,7 +1306,12 @@ static void streamWorkerThread() {
         sentFrames++;
         sendInSec++;
         seq.fetch_add(1);
-        g_app.inFlight.store(seq.load() > g_app.devPresented.load() ? seq.load() - g_app.devPresented.load() : 0);
+        {
+            int64_t rr = g_app.renderedSeq.load();
+            uint32_t ns = seq.load();
+            if (rr >= 0 && rr < (int64_t)ns) g_app.inFlight.store((uint32_t)((int64_t)ns - 1 - rr));
+            else g_app.inFlight.store(0);
+        }
 
         // once-per-second host stats
         now = nowUs();
@@ -1321,10 +1329,13 @@ static void streamWorkerThread() {
                 strcat(lp, "limitless_host_stats.log");
                 lf = fopen(lp, "a");
                 if (lf) {
-                    fprintf(lf, "t=%.1f frames=%d grab=%.2fms conv=%.2fms enc=%.2fms send=%.2fms sentFps=%.1f devFps=%.1f e2e=%.1fms drops=%u\n",
+                    fprintf(lf, "t=%.1f frames=%d grab=%.2fms conv=%.2fms enc=%.2fms send=%.2fms sentFps=%.1f mbps=%.1f devFps=%.1f e2e=%.1fms drops=%u inflight=%u skip=%u\n",
                             now / 1e6, g_dbgFrames, g_dbgGrabUs / 1000.0 / g_dbgFrames, g_dbgConvUs / 1000.0 / g_dbgFrames,
                             g_dbgEncUs / 1000.0 / g_dbgFrames, g_dbgSendUs / 1000.0 / g_dbgFrames,
-                            g_app.sendFpsX100.load() / 100.0, g_app.devFpsX100.load() / 100.0, g_app.devE2eAvgUs.load() / 1000.0, g_app.devDropped.load());
+                            g_app.sendFpsX100.load() / 100.0, g_app.mbpsX100.load() / 100.0,
+                            g_app.devFpsX100.load() / 100.0, g_app.devE2eAvgUs.load() / 1000.0, g_app.devDropped.load(),
+                            g_app.inFlight.load(), skipsInSec);
+                    skipsInSec = 0;
                     fclose(lf);
                 }
                 g_dbgGrabUs = g_dbgConvUs = g_dbgEncUs = g_dbgSendUs = 0; g_dbgFrames = 0;
@@ -1333,6 +1344,8 @@ static void streamWorkerThread() {
         nextDeadline += frameDurUs;
         (void)caps; (void)encs; (void)sends; (void)sentFrames; (void)resetStats;
     }
+    cap.unmap();
+    if (hPace) CloseHandle(hPace);
     enc.shutdown();
     g_app.streaming.store(false);
     g_app.inFlight.store(0);
@@ -1557,6 +1570,8 @@ static bool startVideoStream() {
     }
     g_app.stopWorker.store(false);
     g_app.streaming.store(true);
+    g_app.renderedSeq.store(-1);
+    g_lastCursor = {-1, -1, 0};
     g_streamThread = std::thread(streamWorkerThread);
     return true;
 }
@@ -2127,7 +2142,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     putU64(ping, nowUs());
                     sendCtrl(1, ping, 8);
                 }
-                InvalidateRect(hwnd, nullptr, FALSE);
+                if (!IsIconic(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
             }
             (void)once;
             return 0;

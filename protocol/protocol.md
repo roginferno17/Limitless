@@ -46,7 +46,7 @@ Rules:
 - The device reader thread applies **blocking backpressure** when its pending queue is full (cap 3): the TCP window closes and the host's send blocks. The host must never send a P-frame that depends on a frame skipped on the device.
 - Static desktop: the host may pause frames and send a keepalive `VFrame` with `payloadSize = 0`.
 - Device -> host feedback (`VStats`, `RequestIdr`) travels on the control channel, never on the video socket.
-- **Planned v1.1:** extend `VStats` with `u32 renderedSeq` (presentationTimeUs/seq of the latest frame rendered). The host keeps in-flight frames <= 3 (credits) and skips new captures before encoding when the device is behind, bounding latency and eliminating socket-buffer backlog.
+- **Implemented v1.1 credit limiter:** `VStats` carries `u32 renderedSeq` (seq/`presentationTimeUs` of the latest frame released to SurfaceFlinger; `0xFFFFFFFF` = unknown) and is sent at ~100 Hz. The host treats `renderedSeq` as a credit return: outstanding = frames sent after `renderedSeq`; if outstanding >= 6 (feedback-lag included) the host waits up to 4 ms for a credit before skipping that frame slot *before* capture/encode. The device still applies blocking backpressure at pending cap 3 as a second line of defence. `RequestIdr` and new video sessions reset the credit baseline.
 
 ## 2. Control channel
 
@@ -73,7 +73,7 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 |---|---|---|
 | 101 | `Pong` | `u64 t0; u64 t1; u64 t2` |
 | 102 | `Hello` | `char model[32]; char android[16]; u16 width; u16 height; u16 refreshHz; u16 reserved; u32 features` (60 bytes) |
-| 103 | `VStats` | 40 bytes: `u32 decoded; u32 presented; u32 dropped; u32 lastSeq; u32 queueDepth; u32 decodeAvgUs; u32 e2eAvgUs; u32 presentedFpsX100; u64 deviceTimeUs` (sent every 250 ms). `decoded` = `presented` = output buffers handed to SurfaceFlinger via `releaseOutputBuffer(true)` (one counter, two names for compatibility); `e2eAvgUs` = EMA of (deviceNowUs + clockOffsetUs - captureUs) at decode-complete; `presentedFpsX100` = windowed output rate. **v1.1 adds `u32 renderedSeq` after deviceTimeUs.** |
+| 103 | `VStats` | **44 bytes (v1.1):** `u32 decoded; u32 presented; u32 dropped; u32 lastSeq; u32 queueDepth; u32 decodeAvgUs; u32 e2eAvgUs; u32 presentedFpsX100; u64 deviceTimeUs; u32 renderedSeq`. Sent at ~100 Hz (direct socket write, stats windows computed over 250 ms). `decoded` = `presented` = output buffers handed to SurfaceFlinger via `releaseOutputBuffer(true)`; `renderedSeq` = seq of the latest frame handed to SurfaceFlinger, `0xFFFFFFFF` while unknown; `e2eAvgUs` = EMA of (deviceNowUs + clockOffsetUs - captureUs) at decode-complete; `presentedFpsX100` = windowed output rate. |
 | 104 | `RequestIdr` | `u32 reason (1 = stall/queue overflow, 2 = codec error)` |
 | 105 | `IslandState` | `u8 state; u8 flags; u16 x; u16 y; u16 width; u16 height` |
 | 106 | `DeckExec` | `u32 reqId; u16 opLen; u16 argLen; char op[]; char argsJson[]` |

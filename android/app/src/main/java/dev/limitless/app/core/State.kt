@@ -8,6 +8,8 @@ class StreamStats {
     @Volatile var presented: Long = 0
     @Volatile var dropped: Long = 0
     @Volatile var lastSeq: Long = -1
+    /** Seq of the latest frame handed to SurfaceFlinger (VStats v1.1 credit feedback). */
+    @Volatile var renderedSeq: Long = -1
     @Volatile var queueDepth: Int = 0
     @Volatile var decodeAvgUs: Long = 0
     @Volatile var e2eAvgUs: Long = 0
@@ -56,6 +58,7 @@ object AppState {
         s.presented = 0
         s.dropped = 0
         s.lastSeq = -1
+        s.renderedSeq = -1
         s.queueDepth = 0
         s.decodeAvgUs = 0
         s.e2eAvgUs = 0

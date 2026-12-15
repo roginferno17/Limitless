@@ -17,6 +17,8 @@ import java.util.ArrayDeque
  *
  * Backpressure: the video socket reader thread blocks when the pending queue is full, which closes
  * the TCP window and throttles the host instead of dropping compressed reference frames.
+ * Frame buffers are pooled by the video server and recycled as soon as they are copied into a
+ * MediaCodec input buffer (only captureUs is kept per seq), avoiding per-frame allocations/GC.
  */
 class VideoDecoder(
     private val surface: Surface,
@@ -30,7 +32,9 @@ class VideoDecoder(
         val width: Int,
         val height: Int,
         val codec: Int,
-        val data: ByteArray
+        val data: ByteArray,
+        val size: Int = data.size,
+        val recycle: ((ByteArray) -> Unit)? = null
     )
 
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
@@ -42,9 +46,16 @@ class VideoDecoder(
     private var configData: ByteArray? = null
     private var configDirty: Boolean = false
     private val pending = ArrayDeque<Frame>()
-    private val frameMap = HashMap<Long, Frame>()
-    private val queuedMap = HashMap<Long, Long>()
+    private val frameMap = HashMap<Long, Long>() // seq -> captureUs
+    private val queuedMap = HashMap<Long, Long>() // seq -> queue time (device us)
     @Volatile private var stopped = false
+
+    private fun releaseFrame(f: Frame) {
+        try {
+            f.recycle?.invoke(f.data)
+        } catch (_: Throwable) {
+        }
+    }
 
     private val callback = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
@@ -64,11 +75,13 @@ class VideoDecoder(
                 return
             }
             synchronized(lock) {
+                if (codec !== mc) return
                 // releaseOutputBuffer(index, true) hands the frame to SurfaceFlinger for presentation.
                 val nowDev = AppState.nowUs()
                 stats.decoded = stats.decoded + 1
                 stats.presented = stats.presented + 1
                 val seq = info.presentationTimeUs
+                stats.renderedSeq = seq
                 val q = queuedMap.remove(seq)
                 if (q != null) {
                     val d = nowDev - q
@@ -76,9 +89,9 @@ class VideoDecoder(
                         stats.decodeAvgUs = if (stats.decodeAvgUs == 0L) d else (stats.decodeAvgUs * 15 + d) / 16
                     }
                 }
-                val frame = frameMap.remove(seq)
-                if (frame != null && frame.captureUs > 0 && AppState.clockValid) {
-                    val lat = nowDev + AppState.clockOffsetUs - frame.captureUs
+                val captureUs = frameMap.remove(seq)
+                if (captureUs != null && captureUs > 0 && AppState.clockValid) {
+                    val lat = nowDev + AppState.clockOffsetUs - captureUs
                     if (lat in 0..2_000_000) {
                         stats.e2eAvgUs = if (stats.e2eAvgUs == 0L) lat else (stats.e2eAvgUs * 15 + lat) / 16
                     }
@@ -112,19 +125,26 @@ class VideoDecoder(
     /** Called from the video socket thread. Blocks (backpressure) when the decoder falls behind. */
     fun submit(frame: Frame) {
         synchronized(lock) {
-            if (stopped) return
+            if (stopped) {
+                releaseFrame(frame)
+                return
+            }
             stats.lastSeq = frame.seq
             if (codec == null) {
-                if (!initCodecLocked(frame)) return
+                if (!initCodecLocked(frame)) {
+                    releaseFrame(frame)
+                    return
+                }
             }
             if ((frame.flags and Proto.FLAG_CONFIG) != 0) {
-                configData = frame.data
+                configData = frame.data.copyOf(frame.size)
                 configDirty = true
-                stats.bytesInWindow += frame.data.size.toLong()
+                stats.bytesInWindow += frame.size.toLong()
+                releaseFrame(frame)
                 pumpLocked()
                 return
             }
-            stats.bytesInWindow += frame.data.size.toLong()
+            stats.bytesInWindow += frame.size.toLong()
             stats.lastCaptureUs = frame.captureUs
             var waitedMs = 0L
             while (pending.size >= QUEUE_CAP && !stopped && codec != null && waitedMs < 400) {
@@ -132,14 +152,18 @@ class VideoDecoder(
                 lock.wait(2)
                 waitedMs += (AppState.nowUs() - t0) / 1000
             }
-            if (stopped || codec == null) return
+            if (stopped || codec == null) {
+                releaseFrame(frame)
+                return
+            }
             if (pending.size >= QUEUE_CAP) {
                 // Real stall (> 400 ms without an input buffer): bounded recovery, request a fresh IDR.
                 Log.w(TAG, "decoder stall: pending=${pending.size} resets=${stats.resets + 1} seq=${frame.seq}")
                 stats.dropped = stats.dropped + pending.size + 1
-                pending.clear()
+                recyclePendingLocked()
                 failLocked()
                 stats.resets = stats.resets + 1
+                releaseFrame(frame)
                 onNeedIdr(1)
                 return
             }
@@ -228,6 +252,7 @@ class VideoDecoder(
             val f = pending.first()
             if (stats.awaitKey && (f.flags and Proto.FLAG_KEY) == 0) {
                 pending.removeFirst()
+                releaseFrame(f)
                 stats.dropped = stats.dropped + 1
                 continue
             }
@@ -242,22 +267,28 @@ class VideoDecoder(
                     return
                 }
                 buf.clear()
-                buf.put(f.data)
+                buf.put(f.data, 0, f.size)
                 val flags = if ((f.flags and Proto.FLAG_KEY) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 val now = AppState.nowUs()
                 if (stats.awaitKey) stats.awaitKey = false
-                frameMap[f.seq] = f
+                c.queueInputBuffer(idx, 0, f.size, f.seq, flags)
+                frameMap[f.seq] = f.captureUs
                 queuedMap[f.seq] = now
-                c.queueInputBuffer(idx, 0, f.data.size, f.seq, flags)
+                releaseFrame(f)
                 synchronized(lock) { lock.notifyAll() }
             } catch (t: Throwable) {
                 Log.w(TAG, "queue frame: $t")
+                releaseFrame(f)
                 codecFailedLocked()
             }
             break
         }
         stats.queueDepth = pending.size
         synchronized(lock) { lock.notifyAll() }
+    }
+
+    private fun recyclePendingLocked() {
+        while (pending.isNotEmpty()) releaseFrame(pending.removeFirst())
     }
 
     private fun codecFailedLocked() {
@@ -272,7 +303,7 @@ class VideoDecoder(
         releaseCodecLocked()
         stats.awaitKey = true
         configDirty = configData != null
-        pending.clear()
+        recyclePendingLocked()
         synchronized(lock) { lock.notifyAll() }
     }
 
@@ -298,7 +329,7 @@ class VideoDecoder(
         synchronized(lock) {
             stopped = true
             releaseCodecLocked()
-            pending.clear()
+            recyclePendingLocked()
             lock.notifyAll()
         }
         thread.quitSafely()

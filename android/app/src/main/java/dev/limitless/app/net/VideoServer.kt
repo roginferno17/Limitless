@@ -19,6 +19,19 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
     @Volatile private var server: ServerSocket? = null
     @Volatile private var decoder: VideoDecoder? = null
     @Volatile private var stopped = false
+    private val bufPool = java.util.concurrent.ArrayBlockingQueue<ByteArray>(8)
+
+    private fun obtainBuffer(n: Int): ByteArray {
+        while (true) {
+            val b = bufPool.poll() ?: break
+            if (b.size >= n) return b
+        }
+        return ByteArray(maxOf(n, 131072))
+    }
+
+    private fun releaseBuffer(b: ByteArray) {
+        if (b.size <= 4 * 1024 * 1024) bufPool.offer(b)
+    }
 
     fun start() {
         thread(name = "LimitlessVideoServer", isDaemon = true) { acceptLoop() }
@@ -84,6 +97,7 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
         try {
             val input = BufferedInputStream(sock.getInputStream(), 1 shl 16)
             val hdrBytes = ByteArray(Proto.VFRAME_HEADER_SIZE)
+            val recycler: (ByteArray) -> Unit = { b -> releaseBuffer(b) }
             while (!stopped) {
                 if (!Net.readFully(input, hdrBytes)) break
                 val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -105,10 +119,16 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
                 bb.int // frameDurationUs
                 val payloadSize = bb.int
                 if (payloadSize < 0 || payloadSize > 8 * 1024 * 1024) break
-                val payload = ByteArray(payloadSize)
-                if (payloadSize > 0 && !Net.readFully(input, payload)) break
-                if (payloadSize == 0) continue // keepalive
-                dec.submit(VideoDecoder.Frame(seq, captureUs, flags, width, height, codec, payload))
+                val payload = obtainBuffer(payloadSize)
+                if (payloadSize > 0 && !Net.readFully(input, payload, 0, payloadSize)) {
+                    releaseBuffer(payload)
+                    break
+                }
+                if (payloadSize == 0) {
+                    releaseBuffer(payload)
+                    continue // keepalive
+                }
+                dec.submit(VideoDecoder.Frame(seq, captureUs, flags, width, height, codec, payload, payloadSize, recycler))
             }
         } catch (t: Throwable) {
             Log.d(TAG, "video conn ended: $t")

@@ -12,12 +12,14 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Host `limitless_pattern_host`; 1920×1200@120 HEVC verified 120 fps sustained, 0 drops, 11–25 ms E2E at 25–60 Mbps
 - [x] H.264 slower; bitrate ladder; charging verified during 120 fps runs (20→46 %, 2.55–3.0 A)
 - [~] 2560×1600@120 borderline (~118–120 fps @60 Mbps w/ latency drift; ~110 fps @110–120 Mbps)
-- [ ] Host-side in-flight credit limiter (renderedSeq in VStats, ≤3 in flight) — fixes latency drift; then 30–60 min soak + external glass-to-glass
+- [x] Host-side in-flight credit limiter (VStats v1.1 44-byte `renderedSeq`, sent ~100 Hz; cap 6 outstanding incl. feedback lag + 4 ms credit wait) — 3-min soak: 119.75 fps sent, 0 drops, E2E p50 19.5 / p95 31.8 / max 36.6 ms
+- [ ] 30–60 min continuous soak + external glass-to-glass latency
 
 ## Phase 2 — Windows mirroring prototype `[~]`
 - [x] DXGI Desktop Duplication capture (primary display), letterbox → 1920×1200
-- [x] Multithreaded BGRA→NV12 + CUDA-upload NVENC HEVC ULL CBR pipeline inside `Limitless.exe` (~119–120 fps sent/presented, 0 drops, 14–33 ms E2E)
-- [ ] Zero-copy D3D11 NVENC path (currently CPU conversion + CUDA upload ≈ 1.9 ms + 4 ms)
+- [x] Multithreaded BGRA→NV12 + CUDA-upload NVENC HEVC ULL CBR pipeline inside `Limitless.exe` (~119–120 fps sent/presented, 0 drops)
+- [x] Optimization pass: zero-copy conversion from mapped DXGI staging (no 8.3 MB memcpy), AVX2 4-band converter, high-res waitable-timer pacing, keyframe-only config parse, seamless NVENC bitrate reconfigure, ~6.1 ms/frame, host CPU 153%→78%, tablet app CPU 90%→58% (BENCHMARKS §3.1)
+- [ ] D3D11 GPU conversion + NVENC D3D11 input (currently CPU AVX2 conversion ≈ 1.3 ms + CUDA upload)
 - [ ] QSV (oneVPL) encoder + A/B benchmark
 - [ ] PresentMon gaming-impact matrix
 
@@ -54,5 +56,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Invisible overlay; cursor-hover activation zone (250 ms) + touch tap activation; glass pill morph animation; 4 mode tabs + 5 quick actions; status line; reports bounds; host `WH_MOUSE_LL` click suppression + forwarded clicks; auto-collapse after cursor leaves / 9 s touch idle
 - [ ] Pin, hotkey activation, configurable zone geometry UI, accidental-activation protection during games, full hotkey set
 
-## Phase 10 — Full optimization `[ ]`
+## Phase 10 — Full optimization `[~]`
+- [x] Host pipeline/CPU/latency optimization + Android overlay/frame-buffer allocation optimization (BENCHMARKS §3.1)
+- [ ] D3D11 zero-copy NVENC, QSV evaluation, decoder tuning for 2560×1600@120, 30–60 min soak
 ## Phase 11 — Final release `[ ]`

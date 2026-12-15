@@ -167,29 +167,34 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     }
 
     private fun statsLoop(s: Socket) {
-        var prevPresented = 0L
-        var prevDecoded = 0L
-        var prevBytes = 0L
+        // VStats v1.1: 44 bytes, sent at ~100 Hz (direct write, no queue hop) so the host's renderedSeq
+        // credit limiter gets fresh feedback. Rate/bitrate windows stay at 250 ms for stable displayed numbers.
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+        } catch (_: Throwable) {
+        }
+        var prevPresented = AppState.stats.presented
+        var prevDecoded = AppState.stats.decoded
+        var prevBytes = AppState.stats.bytesInWindow
         var prevTime = AppState.nowUs()
-        prevPresented = AppState.stats.presented
-        prevDecoded = AppState.stats.decoded
-        prevBytes = AppState.stats.bytesInWindow
         while (current === s) {
-            Thread.sleep(250)
+            Thread.sleep(10)
             if (current !== s) break
             val st = AppState.stats
             val now = AppState.nowUs()
-            val dt = (now - prevTime).coerceAtLeast(1L) / 1_000_000.0
-            val pres = st.presented
-            val dec = st.decoded
-            val bytes = st.bytesInWindow
-            st.fpsPresented = ((pres - prevPresented) / dt).toFloat().coerceAtLeast(0f)
-            st.fpsDecoded = ((dec - prevDecoded) / dt).toFloat().coerceAtLeast(0f)
-            st.bitrateKbps = (((bytes - prevBytes) * 8L) / 1000.0 / dt).toLong().coerceAtLeast(0L)
-            prevPresented = pres
-            prevDecoded = dec
-            prevBytes = bytes
-            prevTime = now
+            if (now - prevTime >= 250_000L) {
+                val dt = (now - prevTime).coerceAtLeast(1L) / 1_000_000.0
+                val pres = st.presented
+                val dec = st.decoded
+                val bytes = st.bytesInWindow
+                st.fpsPresented = ((pres - prevPresented) / dt).toFloat().coerceAtLeast(0f)
+                st.fpsDecoded = ((dec - prevDecoded) / dt).toFloat().coerceAtLeast(0f)
+                st.bitrateKbps = (((bytes - prevBytes) * 8L) / 1000.0 / dt).toLong().coerceAtLeast(0L)
+                prevPresented = pres
+                prevDecoded = dec
+                prevBytes = bytes
+                prevTime = now
+            }
             sendVStats()
         }
     }
@@ -211,7 +216,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
 
     fun sendVStats() {
         val st = AppState.stats
-        val bb = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN)
+        val bb = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
         bb.putInt(st.decoded.toInt())
         bb.putInt(st.presented.toInt())
         bb.putInt(st.dropped.toInt())
@@ -221,7 +226,18 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         bb.putInt(st.e2eAvgUs.toInt())
         bb.putInt((st.fpsPresented * 100f).toInt())
         bb.putLong(AppState.nowUs())
-        send(Proto.T_VSTATS, bb.array())
+        bb.putInt(st.renderedSeq.toInt()) // v1.1: -1 (0xFFFFFFFF) = unknown until first render
+        // Called from the stats thread only: write directly so feedback is not delayed by the send queue.
+        val o = out ?: return
+        val packet = Net.encodeMsg(Proto.T_VSTATS, bb.array())
+        synchronized(writeLock) {
+            try {
+                o.write(packet)
+                o.flush()
+            } catch (t: Throwable) {
+                Log.d(TAG, "send failed: $t")
+            }
+        }
     }
 
     fun sendRequestIdr(reason: Int) {

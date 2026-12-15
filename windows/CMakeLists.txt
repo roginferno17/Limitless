@@ -26,7 +26,9 @@ target_link_libraries(limitless_pattern_host PRIVATE ws2_32 winmm)
 
 add_executable(Limitless WIN32
     src/app/limitless.cpp
+    src/app/nv12conv.cpp
 )
+set_source_files_properties(src/app/nv12conv.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 target_include_directories(Limitless PRIVATE
     third_party/nv-codec-headers/include
     src

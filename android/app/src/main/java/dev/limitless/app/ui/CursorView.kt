@@ -4,14 +4,23 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import dev.limitless.app.core.AppState
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 
-/** Native cursor overlay + quiet link HUD (Secondary Display mode). */
+/**
+ * Native cursor overlay + quiet link HUD (Secondary Display mode).
+ * Optimized: the HUD string is cached (formatted ~2x/s) and cursor motion invalidates only the small
+ * union of the old/new cursor rectangles instead of the whole 2560x1600 overlay every 60 Hz frame.
+ */
 class CursorView(context: Context) : View(context) {
     @Volatile var cursorX: Float = -100f
     @Volatile var cursorY: Float = -100f
@@ -30,11 +39,22 @@ class CursorView(context: Context) : View(context) {
         moveTo(0f, 0f); lineTo(0f, 23.5f); lineTo(5.8f, 18.2f); lineTo(10.2f, 27.6f)
         lineTo(13.7f, 25.8f); lineTo(9.4f, 16.8f); lineTo(16.6f, 16.8f); close()
     }
+
+    private val prevRect = RectF()
+    private val curRect = RectF()
+    private val hudRect = RectF()
+    private val clip = Rect()
+    private var hudText = ""
+    private var hudLive = false
+    private var hudW = 0f
+    private var hudDirty = true
+    private var lastHudMs = 0L
+
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            invalidate()
-            handler.postDelayed(this, 200)
+            if (refreshHud(false)) invalidateRect(hudRect)
+            handler.postDelayed(this, 400)
         }
     }
 
@@ -52,38 +72,91 @@ class CursorView(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        hudDirty = true
+        refreshHud(true)
+        prevRect.setEmpty()
+        curRect.setEmpty()
+        if (cursorVisible) cursorBounds(cursorX, cursorY, w / 2560f, curRect)
+    }
+
+    /** Recomputes the HUD string; returns true when the rendered HUD needs to be repainted. */
+    private fun refreshHud(force: Boolean): Boolean {
+        if (width == 0) return false
+        val now = SystemClock.uptimeMillis()
+        if (!force && !hudDirty && now - lastHudMs < 450) return false
+        lastHudMs = now
+        hudDirty = false
+        val st = AppState.stats
+        val live = st.fpsPresented > 0.5f
+        val text = if (live) {
+            String.format(Locale.US, "%.1f FPS   %.1f MS   %d DROP", st.fpsPresented, st.e2eAvgUs / 1000.0, st.dropped.toInt())
+        } else {
+            "WAITING FOR STREAM"
+        }
+        val u = width / 2560f
+        val oldW = hudW
+        val changed = text != hudText || live != hudLive
+        hudText = text
+        hudLive = live
+        hudW = Art.measure(text, 17f * u, Fonts.mono, 0.06f)
+        val ph = 42f * u
+        val px = 30f * u
+        val py = height - 26f * u - ph
+        val pw = 50f * u + hudW + 26f * u
+        hudRect.set(px - 2f * u, py - 2f * u, px + pw + 2f * u, py + ph + 2f * u)
+        if (force || changed) return true
+        return abs(hudW - oldW) > 0.5f
+    }
+
+    private fun cursorBounds(x: Float, y: Float, u: Float, out: RectF) {
+        out.set(x - 8f * u, y - 8f * u, x + 34f * u, y + 52f * u)
+    }
+
+    private fun invalidateRect(r: RectF) {
+        if (r.isEmpty) return
+        invalidate(
+            floor(r.left - 2f).toInt(), floor(r.top - 2f).toInt(),
+            ceil(r.right + 2f).toInt(), ceil(r.bottom + 2f).toInt()
+        )
+    }
+
     fun updateCursor(x: Float, y: Float, visible: Boolean) {
+        if (width == 0) {
+            cursorX = x; cursorY = y; cursorVisible = visible
+            return
+        }
+        val u = width / 2560f
+        if (cursorVisible) cursorBounds(cursorX, cursorY, u, prevRect) else prevRect.setEmpty()
         cursorX = x
         cursorY = y
         cursorVisible = visible
-        invalidate()
+        if (visible) cursorBounds(x, y, u, curRect) else curRect.setEmpty()
+        if (!prevRect.isEmpty) invalidateRect(prevRect)
+        if (!curRect.isEmpty) invalidateRect(curRect)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width == 0) return
         val u = width / 2560f
-        val st = AppState.stats
-        if (AppState.hudVisible) {
-            val live = st.fpsPresented > 0.5f
-            val text = if (live) {
-                String.format(Locale.US, "%.1f FPS   %.1f MS   %d DROP", st.fpsPresented, st.e2eAvgUs / 1000.0, st.dropped.toInt())
-            } else {
-                "WAITING FOR STREAM"
+        if (AppState.hudVisible && !hudRect.isEmpty) {
+            canvas.getClipBounds(clip)
+            val overlaps = clip.right > hudRect.left && clip.left < hudRect.right && clip.bottom > hudRect.top && clip.top < hudRect.bottom
+            if (overlaps) {
+                if (hudText.isEmpty()) refreshHud(true)
+                val ph = hudRect.height() - 4f * u
+                val px = hudRect.left + 2f * u
+                val py = hudRect.top + 2f * u
+                pill.color = 0xB809090A.toInt()
+                canvas.drawRoundRect(RectF(px, py, px + (hudRect.width() - 4f * u), py + ph), ph / 2f, ph / 2f, pill)
+                pillStroke.color = 0x24F2EFE9
+                pillStroke.strokeWidth = 1.2f * u
+                canvas.drawRoundRect(RectF(px, py, px + (hudRect.width() - 4f * u), py + ph), ph / 2f, ph / 2f, pillStroke)
+                Art.dot(canvas, px + 22f * u, py + ph / 2f, 4f * u, if (hudLive) Palette.ACCENT else Palette.TEXT_FAINT)
+                Art.textC(canvas, hudText, px + 38f * u, py + ph / 2f, 17f * u, Palette.TEXT, Fonts.mono, spacing = 0.06f)
             }
-            val fs = 17f * u
-            val tw = Art.measure(text, fs, Fonts.mono, 0.06f)
-            val ph = 42f * u
-            val px = 30f * u
-            val py = height - 26f * u - ph
-            val pw = 50f * u + tw + 26f * u
-            pill.color = 0xB809090A.toInt()
-            canvas.drawRoundRect(RectF(px, py, px + pw, py + ph), ph / 2f, ph / 2f, pill)
-            pillStroke.color = 0x24F2EFE9
-            pillStroke.strokeWidth = 1.2f * u
-            canvas.drawRoundRect(RectF(px, py, px + pw, py + ph), ph / 2f, ph / 2f, pillStroke)
-            Art.dot(canvas, px + 22f * u, py + ph / 2f, 4f * u, if (live) Palette.ACCENT else Palette.TEXT_FAINT)
-            Art.textC(canvas, text, px + 38f * u, py + ph / 2f, fs, Palette.TEXT, Fonts.mono, spacing = 0.06f)
         }
         if (cursorVisible) {
             canvas.save()
