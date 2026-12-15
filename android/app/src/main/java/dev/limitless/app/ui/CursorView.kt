@@ -12,13 +12,14 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import dev.limitless.app.core.AppState
+import dev.limitless.app.core.Proto
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 
 /**
- * Native cursor overlay + quiet link HUD (Secondary Display mode).
+ * Native cursor overlay (drawn in every mode) + quiet link HUD (Secondary Display only).
  * Optimized: the HUD string is cached (formatted ~2x/s) and cursor motion invalidates only the small
  * union of the old/new cursor rectangles instead of the whole 2560x1600 overlay every 60 Hz frame.
  */
@@ -85,7 +86,7 @@ class CursorView(context: Context) : View(context) {
 
     /** Recomputes the HUD string; returns true when the rendered HUD needs to be repainted. */
     private fun refreshHud(force: Boolean): Boolean {
-        if (width == 0) return false
+        if (width == 0 || AppState.mode != Proto.MODE_SECONDARY) return false
         val now = SystemClock.uptimeMillis()
         if (!force && !hudDirty && now - lastHudMs < 450) return false
         lastHudMs = now
@@ -144,7 +145,7 @@ class CursorView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (AppState.hudVisible && !hudRect.isEmpty && hudRect.contains(event.x, event.y)) {
+                if (AppState.mode == Proto.MODE_SECONDARY && AppState.hudVisible && !hudRect.isEmpty && hudRect.contains(event.x, event.y)) {
                     hudTouchActive = true
                     onToggleBench?.invoke()
                     return true
@@ -164,7 +165,7 @@ class CursorView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (width == 0) return
         val u = width / 2560f
-        if (AppState.hudVisible && !hudRect.isEmpty) {
+        if (AppState.mode == Proto.MODE_SECONDARY && AppState.hudVisible && !hudRect.isEmpty) {
             canvas.getClipBounds(clip)
             val overlaps = clip.right > hudRect.left && clip.left < hudRect.right && clip.bottom > hudRect.top && clip.top < hudRect.bottom
             if (overlaps) {

@@ -99,8 +99,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         dashboard.visibility = if (secondary) View.GONE else View.VISIBLE
         dashboard.mode = mode
         dashboard.invalidate()
-        cursorView.visibility = if (secondary) View.VISIBLE else View.GONE
-        if (!secondary) cursorView.updateCursor(-100f, -100f, false)
+        // Pointer overlay is shown in every mode; its HUD pill is drawn only in Secondary Display.
+        cursorView.visibility = View.VISIBLE
+        cursorView.invalidate()
         benchOverlay.visibility = if (secondary && AppState.benchVisible) View.VISIBLE else View.GONE
         if (benchOverlay.visibility == View.VISIBLE) benchOverlay.invalidate()
         if (secondary) applyRefresh(AppState.hostRefreshHz)
@@ -208,9 +209,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onCursor(x: Int, y: Int, visible: Boolean) {
         runOnUiThread {
-            if (AppState.mode != Proto.MODE_SECONDARY) return@runOnUiThread
             if (root.width <= 1 || root.height <= 1) {
-                root.postOnAnimation { if (AppState.mode == Proto.MODE_SECONDARY && root.width > 1) applyCursor(x, y, visible) }
+                root.postOnAnimation { if (root.width > 1 && root.height > 1) applyCursor(x, y, visible) }
                 return@runOnUiThread
             }
             applyCursor(x, y, visible)
@@ -224,7 +224,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val vx = x * vw / sw
         val vy = y * vh / sh
         cursorView.updateCursor(vx, vy, visible)
-        island.onHostCursor(vx, vy, visible)
+        // Island hover/pointer handling belongs to Secondary Display only.
+        if (AppState.mode == Proto.MODE_SECONDARY) island.onHostCursor(vx, vy, visible)
     }
 
     override fun onHostTouch(action: Int, x: Int, y: Int) {

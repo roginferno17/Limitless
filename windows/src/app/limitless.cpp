@@ -1644,9 +1644,11 @@ static uint64_t g_dbgGrabUs = 0, g_dbgConvUs = 0, g_dbgEncUs = 0, g_dbgSendUs = 
 static uint32_t g_dbgFrames = 0;
 static std::atomic<int> g_lastCursorX{-1}, g_lastCursorY{-1}, g_lastCursorVis{0};
 static void cursorSenderThread() {
-    // sends cursor position to tablet at ~60 Hz while streaming
+    // Sends cursor position to tablet at ~60 Hz while connected. The tablet draws the pointer overlay in
+    // every mode (Secondary Display, Six Eyes, Control Deck, Hybrid); only the mapping bounds are taken
+    // from the VDD capture geometry, which is kept after the video worker stops.
     while (g_app.running.load()) {
-        if (g_app.streaming.load() && g_app.mode.load() == 0 && g_ctrlSock.load() != INVALID_SOCKET) {
+        if (g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET) {
             POINT pt;
             if (GetCursorPos(&pt)) {
                 int sx, sy;

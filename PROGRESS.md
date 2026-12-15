@@ -284,6 +284,27 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Not exercised: media keys, mute, task manager, YouTube/Spotify/Discord tiles, actual Sleep/Shutdown execution.
 
 
+## 2026-12-15 - Session 13c (cursor overlay in all modes)
+
+### Bug
+- Host cursor was only streamed in Secondary Display mode (`streaming && mode == 0`), and the tablet hid
+  `CursorView` + ignored `CursorState` in Six Eyes / Control Deck / Hybrid.
+
+### Fix
+- Host `cursorSenderThread` now streams `CursorState` whenever connected (survives video suspension; VDD capture
+  geometry stays valid while the worker is stopped).
+- Tablet `MainActivity`: `CursorView` stays visible in every mode; `onCursor`/`applyCursor` no longer drop native-mode
+  updates. Island hover coordinates are still fed only in Secondary Display mode.
+- `CursorView`: the stream HUD pill (FPS/latency/drop) and its tap target are drawn only in Secondary Display;
+  the pointer arrow itself renders above DashboardView (and above Island) in all modes.
+
+### Verified (screenshots, 2560x1600)
+- Secondary Display, Six Eyes, Control Deck, Hybrid: moving the host cursor into the VDD region shows the white pointer
+  at the mapped tablet position in each mode (pixel-diff vs cursor-on-laptop: ~267-1235 changed px in the cursor crop);
+  moving back to the laptop hides it.
+- No stream HUD pill in native modes (bottom-left shows native "LINK ACTIVE" instead); HUD still present in Secondary.
+- Switching Hybrid -> Secondary resumed the stream (~118-120 fps, 0 drops).
+
 ## 2026-12-15 - Session 13b (Island pointer visibility + hover feedback fix)
 
 ### Bug

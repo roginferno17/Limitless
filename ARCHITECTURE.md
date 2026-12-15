@@ -89,8 +89,11 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 
 ## 7. Input, cursor, Island
 
-- Cursor: host sends `CursorState{x,y,visible}` on control at 120 Hz in VDD-local px + `CursorShape` on change;
-  Android draws it natively above video → no encoded cursor, lowest latency.
+- Cursor: host sends `CursorState{x,y,visible}` on control at ~60 Hz in VDD-local px + `CursorShape` on change while
+  connected in **every mode**; Android draws it natively above the active mode content → no encoded cursor, lowest
+  latency. The pointer is visible only while the host cursor is inside the VDD monitor bounds; the stream HUD pill is
+  drawn only in Secondary Display; Island hover/click handling remains Secondary Display only. Clicks on native-mode
+  UI still require touch (full pointer bridge remains future work).
 - Touch/pen: Android `MotionEvent` → `InputEvent` (normalized 0..65535) → host `InjectSyntheticPointerInput`
   (touch + pen with pressure/tilt) for touch-aware apps; falls back to `SendInput` mouse for legacy.
 - Smart Cursor Lock: `ClipCursor` to display rect or window client rect; auto-lock via foreground window/process
