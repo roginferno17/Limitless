@@ -199,4 +199,12 @@ Native VDD extended display (capture 1920x1200@120 == stream 1920x1200@120): the
 
 Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launch→visible→first frame < 1 s (warm ≈ 0.98 s meets; cold ≈ 1.05-1.07 s after doLaunch / ≈ 1.14 s from process start is ~50-150 ms over — could overlap capture/NVENC init with `am start`).
 
+### Session 10 verification pass (host stability fixes applied)
+- CPU fallback (`LIMITLESS_GPU=0`) on extended 1920x1200: CPU staging path grab 1.18-1.20 ms, AVX2 conv 1.27-1.38 ms, NVENC enc 3.7-3.95 ms, 119.8-120.2 fps sent, 0 drops, E2E 14-20 ms.
+- Power Sync 60 FPS: 60.0 fps sent / 58.5-59.9 fps presented / E2E 12.7-15.0 ms / 0 drops; tablet panel mode 2 (60.000004 Hz); DISPLAY9 1920x1200@60 at (1920,0).
+- Persisted `syncMode=2` after host restart: startup `mode=2 targetFps=60`, DISPLAY9 60 Hz, 60.0 fps stream.
+- Adaptive after a 60->120 refresh switch at 40 Mbps: sustained decoder pressure for ~8-9 s triggered `40->25 (adapt down skips3s=17/16)`, then auto-recovery `25->40 (adapt up calm=30)` after 30 s calm; stable 120 fps / 0 drops at 40. Preset 60 test: `40->60 (preset)` then `60->40 (adapt down skips3s=19)`.
+- Reconnect after `am force-stop dev.limitless.app`: control loss detected at once, single LAUNCH click -> `first frame sent +1277 ms after launch` (cold app), then 120 fps / 0 drops / E2E 13-14 ms.
+- Cursor/touch accuracy: screen (2880,600) -> tablet cursor (1277,797) vs expected (1280,800) (+3,+7 cursor-art origin); tablet tap (1280,800) -> host mouse down/up at screen (2880,600); tap (1400,760) -> (2970,570).
+
 ## 6. Phase 10 — game FPS impact matrix (to fill)

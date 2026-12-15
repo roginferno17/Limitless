@@ -68,6 +68,7 @@ static HINSTANCE g_inst = nullptr;
 static std::mutex g_dispMu;
 static std::string g_vddDisplay; // GDI device name of the extended/VDD output (e.g. \\.\DISPLAY9)
 static std::atomic<uint64_t> g_launchBeginUs{0};
+static std::atomic<bool> g_launchTiming{false}; // true between doLaunch() start and its startVideoStream() call
 static const GUID kGuidAcdcPowerSource = {0x5d3e9a59, 0xe9d5, 0x4b00, {0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48}};
 static HPOWERNOTIFY g_acNotify = nullptr;
 
@@ -114,6 +115,7 @@ static std::mutex g_ctrlWriteMu;
 static SOCKET g_ctrlSock = INVALID_SOCKET;
 static SOCKET g_videoSock = INVALID_SOCKET;
 static std::atomic<bool> g_ctrlStop{false};
+static std::atomic<bool> g_telStop{false};
 static std::thread g_ctrlThread, g_telThread, g_streamThread;
 
 // capture geometry (written by worker, read by control/telemetry/hook)
@@ -601,7 +603,9 @@ static bool savePrimaryScreenshot(std::string& outPath, std::string& err) {
 static void executeDeck(uint32_t reqId, const std::string& op, const std::string& args) {
     bool ok = false;
     std::string msg;
+    llog("deck exec: " + op + " args=" + args);
     auto result = [&](bool success, const std::string& m) {
+        llog("deck result: " + op + " ok=" + std::to_string(success ? 1 : 0) + " " + m);
         std::vector<uint8_t> p(8 + m.size());
         putU32(p.data(), reqId);
         p[4] = success ? 1 : 0;
@@ -655,12 +659,31 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
         ok = savePrimaryScreenshot(path, err);
         msg = ok ? ("saved " + path) : err;
     } else if (op == "cursor_lock") {
-        if (!g_app.streaming.load()) { ok = false; msg = "stream not active"; }
+        RECT r{};
+        bool have = false;
+        std::string dev;
+        {
+            std::lock_guard<std::mutex> lk(g_dispMu);
+            dev = g_vddDisplay;
+        }
+        if (!dev.empty()) {
+            DEVMODEA dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+                r.left = dm.dmPosition.x; r.top = dm.dmPosition.y;
+                r.right = r.left + (LONG)dm.dmPelsWidth; r.bottom = r.top + (LONG)dm.dmPelsHeight;
+                have = r.right > r.left && r.bottom > r.top;
+            }
+        }
+        if (!have) {
+            RECT cr = g_geo.capRect;
+            if (cr.right > cr.left && cr.bottom > cr.top) { r = cr; have = true; }
+        }
+        if (!have) { ok = false; msg = "no target display"; }
         else {
             bool now = !g_app.cursorLocked.load();
             g_app.cursorLocked.store(now);
             if (now) {
-                RECT r = g_geo.capRect;
                 ClipCursor(&r);
                 msg = "cursor locked to display";
             } else {
@@ -707,6 +730,7 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
         msg = "N/A in this build";
     } else if (op == "stream_stop") {
         g_app.stopWorker.store(true);
+        setStatus("Stream stopped from tablet. Press Launch to resume.");
         ok = true;
         msg = "stream stop requested";
     } else if (op == "asus_profile") {
@@ -722,12 +746,12 @@ static void controlReaderThread() {
     std::vector<uint8_t> payload;
     uint8_t hdr[8];
     while (!g_ctrlStop.load()) {
-        if (!recvAll(g_ctrlSock, hdr, 8)) break;
+        if (!recvAll(g_ctrlSock, hdr, 8)) { llog("control: recv hdr failed stop=" + std::to_string((int)g_ctrlStop.load())); break; }
         uint16_t type = getU16(hdr);
         uint32_t len = getU32(hdr + 4);
-        if (len > 4 * 1024 * 1024) break;
+        if (len > 4 * 1024 * 1024) { llog("control: bad len type=" + std::to_string(type) + " len=" + std::to_string(len)); break; }
         payload.resize(len);
-        if (len && !recvAll(g_ctrlSock, payload.data(), len)) break;
+        if (len && !recvAll(g_ctrlSock, payload.data(), len)) { llog("control: recv payload failed type=" + std::to_string(type) + " len=" + std::to_string(len)); break; }
         if (type == 101 && len >= 24) {
             uint64_t t0 = getU64(payload.data());
             uint64_t t1 = getU64(payload.data() + 8);
@@ -784,6 +808,8 @@ static void controlReaderThread() {
                 if (mode == 0) {
                     PostMessageW(g_hwnd, WM_APP + 13, 0, 0); // resume stream
                 } else {
+                    static const char* kModeNames[4] = {"Display", "Six Eyes", "Control Deck", "Hybrid"};
+                    setStatus(std::string("Tablet in ") + ((mode >= 1 && mode <= 3) ? kModeNames[mode] : "native") + " mode (native UI)");
                     g_app.stopWorker.store(true);
                     SOCKET vs = g_videoSock;
                     g_videoSock = INVALID_SOCKET;
@@ -793,7 +819,8 @@ static void controlReaderThread() {
             }
         }
     }
-    PostMessageW(g_hwnd, WM_APP + 11, 0, 0);
+    llog("control: reader exit (intentional=" + std::to_string((int)g_ctrlStop.load()) + ")");
+    if (!g_ctrlStop.load()) PostMessageW(g_hwnd, WM_APP + 11, 0, 0); // do not report an intentional disconnect as a drop
 }
 
 // ============================================================================ capture (DXGI Desktop Duplication)
@@ -1468,6 +1495,8 @@ static int bitrateStepUp(int eff, int preset) {
     return preset;
 }
 
+static void resetStreamStats();
+
 static void streamWorkerThread() {
     g_app.workerRunning.store(true);
     setStatus("Streaming capture -> NVENC HEVC -> tablet");
@@ -1729,7 +1758,7 @@ static void streamWorkerThread() {
         pkt.insert(pkt.end(), bs.begin(), bs.end());
         uint64_t tE1 = nowUs();
         if (!sendAll(g_videoSock, pkt.data(), pkt.size())) {
-            setStatus("video connection lost");
+            if (!g_app.stopWorker.load()) setStatus("video connection lost");
             break;
         }
         uint64_t tS1 = nowUs();
@@ -1827,9 +1856,9 @@ static void streamWorkerThread() {
     cap.unmap();
     if (hPace) CloseHandle(hPace);
     enc.shutdown();
+    llog("stream worker exit stopWorker=" + std::to_string((int)g_app.stopWorker.load()) + " running=" + std::to_string((int)g_app.running.load()));
     g_app.streaming.store(false);
-    g_app.inFlight.store(0);
-    g_app.devFpsX100.store(0);
+    resetStreamStats();
     g_app.workerRunning.store(false);
     ClipCursor(nullptr);
     g_app.cursorLocked.store(false);
@@ -1922,7 +1951,7 @@ static void telemetryThread() {
     g_nvml.load();
     ULARGE_INTEGER prevIdle{}, prevKernel{}, prevUser{};
     GetSystemTimes((FILETIME*)&prevIdle, (FILETIME*)&prevKernel, (FILETIME*)&prevUser);
-    while (g_app.running.load()) {
+    while (g_app.running.load() && !g_telStop.load()) {
         if (g_telSock == INVALID_SOCKET) {
             Sleep(100);
             continue;
@@ -2010,13 +2039,14 @@ static void telemetryThread() {
             g_app.acOnline.load() ? "true" : "false", g_app.targetFps.load(),
             jsonEscape(app).c_str());
         sendTelemetry(buf);
-        Sleep(1000);
+        for (int k = 0; k < 10 && !g_telStop.load() && g_app.running.load(); k++) Sleep(100);
     }
 }
 
 // ============================================================================ connection management (UI thread)
 static void stopStreaming(bool closeSockets) {
     g_app.stopWorker.store(true);
+    if (g_videoSock != INVALID_SOCKET) shutdown(g_videoSock, SD_BOTH); // wake a blocked send so join cannot stall
     if (g_streamThread.joinable()) g_streamThread.join();
     g_app.stopWorker.store(false);
     if (closeSockets) {
@@ -2031,18 +2061,32 @@ static void stopStreaming(bool closeSockets) {
 
 static void disconnectAll() {
     g_app.stopWorker.store(true);
+    g_ctrlStop.store(true);
+    g_telStop.store(true);
+    if (g_videoSock != INVALID_SOCKET) shutdown(g_videoSock, SD_BOTH);
+    if (g_ctrlSock != INVALID_SOCKET) shutdown(g_ctrlSock, SD_BOTH);
+    if (g_telSock != INVALID_SOCKET) shutdown(g_telSock, SD_BOTH);
     if (g_streamThread.joinable()) g_streamThread.join();
     g_app.stopWorker.store(false);
-    g_ctrlStop.store(true);
-    if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
-    if (g_ctrlSock != INVALID_SOCKET) { shutdown(g_ctrlSock, SD_BOTH); closesocket(g_ctrlSock); g_ctrlSock = INVALID_SOCKET; }
-    if (g_telSock != INVALID_SOCKET) { shutdown(g_telSock, SD_BOTH); closesocket(g_telSock); g_telSock = INVALID_SOCKET; }
     if (g_ctrlThread.joinable()) g_ctrlThread.join();
     if (g_telThread.joinable()) g_telThread.join();
+    if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
+    if (g_ctrlSock != INVALID_SOCKET) { closesocket(g_ctrlSock); g_ctrlSock = INVALID_SOCKET; }
+    if (g_telSock != INVALID_SOCKET) { closesocket(g_telSock); g_telSock = INVALID_SOCKET; }
+    g_telStop.store(false);
     g_app.connected.store(false);
     g_app.streaming.store(false);
     g_app.mode.store(0);
+    ClipCursor(nullptr);
+    g_app.cursorLocked.store(false);
     updateIslandHookOnUi();
+}
+
+static void resetStreamStats() {
+    g_app.captureFpsX100.store(0); g_app.encodeFpsX100.store(0); g_app.sendFpsX100.store(0); g_app.mbpsX100.store(0);
+    g_app.devDecoded.store(0); g_app.devPresented.store(0); g_app.devDropped.store(0); g_app.devQueue.store(0);
+    g_app.devDecodeAvgUs.store(0); g_app.devE2eAvgUs.store(0); g_app.devFpsX100.store(0);
+    g_app.inFlight.store(0); g_app.creditSkips.store(0);
 }
 
 static bool startVideoStream() {
@@ -2056,7 +2100,12 @@ static bool startVideoStream() {
     g_app.stopWorker.store(false);
     g_app.streaming.store(true);
     g_app.renderedSeq.store(-1);
+    resetStreamStats();
     g_lastCursor = {-1, -1, 0};
+    {
+        uint64_t now = nowUs();
+        if (!g_launchTiming.exchange(false)) g_launchBeginUs.store(now); // resume/restart: time from stream start
+    }
     g_streamThread = std::thread(streamWorkerThread);
     return true;
 }
@@ -2065,6 +2114,7 @@ static bool startVideoStream() {
 
 static void doLaunch() {
     g_launchBeginUs.store(nowUs());
+    g_launchTiming.store(true);
     llog("doLaunch begin");
     disconnectAll();
     std::string err;
@@ -2104,6 +2154,7 @@ static void doLaunch() {
     }
     g_telSock = connectChannel(kPortTelemetry, 3, token, 20);
     g_ctrlStop.store(false);
+    g_telStop.store(false);
     g_ctrlThread = std::thread(controlReaderThread);
     if (g_telSock != INVALID_SOCKET) g_telThread = std::thread(telemetryThread);
     uint8_t ping[8];
@@ -2392,12 +2443,12 @@ static void uiRender() {
     if (hostLive) swprintf(hBig, 32, L"%.1f", sent); else wcscpy(hBig, L"--");
     if (tabLive) swprintf(tBig, 32, L"%.1f", devFps); else wcscpy(tBig, L"--");
     wchar_t h1[48], h2[48], h3[48], h4[48], t1[48], t2[48], t3[48], t4[48];
-    if (capFps > 0.05) swprintf(h1, 48, L"%.1f fps", capFps); else wcscpy(h1, L"--");
-    if (encFps > 0.05) swprintf(h2, 48, L"%.1f fps", encFps); else wcscpy(h2, L"--");
-    if (mbps > 0.05) swprintf(h3, 48, L"%.1f Mbps", mbps); else wcscpy(h3, L"--");
+    if (streaming && capFps > 0.05) swprintf(h1, 48, L"%.1f fps", capFps); else wcscpy(h1, L"--");
+    if (streaming && encFps > 0.05) swprintf(h2, 48, L"%.1f fps", encFps); else wcscpy(h2, L"--");
+    if (streaming && mbps > 0.05) swprintf(h3, 48, L"%.1f Mbps", mbps); else wcscpy(h3, L"--");
     if (hostLive) swprintf(h4, 48, L"%u", g_app.inFlight.load()); else wcscpy(h4, L"--");
-    if (dec > 0.05) swprintf(t1, 48, L"%.1f ms", dec); else wcscpy(t1, L"--");
-    if (e2e > 0.05) swprintf(t2, 48, L"%.1f ms", e2e); else wcscpy(t2, L"--");
+    if (streaming && dec > 0.05) swprintf(t1, 48, L"%.1f ms", dec); else wcscpy(t1, L"--");
+    if (streaming && e2e > 0.05) swprintf(t2, 48, L"%.1f ms", e2e); else wcscpy(t2, L"--");
     if (tabLive) swprintf(t3, 48, L"%u", g_app.devDropped.load()); else wcscpy(t3, L"--");
     if (tabLive) swprintf(t4, 48, L"%u", g_app.devQueue.load()); else wcscpy(t4, L"--");
 
@@ -2648,7 +2699,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (b.enabled && x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom) {
                     int id = b.id;
                     if (id == 1) {
-                        if (g_app.streaming.load() || g_app.connected.load()) {
+                        if (g_app.streaming.load()) {
                             disconnectAll();
                             setStatus("Stopped. Press Launch to reconnect.");
                         } else {
@@ -2662,10 +2713,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             int old = g_app.mode.exchange(mode);
                             if (old != mode) {
                                 if (mode != 0) {
+                                    static const char* kModeNames[4] = {"Display", "Six Eyes", "Control Deck", "Hybrid"};
+                                    setStatus(std::string("Tablet in ") + kModeNames[mode] + " mode (native UI)");
                                     g_app.stopWorker.store(true);
+                                    if (g_videoSock != INVALID_SOCKET) shutdown(g_videoSock, SD_BOTH);
                                     if (g_streamThread.joinable()) g_streamThread.join();
                                     if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
                                     g_app.streaming.store(false);
+                                    resetStreamStats();
                                     ClipCursor(nullptr);
                                     g_app.cursorLocked.store(false);
                                     updateIslandHookOnUi();
@@ -2714,9 +2769,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP + 10: // island state changed
             updateIslandHookOnUi();
             return 0;
-        case WM_APP + 11: // control disconnected
+        case WM_APP + 11: // control disconnected unexpectedly (tablet app gone / link lost)
             if (g_app.connected.exchange(false)) {
-                if (!g_app.streaming.load()) setStatus("Disconnected from tablet app");
+                if (g_app.streaming.load() || g_streamThread.joinable()) {
+                    g_app.stopWorker.store(true);
+                    if (g_videoSock != INVALID_SOCKET) shutdown(g_videoSock, SD_BOTH);
+                    if (g_streamThread.joinable()) g_streamThread.join();
+                    if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
+                    g_app.streaming.store(false);
+                    resetStreamStats();
+                    ClipCursor(nullptr);
+                    g_app.cursorLocked.store(false);
+                    updateIslandHookOnUi();
+                }
+                setStatus("Disconnected from tablet app. Press Launch to reconnect.");
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
