@@ -39,6 +39,7 @@ object Proto {
     const val T_AUDIO_STATE = 12 // host -> device: u8 active (PC audio routed to tablet speakers)
     const val T_CAMERA_STATE = 13 // host -> device: u8 active (tablet camera override active on PC)
     const val T_CAMERA_REQ = 14 // host -> device: ask tablet to request CAMERA permission if needed
+    const val T_ISLAND_DISMISS = 16 // host -> device: right-click inside Island; collapse and latch hover until cursor exits
 
     // control message types (device -> host)
     const val T_PONG = 101

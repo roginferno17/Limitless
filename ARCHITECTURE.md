@@ -191,8 +191,15 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   panel draws hover highlights on mode tabs / quick actions from real-time cursor coordinates. Pressing a mode tab or
   quick action does **not** force-collapse the panel: while the cursor remains over the expanded Island it stays open
   (allowing consecutive actions/mode switches); it collapses via the normal dismiss timer after the cursor leaves, via
-  an outside tap in touch mode, or after the 9 s touch idle timeout. The expanded Island is
-  widened to 54% of view width to fit 8 quick actions (VOL-, VOL+, MIC MUTE, DISPLAY LOCK, TABLET AUDIO, CAMERA, COMBINED SHOT,
+  an outside tap in touch mode, or after the 9 s touch idle timeout. **Right-click inside the expanded panel is a
+  "peek" dismiss**: the host's `WH_MOUSE_LL` hook swallows the right-button down and the matched right-button up (and
+  dblclk) so no background right-click/context menu is emitted, sends `IslandDismiss` (control type 16), and Android
+  collapses the panel immediately while latching hover-expand until the cursor leaves the Island territory (activation
+  zone + panel bounds). The cursor stays put, so an underlying tab/button revealed by the collapse can be left-clicked
+  immediately; once the cursor leaves the territory and re-enters the activation zone, hover expands the Island again.
+  The hook remains installed only while the Island is expanded plus the short paired release of a swallowed right-click.
+  The expanded Island is
+  widened to 54% of view width to fit 9 quick actions (VOL-, VOL+, MIC MUTE, DISPLAY LOCK, TABLET AUDIO, CAMERA, COMBINED SHOT,
   BENCH, DISCONNECT; panel widened to 60% in session 29); `CAMERA` sends `camera_override {}` and
   `COMBINED SHOT` sends `screenshot_combined {}`.
 - Pointer Bridge (video suspended): host raw-input relative motion → Android-rendered cursor → synthetic touch on native UI.

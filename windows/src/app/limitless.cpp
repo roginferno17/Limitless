@@ -2607,15 +2607,48 @@ static void injectTouch(int action, int x, int y) {
 }
 
 static HHOOK g_mouseHook = nullptr;
+static std::atomic<bool> g_islandRightSwallow{false};
+static std::atomic<uint64_t> g_islandRightSwallowTick{0};
+static bool screenPointInIslandPanel(POINT pt) {
+    int sx = 0, sy = 0;
+    screenToStream(pt.x, pt.y, sx, sy);
+    int l = g_app.islandRect[0].load(), t = g_app.islandRect[1].load();
+    int r = g_app.islandRect[2].load(), b = g_app.islandRect[3].load();
+    return r > l && b > t && sx >= l && sx <= r && sy >= t && sy <= b;
+}
 static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode == HC_ACTION && g_app.islandExpanded.load() && wParam != WM_MOUSEMOVE) {
+    if (nCode == HC_ACTION) {
         MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lParam;
-        if (wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONUP) {
-            int sx, sy;
-            screenToStream(ms->pt.x, ms->pt.y, sx, sy);
-            int l = g_app.islandRect[0].load(), t = g_app.islandRect[1].load();
-            int r = g_app.islandRect[2].load(), b = g_app.islandRect[3].load();
-            if (r > l && sx >= l && sx <= r && sy >= t && sy <= b) {
+        if (wParam == WM_MOUSEMOVE) {
+            // Defensive cleanup in case a swallowed right-button release never arrives (e.g. input blocked).
+            if (g_islandRightSwallow.load() && GetTickCount64() - g_islandRightSwallowTick.load() > 5000 &&
+                !(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) {
+                g_islandRightSwallow.store(false);
+                PostMessageW(g_hwnd, WM_APP + 10, 0, 0);
+            }
+            return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+        }
+        if (wParam == WM_RBUTTONDOWN) {
+            if (g_app.islandExpanded.load() && screenPointInIslandPanel(ms->pt)) {
+                g_islandRightSwallowTick.store(GetTickCount64());
+                g_islandRightSwallow.store(true);
+                sendCtrl(16, nullptr, 0); // IslandDismiss: collapse + require cursor to leave before hover re-arms
+                llog("island: right-click inside panel -> dismissed (right click swallowed, no background context click)");
+                return 1; // swallow right-button down
+            }
+        } else if (wParam == WM_RBUTTONUP) {
+            if (g_islandRightSwallow.exchange(false)) {
+                PostMessageW(g_hwnd, WM_APP + 10, 0, 0); // release hook now if panel already collapsed
+                return 1; // swallow the matching right-button up so no background context menu/click fires
+            }
+        } else if (wParam == WM_RBUTTONDBLCLK) {
+            if ((g_app.islandExpanded.load() && screenPointInIslandPanel(ms->pt)) || g_islandRightSwallow.load()) {
+                return 1;
+            }
+        } else if (g_app.islandExpanded.load() && (wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONUP)) {
+            if (screenPointInIslandPanel(ms->pt)) {
+                int sx = 0, sy = 0;
+                screenToStream(ms->pt.x, ms->pt.y, sx, sy);
                 uint8_t payload[22] = {};
                 payload[0] = (wParam == WM_LBUTTONDOWN) ? 0 : 2;
                 putU16(payload + 4, (uint16_t)sx);
@@ -2625,14 +2658,16 @@ static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 return 1; // swallow so the click never reaches the windows/game below
             }
         }
-        return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
     }
     return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
 }
 static void updateIslandHookOnUi() {
     // Island is available in every tablet mode (video may be stopped in native modes), so keep the
     // click-swallow hook installed whenever a session is connected and the Island panel is expanded.
-    bool want = g_app.connected.load() && g_app.islandExpanded.load();
+    // It stays just long enough after a right-click dismiss to swallow the paired right-button release.
+    bool connected = g_app.connected.load();
+    if (!connected) g_islandRightSwallow.store(false);
+    bool want = connected && (g_app.islandExpanded.load() || g_islandRightSwallow.load());
     if (want && !g_mouseHook) {
         g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, g_inst, 0);
     } else if (!want && g_mouseHook) {

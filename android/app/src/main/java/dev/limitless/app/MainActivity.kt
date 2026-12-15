@@ -312,6 +312,10 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         }
     }
 
+    override fun onIslandDismiss() {
+        runOnUiThread { island.dismissByHostRightClick() }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_CAMERA) {

@@ -30,6 +30,7 @@ interface ControlListener {
     fun onAudioState(active: Boolean) {}
     fun onCameraState(active: Boolean) {}
     fun onCameraPermissionRequest() {}
+    fun onIslandDismiss() {}
     fun onControlDisconnected() {}
 }
 
@@ -187,6 +188,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         listener?.onCameraState((p[0].toInt() and 0xFF) != 0)
                     }
                     Proto.T_CAMERA_REQ -> listener?.onCameraPermissionRequest()
+                    Proto.T_ISLAND_DISMISS -> listener?.onIslandDismiss()
                     else -> Log.d(TAG, "control msg type=${msg.type} len=${p.size}")
                 }
             }

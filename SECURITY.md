@@ -19,7 +19,10 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    arguments (length-limited, parsed, validated). There is **no** generic shell/command execution RPC.
    Hotkeys are sent as `SendInput` virtual-key combos from a fixed allowlist (modifier + single key).
 5. **No code injection** into games or other processes; no DLL loading into foreign processes; no kernel driver
-   of our own. Hooks used by Island live only inside our process and only while Island is expanded; Display Lock uses
+   of our own. Hooks used by Island live only inside our process and only while Island is expanded (plus the paired
+   right-button release immediately after a right-click dismiss; the hook is removed on release/disconnect/exit);
+   right-button down/up/dblclk inside the expanded panel are swallowed and sent only as the schema-fixed `IslandDismiss`
+   control message, never reaching background windows as a context click. Display Lock uses
    documented `ClipCursor` + global `RegisterHotKey` combos (default Ctrl+Alt+L toggle/unlock, configurable via registry;
    Ctrl+[ toggles Laptop; Ctrl+] toggles Tablet) and detects the `[ + ]` current-display toggle chord via documented
    `GetAsyncKeyState` polling in the existing 4 ms cursor thread (no keyboard hook).

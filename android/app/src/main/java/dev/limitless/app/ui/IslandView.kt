@@ -53,6 +53,7 @@ class IslandView(context: Context) : View(context) {
     private var dismissPending = false
     private var touchMode = false
     private var hoverHit: Hit? = null
+    private var suppressHoverUntilExit = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val hoverRunnable = Runnable { if (state == St.ARMED) { touchMode = false; expandNow() } }
@@ -132,10 +133,20 @@ class IslandView(context: Context) : View(context) {
         if (state == St.EXPANDED) collapseNow() else expandNow()
     }
 
+    /** Host right-click "peek": vanish immediately and stay gone until the cursor leaves the Island
+     * territory (activation zone + panel area), so the underlying button/tab can be clicked without the
+     * hover-expand re-opening the Island underneath the pointer. */
+    fun dismissByHostRightClick() {
+        if (state != St.EXPANDED) return
+        suppressHoverUntilExit = true
+        collapseNow()
+    }
+
     fun expandNow() {
         handler.removeCallbacks(hoverRunnable)
         handler.removeCallbacks(dismissRunnable)
         dismissPending = false
+        suppressHoverUntilExit = false
         if (state == St.EXPANDED) return
         state = St.EXPANDED
         hoverHit = null
@@ -194,17 +205,21 @@ class IslandView(context: Context) : View(context) {
     fun onHostCursor(x: Float, y: Float, visible: Boolean) {
         if (width == 0) return
         val inZone = visible && zoneRect().contains(x, y)
+        val inPanel = visible && panelFinal().contains(x, y)
+        if (suppressHoverUntilExit && (!inZone && !inPanel)) {
+            suppressHoverUntilExit = false
+        }
         when (state) {
             St.HIDDEN -> {
                 if (hoverHit != null) { hoverHit = null; invalidate() }
-                if (inZone) {
+                if (inZone && !suppressHoverUntilExit) {
                     state = St.ARMED
                     handler.removeCallbacks(hoverRunnable)
                     handler.postDelayed(hoverRunnable, hoverMs.toLong())
                 }
             }
             St.ARMED -> {
-                if (!inZone) {
+                if (!inZone || suppressHoverUntilExit) {
                     state = St.HIDDEN
                     handler.removeCallbacks(hoverRunnable)
                 }
@@ -212,8 +227,7 @@ class IslandView(context: Context) : View(context) {
             St.EXPANDED -> {
                 // Hover/panel state is derived from cursor coordinates so the pointer stays usable on
                 // the panel (host also keeps the cursor visible now; the tablet draws it above the Island).
-                val inPanel = panelFinal().contains(x, y)
-                val over = zoneRect().contains(x, y) || inPanel
+                val over = inZone || inPanel
                 val h = if (inPanel) hitTest(x, y) else null
                 if (h !== hoverHit) { hoverHit = h; invalidate() }
                 if (over) {

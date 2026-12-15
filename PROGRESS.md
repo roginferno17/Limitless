@@ -812,3 +812,54 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Final state**: Display Lock unlocked (`clip 0,0-3840,1200`), host running, Secondary Display streaming ~120 fps / 0 drops.
 - **Note**: when locked to Laptop, legacy (non-touch-aware) Win32 controls still click via Windows touch-to-mouse
   promotion, which adds ~0.6-0.8 s promotion latency observed in the probes; touch-aware apps receive `WM_POINTER` immediately.
+
+## 2026-12-15 - Session 32 (Island right-click "peek" dismiss: swallow the right click, collapse panel, latch hover until cursor leaves territory)
+
+### Request
+- When the expanded Island covers an interactable background control (e.g. a Chrome tab), right-clicking anywhere inside
+  the Island should make it vanish so the exposed control can be clicked right under the cursor.
+- That right click must be swallowed completely (never activate the background app/context menu).
+- After dismiss, hover-expand must not instantly reopen while the cursor is still over the Island area; the user wants to
+  move out of the Island territory and re-enter the invoke area to open it again.
+
+### Implementation
+- **Host (`windows/src/app/limitless.cpp`)**:
+  - Extended the existing Island `WH_MOUSE_LL` hook (`MouseHookProc`) with right-button handling:
+    - `WM_RBUTTONDOWN` inside the reported expanded Island rect: set `g_islandRightSwallow`, record tick, send new
+      control message type 16 (`IslandDismiss`, empty payload), log
+      `island: right-click inside panel -> dismissed (right click swallowed, no background context click)`, return 1.
+    - `WM_RBUTTONUP`: if swallow flag set, clear it, post `WM_APP+10` to refresh hook lifetime, return 1 (swallowed even
+      if panel already collapsed or cursor moved outside).
+    - `WM_RBUTTONDBLCLK`: swallowed while expanded inside panel or while swallow flag active.
+    - `WM_MOUSEMOVE`: defensive cleanup of stale swallow flag after 5 s when right button is no longer down.
+  - `updateIslandHookOnUi()` keeps the hook installed while `connected && (islandExpanded || islandRightSwallow)` so the
+    paired right-up is always swallowed after the tablet collapses the panel; clears swallow flag on disconnect; hook
+    still uninstalled when idle. Existing left-click forward-to-Island path unchanged.
+- **Protocol (`protocol/protocol.md`)**: host -> device control type `16 IslandDismiss` (empty) — collapse expanded Island
+  and latch hover until cursor exits Island territory.
+- **Android**:
+  - `Proto.kt`: `T_ISLAND_DISMISS = 16`.
+  - `ControlChannel.kt`: `ControlListener.onIslandDismiss()`; parse type 16.
+  - `MainActivity.kt`: `onIslandDismiss()` -> `island.dismissByHostRightClick()` on UI thread.
+  - `IslandView.kt`: added `suppressHoverUntilExit` latch; `dismissByHostRightClick()` sets latch + `collapseNow()`.
+    `onHostCursor()` clears latch only when cursor is outside both activation zone and panel rect; `HIDDEN` refuses to
+    arm while latched; `ARMED` cancels if latched; `expandNow()` clears latch. Cursor stays at its position, so the
+    underlying tab/button is immediately left-clickable after collapse.
+- **Docs**: ARCHITECTURE Island; SECURITY hook/right-click swallow; PIPELINE Phase 9; protocol; BENCHMARKS; PROGRESS.
+
+### Verified (live host + tablet `dd5697a0`, Secondary Display)
+- **Setup**: full-VDD topmost probe window logging mouse/context events; cursor made visible (`CURSOR_SUPPRESSED` cleared
+  with tiny cancelling relative mouse move); hovered top-center `(2880,30)` -> Island expanded (tablet screenshot showed
+  panel gradient pixels).
+- **Right-click on Island at `(2880,30)`**: host logged `island: right-click inside panel -> dismissed ...`; probe received
+  **0** `WM_RBUTTONDOWN/UP`, `WM_RBUTTONDBLCLK`, or `WM_CONTEXTMENU` events; cursor stayed exactly `2880,30`; screenshot
+  after 500 ms showed panel gone (cursor overlay still at hotspot).
+- **Hover re-arm latch**: cursor held still for 1 s at `(2880,30)` and wiggled `(2885,35)->(2880,30)` -> screenshot stayed
+  collapsed (no hover re-open). Moved out to `(2880,700)` then back to `(2880,30)` -> screenshot showed expanded panel
+  again (pink gradient pixels). Re-tested right-click in **lower panel** `(2880,200)`: moving directly into the activation
+  zone `(2880,30)` without leaving the panel rect stayed collapsed; leaving to `(2200,200)` and returning re-expanded.
+- **Immediate underlying click**: right-click at `(2880,200)`, wait 400 ms, left-click same point while cursor never moved
+  -> probe logged `LBUTTONDOWN`/`LBUTTONUP` at screen `2880,200`; zero right/context events. Left-click on Island empty
+  margin `(2320,150)` while expanded was swallowed (probe 0 events) and panel remained open.
+- **Final state**: right-click dismissed, cursor moved out, Island hidden, probe closed, cursor at `900,500`, click
+  `0,0-3840,1200` unlocked, host running, Secondary Display streaming ~120 fps / 0 drops, updated APK installed.
