@@ -326,14 +326,14 @@ class IslandView(context: Context) : View(context) {
         val bgAlpha = (255 * min(1f, t * 2.2f)).toInt()
 
         bgPaint.shader = LinearGradient(
-            left, top, left, top + curH,
-            intArrayOf(Color.argb(bgAlpha, 23, 23, 25), Color.argb(bgAlpha, 11, 11, 12), Color.argb(bgAlpha, 8, 8, 9)),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+            left, top, left + curW, top + curH,
+            intArrayOf(Color.argb(bgAlpha, 238, 0, 57), Color.argb(bgAlpha, 170, 0, 42), Color.argb(bgAlpha, 84, 9, 27)),
+            floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
         )
         canvas.drawRoundRect(left, top, left + curW, top + curH, radius, radius, bgPaint)
-        borderPaint.color = Color.argb((120 * min(1f, t * 2f)).toInt(), 242, 239, 233)
+        borderPaint.color = Color.argb((115 * min(1f, t * 2f)).toInt(), 255, 255, 255)
         canvas.drawRoundRect(left + 0.8f, top + 0.8f, left + curW - 0.8f, top + curH - 0.8f, radius, radius, borderPaint)
-        innerHiPaint.color = Color.argb((36 * t).toInt(), 255, 255, 255)
+        innerHiPaint.color = Color.argb((64 * t).toInt(), 255, 255, 255)
         canvas.drawRoundRect(left + 4.5f, top + 4.5f, left + curW - 4.5f, top + curH - 4.5f, (radius - 4f).coerceAtLeast(2f), (radius - 4f).coerceAtLeast(2f), innerHiPaint)
 
         // collapsed pill identity
@@ -343,11 +343,11 @@ class IslandView(context: Context) : View(context) {
             canvas.scale(1f, 1f)
             val cx = w / 2f
             val cy = top + pillH / 2f
-            val markCol = withAlpha(Palette.ACCENT, pillA)
-            val txtCol = withAlpha(Palette.TEXT, pillA)
+            val markCol = withAlpha(Palette.ON_GRADIENT, pillA)
+            val txtCol = withAlpha(Palette.ON_GRADIENT, pillA)
             Art.mark(canvas, cx - 86f, cy - 9f, 18f, markCol, 2.4f)
             Art.textC(canvas, "LIMITLESS", cx - 58f, cy, 17f, txtCol, Fonts.semi, spacing = 0.1f)
-            Art.dot(canvas, cx + 98f, cy, 3.5f, withAlpha(Palette.ACCENT, pillA * 0.9f))
+            Art.dot(canvas, cx + 98f, cy, 3.5f, withAlpha(Palette.PINK, pillA * 0.95f))
             canvas.restore()
         }
 
@@ -375,14 +375,14 @@ class IslandView(context: Context) : View(context) {
         val mode = modeProvider()
 
         // header
-        Art.mark(c, left, p.top + 32f, 22f, Palette.ACCENT, 2.6f)
-        Art.text(c, "LIMITLESS", left + 34f, p.top + 58f, 26f, Palette.TEXT, Fonts.semi, spacing = 0.05f)
+        Art.mark(c, left, p.top + 32f, 22f, Palette.ON_GRADIENT, 2.6f)
+        Art.text(c, "LIMITLESS", left + 34f, p.top + 58f, 26f, Palette.ON_GRADIENT, Fonts.semi, spacing = 0.05f)
         val status = statusLine()
         val sw = Art.measure(status, 17f, Fonts.mono, 0.08f)
         val live = AppState.controlConnected
-        Art.dot(c, right - sw - 18f, p.top + 49f, 4.5f, if (live) Palette.ACCENT else Palette.TEXT_FAINT)
-        Art.text(c, status, right, p.top + 56f, 17f, Palette.TEXT_DIM, Fonts.mono, Paint.Align.RIGHT, 0.08f)
-        Art.hr(c, left, right, p.top + 88f, Palette.LINE, 1.2f)
+        Art.dot(c, right - sw - 18f, p.top + 49f, 4.5f, if (live) Palette.PINK else Palette.ON_GRADIENT_FAINT)
+        Art.text(c, status, right, p.top + 56f, 17f, Palette.ON_GRADIENT_DIM, Fonts.mono, Paint.Align.RIGHT, 0.08f)
+        Art.hr(c, left, right, p.top + 88f, 0x33FFFFFF, 1.2f)
 
         // mode rail
         val colW = inner / 4f
@@ -391,17 +391,17 @@ class IslandView(context: Context) : View(context) {
             val selected = i == mode
             val pressed = downHit?.let { it.kind == 0 && it.value == i.toString() } == true
             val hot = hoverHit?.let { it.kind == 0 && it.value == i.toString() } == true
-            val col = if (selected || pressed || hot) Palette.TEXT else Palette.TEXT_DIM
-            Art.text(c, String.format(Locale.US, "%02d", i + 1), x, p.top + 140f, 14f, if (selected) Palette.ACCENT else if (hot || pressed) Palette.TEXT else Palette.TEXT_FAINT, Fonts.monoMedium, spacing = 0.06f)
+            val col = if (selected || pressed || hot) Palette.ON_GRADIENT else Palette.ON_GRADIENT_DIM
+            Art.text(c, String.format(Locale.US, "%02d", i + 1), x, p.top + 140f, 14f, if (selected) Palette.PINK else if (hot || pressed) Palette.ON_GRADIENT else Palette.ON_GRADIENT_FAINT, Fonts.monoMedium, spacing = 0.06f)
             val lw = Art.text(c, modeTabs[i], x + 36f, p.top + 140f, 19f, col, if (selected) Fonts.monoMedium else Fonts.mono, spacing = 0.1f)
             if (selected) {
                 Art.stroke.pathEffect = null
-                Art.stroke.color = Palette.ACCENT
+                Art.stroke.color = Palette.ON_GRADIENT
                 Art.stroke.strokeWidth = 2.6f
                 c.drawLine(x, p.top + 162f, x + min(colW - 24f, 36f + lw), p.top + 162f, Art.stroke)
             }
         }
-        Art.hr(c, left, right, p.top + 178f, Palette.LINE, 1.2f)
+        Art.hr(c, left, right, p.top + 178f, 0x33FFFFFF, 1.2f)
 
         // quick actions
         val cw = inner / quicks.size
@@ -413,15 +413,14 @@ class IslandView(context: Context) : View(context) {
             val hot = hoverHit?.let { it.kind == 1 && it.value == i.toString() } == true
             val active = pressed || hot
             val r = 25f
-            fillPaint.color = if (active) 0xFF232326.toInt() else 0xFF17171A.toInt()
+            fillPaint.color = if (active) 0xF2FFFFFF.toInt() else 0x38FFFFFF
             c.drawCircle(cx, cy, r, fillPaint)
-            borderPaint.color = if (active) Palette.ACCENT else Palette.LINE
+            borderPaint.color = if (active) Palette.ON_GRADIENT else 0x66FFFFFF
             borderPaint.strokeWidth = 1.5f
             c.drawCircle(cx, cy, r, borderPaint)
-            val baseIcon = if (q.danger) Art.mix(Palette.TEXT_DIM, Palette.ERROR, 0.75f) else Palette.TEXT_DIM
-            val iconCol = if (active) (if (q.danger) Palette.ERROR else Palette.ACCENT) else baseIcon
+            val iconCol = if (active) (if (q.danger) Palette.ACCENT else Palette.BURGUNDY) else Palette.ON_GRADIENT
             Icons.draw(c, q.icon, cx, cy, 22f, iconCol, 2.1f)
-            Art.text(c, q.label, cx, cy + 54f, 14f, if (active) Palette.TEXT else Palette.TEXT_DIM, Fonts.mono, Paint.Align.CENTER, 0.1f)
+            Art.text(c, q.label, cx, cy + 54f, 14f, if (active) Palette.ON_GRADIENT else Palette.ON_GRADIENT_DIM, Fonts.mono, Paint.Align.CENTER, 0.1f)
         }
     }
 

@@ -14,21 +14,21 @@ import java.util.Locale
 
 /** Phase 1 HUD: native overlay above the decoded SurfaceView showing live stream proof stats. */
 class OverlayView(context: Context) : View(context) {
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(168, 4, 6, 14) }
-    private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(84, 130, 255) }
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(238, 255, 255, 255) }
+    private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(238, 0, 57) }
     private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(150, 180, 255)
+        color = Color.rgb(84, 9, 27)
         textSize = 30f
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         letterSpacing = 0.12f
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(232, 236, 248)
+        color = Color.rgb(42, 35, 38)
         textSize = 30f
         typeface = Typeface.MONOSPACE
     }
     private val dimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(140, 150, 175)
+        color = Color.rgb(110, 90, 98)
         textSize = 24f
         typeface = Typeface.MONOSPACE
     }

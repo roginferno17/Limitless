@@ -8,7 +8,7 @@ Xiaomi Pad 5 (Snapdragon 860) driven by an ASUS TUF F15 (i7-12700H + RTX 4060) o
 - **Windows host**: C++20, Win32, Direct2D/DirectWrite UI, DXGI Desktop Duplication → D3D11 VideoProcessor (BGRA→NV12 on GPU) → NVENC HEVC DIRECTX zero-copy (AVX2 + CUDA CPU fallback).
 - **Android app**: Kotlin, zero-dependency custom Views + hardware-accelerated Canvas UI, MediaCodec hardware decode → SurfaceTexture → GLSurfaceView RGB quad (real 120 Hz presentation at 2560x1600; median 8.33 ms frame latch).
 - **Virtual display**: release-signed IddCx Virtual Display Driver (MIT) — genuine Windows extended display.
-- **Design**: "Obsidian Instrument" — near-black warm ink, paper white, one signal orange, bundled Geist + Geist Mono type, custom line icons, machined double-bezel panels.
+- **Design**: "Textured Infinity" — `#EE0039` crimson bleeding into `#54091B` burgundy gradients, clean paper-white surfaces with soft blush shadows, white/frosted pills, charcoal ink, bundled Geist + Geist Mono type, custom line icons, infinity-ring app icon (Windows `.ico` + Android adaptive launcher icon).
 - **Transport**: `adb forward` loopback tunnels (video 44001, control 44002, telemetry 44003), protocol in `protocol/protocol.md`.
 
 Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `PROGRESS.md`, `SECURITY.md`,

@@ -173,10 +173,10 @@ class CursorView(context: Context) : View(context) {
                 val ph = hudRect.height() - 4f * u
                 val px = hudRect.left + 2f * u
                 val py = hudRect.top + 2f * u
-                pill.color = 0xB809090A.toInt()
+                pill.color = 0xF5FFFFFF.toInt()
                 canvas.drawRoundRect(RectF(px, py, px + (hudRect.width() - 4f * u), py + ph), ph / 2f, ph / 2f, pill)
-                pillStroke.color = 0x24F2EFE9
-                pillStroke.strokeWidth = 1.2f * u
+                pillStroke.color = Palette.LINE
+                pillStroke.strokeWidth = 1.4f * u
                 canvas.drawRoundRect(RectF(px, py, px + (hudRect.width() - 4f * u), py + ph), ph / 2f, ph / 2f, pillStroke)
                 Art.dot(canvas, px + 22f * u, py + ph / 2f, 4f * u, if (hudLive) Palette.ACCENT else Palette.TEXT_FAINT)
                 Art.textC(canvas, hudText, px + 38f * u, py + ph / 2f, 17f * u, Palette.TEXT, Fonts.mono, spacing = 0.06f)

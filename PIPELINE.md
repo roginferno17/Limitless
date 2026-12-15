@@ -6,6 +6,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Repo, git, docs set, protocol spec v1
 - [x] Environment verified; device guard policy; approvals recorded
 - [x] Design system overhaul ("Obsidian Instrument"): shared `Theme.kt` palette + Geist/Geist Mono type + machined panels, 19 custom vector icons, redesigned Direct2D host window, Six Eyes / Control Deck / Hybrid dashboards, Island, cursor HUD, branded confirm sheet (verified on device 2026-12-15)
+- [x] Re-theme both apps to "Textured Infinity" (session 19): crimson `#EE0039` -> burgundy `#54091B` diagonal gradient wave/cards/pills, clean paper-white cards with soft blush shadows, white capsule controls, charcoal ink; updated host Direct2D UI (light titlebar), Six Eyes / Deck / Hybrid / Island / Bench overlay / Confirm sheet / Cursor HUD; infinity-ring app icon from `Textured Infinity Within Burgundy Brush Ring.png` embedded as Windows `.ico` + Android adaptive/legacy mipmaps (verified 2026-12-15)
 
 ## Phase 1 — 120 fps decoder + USB proof `[~]`
 - [x] Android app skeleton + protocol v1 video/control/telemetry

@@ -83,7 +83,7 @@ class BenchOverlayView(context: Context) : View(context) {
         if (width == 0) return
         val u = width / 2560f
         val panel = RectF(30f * u, 30f * u, 1210f * u, 550f * u)
-        Art.panel(canvas, panel, 30f * u, u)
+        Art.gradientPanel(canvas, panel, 30f * u, u)
 
         val left = 70f * u
         val right = 1170f * u
@@ -95,20 +95,20 @@ class BenchOverlayView(context: Context) : View(context) {
         val hostSent = pc?.sendFps?.takeIf { live }
 
         // header
-        Art.mark(canvas, left, top + 2f * u, 20f * u, Palette.ACCENT, 2.5f * u)
-        val bw = Art.text(canvas, "BENCHMARK", left + 32f * u, top + 24f * u, 24f * u, Palette.TEXT, Fonts.semi, spacing = 0.04f)
+        Art.mark(canvas, left, top + 2f * u, 20f * u, Palette.ON_GRADIENT, 2.5f * u)
+        val bw = Art.text(canvas, "BENCHMARK", left + 32f * u, top + 24f * u, 24f * u, Palette.ON_GRADIENT, Fonts.semi, spacing = 0.04f)
         val divX = left + 32f * u + bw + 22f * u
-        Art.vr(canvas, divX, top + 4f * u, top + 28f * u, Palette.LINE, 1.4f * u)
-        Art.text(canvas, "DUAL SCREEN", divX + 16f * u, top + 24f * u, 15f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
+        Art.vr(canvas, divX, top + 4f * u, top + 28f * u, 0x40FFFFFF, 1.4f * u)
+        Art.text(canvas, "DUAL SCREEN", divX + 16f * u, top + 24f * u, 15f * u, Palette.ON_GRADIENT_DIM, Fonts.monoMedium, spacing = 0.14f)
         val status = if (live) "BOTH SCREENS LIVE" else "STANDBY"
         val sw = Art.measure(status, 15f * u, Fonts.monoMedium, 0.12f)
-        Art.dot(canvas, right - sw - 18f * u, top + 18f * u, 4.5f * u, if (live) Palette.ACCENT else Palette.TEXT_FAINT)
-        Art.text(canvas, status, right, top + 24f * u, 15f * u, if (live) Palette.TEXT_DIM else Palette.TEXT_FAINT, Fonts.monoMedium, Paint.Align.RIGHT, 0.12f)
-        Art.hr(canvas, left, right, top + 58f * u, Palette.LINE, 1.2f * u)
+        Art.dot(canvas, right - sw - 18f * u, top + 18f * u, 4.5f * u, if (live) Palette.PINK else Palette.ON_GRADIENT_FAINT)
+        Art.text(canvas, status, right, top + 24f * u, 15f * u, if (live) Palette.ON_GRADIENT_DIM else Palette.ON_GRADIENT_FAINT, Fonts.monoMedium, Paint.Align.RIGHT, 0.12f)
+        Art.hr(canvas, left, right, top + 58f * u, 0x33FFFFFF, 1.2f * u)
 
         val ct = top + 82f * u
         val midX = (left + right) / 2f
-        Art.vr(canvas, midX, ct + 2f * u, ct + 256f * u, Palette.LINE_SOFT, 1.2f * u)
+        Art.vr(canvas, midX, ct + 2f * u, ct + 256f * u, 0x26FFFFFF, 1.2f * u)
 
         fun fpsStr(v: Double?): String = if (v != null) String.format(Locale.US, "%.1f", v) else "N/A"
         fun cell(v: String?): String = v ?: "N/A"
@@ -138,16 +138,16 @@ class BenchOverlayView(context: Context) : View(context) {
 
         // dual FPS history strip
         val stripLineY = ct + 270f * u
-        Art.hr(canvas, left, right, stripLineY, Palette.LINE_SOFT, 1.2f * u)
+        Art.hr(canvas, left, right, stripLineY, 0x26FFFFFF, 1.2f * u)
         val legendCy = stripLineY + 12f * u
         run {
             val tw = Art.measure("TABLET", 14f * u, Fonts.mono, 0.08f)
-            Art.textC(canvas, "TABLET", right - tw, legendCy, 14f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.08f)
-            canvas.drawLine(right - tw - 26f * u, legendCy, right - tw - 10f * u, legendCy, linePaint(Palette.TEXT, 2f * u))
+            Art.textC(canvas, "TABLET", right - tw, legendCy, 14f * u, Palette.ON_GRADIENT_DIM, Fonts.mono, spacing = 0.08f)
+            canvas.drawLine(right - tw - 26f * u, legendCy, right - tw - 10f * u, legendCy, linePaint(Palette.PINK, 2f * u))
             val lx = right - tw - 36f * u
             val hw = Art.measure("HOST", 14f * u, Fonts.mono, 0.08f)
-            Art.textC(canvas, "HOST", lx - hw, legendCy, 14f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.08f)
-            canvas.drawLine(lx - hw - 26f * u, legendCy, lx - hw - 10f * u, legendCy, linePaint(Palette.ACCENT, 2f * u))
+            Art.textC(canvas, "HOST", lx - hw, legendCy, 14f * u, Palette.ON_GRADIENT_DIM, Fonts.mono, spacing = 0.08f)
+            canvas.drawLine(lx - hw - 26f * u, legendCy, lx - hw - 10f * u, legendCy, linePaint(Palette.ON_GRADIENT, 2f * u))
         }
         val chart = RectF(left, stripLineY + 30f * u, right, 524f * u)
         drawChart(canvas, chart, u)
@@ -168,13 +168,13 @@ class BenchOverlayView(context: Context) : View(context) {
         title: String, unit: String, big: String, bigLive: Boolean, accentDot: Boolean,
         labels: Array<String>, values: Array<String>
     ) {
-        Art.dot(c, x0 + 5f * u, ct + 10f * u, 4.2f * u, if (bigLive) (if (accentDot) Palette.ACCENT else Palette.TEXT) else Palette.TEXT_FAINT)
-        Art.text(c, title, x0 + 16f * u, ct + 16f * u, 17f * u, if (bigLive) Palette.TEXT else Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
-        Art.text(c, unit, x1, ct + 16f * u, 14f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
+        Art.dot(c, x0 + 5f * u, ct + 10f * u, 4.2f * u, if (bigLive) (if (accentDot) Palette.PINK else Palette.ON_GRADIENT) else Palette.ON_GRADIENT_FAINT)
+        Art.text(c, title, x0 + 16f * u, ct + 16f * u, 17f * u, if (bigLive) Palette.ON_GRADIENT else Palette.ON_GRADIENT_DIM, Fonts.monoMedium, spacing = 0.14f)
+        Art.text(c, unit, x1, ct + 16f * u, 14f * u, Palette.ON_GRADIENT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
 
         val bigSize = 84f * u
-        val bw = Art.text(c, big, x0 - 2f * u, ct + 102f * u, bigSize, if (bigLive) Palette.TEXT else Palette.TEXT_FAINT, Fonts.semi, spacing = -0.03f)
-        if (bigLive) Art.text(c, "FPS", x0 - 2f * u + bw + 12f * u, ct + 102f * u, 24f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.1f)
+        val bw = Art.text(c, big, x0 - 2f * u, ct + 102f * u, bigSize, if (bigLive) Palette.ON_GRADIENT else Palette.ON_GRADIENT_FAINT, Fonts.semi, spacing = -0.03f)
+        if (bigLive) Art.text(c, "FPS", x0 - 2f * u + bw + 12f * u, ct + 102f * u, 24f * u, Palette.ON_GRADIENT_DIM, Fonts.monoMedium, spacing = 0.1f)
 
         val cellW = (x1 - x0 - 18f * u) / 2f
         for (k in 0 until 4) {
@@ -182,15 +182,15 @@ class BenchOverlayView(context: Context) : View(context) {
             val row = k / 2
             val cx = x0 + col * (cellW + 18f * u)
             val ly = ct + 140f * u + row * 76f * u
-            Art.text(c, labels[k], cx, ly, 14f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.14f)
+            Art.text(c, labels[k], cx, ly, 14f * u, Palette.ON_GRADIENT_FAINT, Fonts.mono, spacing = 0.14f)
             val isNa = values[k] == "N/A"
-            Art.text(c, values[k], cx, ly + 38f * u, 31f * u, if (isNa) Palette.TEXT_FAINT else Palette.TEXT, Fonts.medium, spacing = -0.01f)
+            Art.text(c, values[k], cx, ly + 38f * u, 31f * u, if (isNa) Palette.ON_GRADIENT_FAINT else Palette.ON_GRADIENT, Fonts.medium, spacing = -0.01f)
         }
     }
 
     private fun drawChart(c: Canvas, r: RectF, u: Float) {
         if (hostHist.size < 2) {
-            Art.text(c, "FPS HISTORY / BOTH SCREENS", r.centerX(), r.centerY() + 6f * u, 15f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.16f)
+            Art.text(c, "FPS HISTORY / BOTH SCREENS", r.centerX(), r.centerY() + 6f * u, 15f * u, Palette.ON_GRADIENT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.16f)
             return
         }
         var mn = Float.MAX_VALUE
@@ -206,7 +206,7 @@ class BenchOverlayView(context: Context) : View(context) {
             mn -= pad
             mx += pad
         }
-        Art.hr(c, r.left, r.right, r.bottom, Palette.LINE_SOFT, 1.0f * u)
+        Art.hr(c, r.left, r.right, r.bottom, 0x26FFFFFF, 1.0f * u)
         val n = hostHist.size
 
         fun build(hist: ArrayDeque<Float>, fill: Boolean): Path? {
@@ -247,7 +247,7 @@ class BenchOverlayView(context: Context) : View(context) {
         if (hostArea != null) {
             Art.fill.shader = LinearGradient(
                 0f, r.top, 0f, r.bottom,
-                intArrayOf(0x3DFF4D1F, 0x05FF4D1F), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+                intArrayOf(0x4DFFFFFF, 0x05FFFFFF), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
             )
             Art.fill.alpha = 255
             c.drawPath(hostArea, Art.fill)
@@ -256,13 +256,13 @@ class BenchOverlayView(context: Context) : View(context) {
         val tabLine = build(tabHist, false)
         if (tabLine != null) {
             Art.stroke.pathEffect = null
-            Art.stroke.color = Palette.TEXT
+            Art.stroke.color = Palette.PINK
             Art.stroke.strokeWidth = 2.2f * u
             c.drawPath(tabLine, Art.stroke)
         }
         val hostLine = build(hostHist, false)
         if (hostLine != null) {
-            Art.stroke.color = Palette.ACCENT
+            Art.stroke.color = Palette.ON_GRADIENT
             Art.stroke.strokeWidth = 2.8f * u
             c.drawPath(hostLine, Art.stroke)
         }
@@ -274,14 +274,15 @@ class BenchOverlayView(context: Context) : View(context) {
             return x to y
         }
         endPoint(hostHist)?.let { (x, y) ->
-            Art.dot(c, x, y, 5.5f * u, Palette.ACCENT)
-            Art.fill.color = Palette.CORE
+            Art.dot(c, x, y, 5.5f * u, Palette.ON_GRADIENT)
+            Art.fill.shader = null
+            Art.fill.color = Palette.BURGUNDY
             Art.fill.alpha = 255
             c.drawCircle(x, y, 2f * u, Art.fill)
         }
         endPoint(tabHist)?.let { (x, y) ->
-            Art.dot(c, x, y, 5f * u, Palette.TEXT)
-            Art.fill.color = Palette.CORE
+            Art.dot(c, x, y, 5f * u, Palette.PINK)
+            Art.fill.color = Palette.BURGUNDY
             Art.fill.alpha = 255
             c.drawCircle(x, y, 2f * u, Art.fill)
         }

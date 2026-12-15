@@ -484,3 +484,35 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Power Sync in portrait**: 60 FPS -> VDD `1200x1920 -> 60Hz rc=0` (orientation preserved), stream 60.0 fps, devFps 59.8-60.3, E2E 26 ms, drops 0; AUTO/120 -> VDD `1200x1920 -> 120Hz rc=0`, stream 120.0 fps, E2E 36-37 ms, drops 0.
 - **CPU fallback (`LIMITLESS_GPU=0`)**: rotated software path produces upright portrait image (~87 fps software rate; logged `CPU staging path active`, explicit fallback not silent).
 - **Startup reconciliation**: host started with VDD persisted portrait while tablet was landscape; tablet orientation message switched VDD to landscape and streaming settled to ~120 fps, drops 0. Tablet logcat 0 fatal/codec errors.
+
+
+## 2026-12-15 - Session 19 ("Textured Infinity" theme for both apps + infinity-ring app icons)
+
+### Request
+- Restyle both the Windows host app and Android app to match the supplied reference palette/composition (`#ee0039` bright crimson bleeding into `#54091b` burgundy, diagonal gradient wave, clean white lower area, large rounded gradient card, white pill labels, charcoal text) and use gradients in the same manner. Use `Textured Infinity Within Burgundy Brush Ring.png` as the app icon for both the tablet app and laptop app.
+
+### Fix
+- **Android theme (`ui/Theme.kt`)**:
+  - New `Palette`: `BG #FBF8F9`, `BG_BOTTOM #F7EEF1`, `SHELL #FFF5F7`, `CORE #FFFFFF`, `CORE_HOVER #FDEBF0`, `TEXT #2A2326`, `TEXT_DIM #6E5A62`, `TEXT_FAINT #9A8A90`, `LINE #EADCE0`, `LINE_SOFT #F3E8EC`, `ACCENT #EE0039`, `ACCENT_DARK #B3002B`, `BURGUNDY #54091B`, `PINK #FFD6DF`, on-gradient whites.
+  - `Art.background()`: diagonal burgundy gradient wave (~57% left / ~40% right with soft shadow edge) over paper/blush lower area + subtle grain. `Art.panel()`: white/blush rounded cards with layered soft burgundy shadow/hairline card border. Added `Art.gradientPanel()` (`#EE0039 -> #B0002C -> #54091B`, rounded, shadow/sheen) and `Art.gradientPill()` capsules. `Art.mark()` now draws the infinity loop mark. Fixed paint alpha handling so gradient cards are fully opaque.
+- **Android views**:
+  - `DashboardView`: white header on gradient; dynamic `sectionLabel` (white over gradient, dark below); gradient hero cards in Six Eyes/Hybrid with white/blush text + white/pink chart; white panels with dark ink throughout; pressed keys pale blush; primary media circle gradient with white icon.
+  - `CursorView`: HUD pill now white with dark text, blush hairline and crimson status dot.
+  - `IslandView`: gradient burgundy panel, white text/underline, translucent white quick-action circles, white active pill with burgundy/crimson icon.
+  - `BenchOverlayView`: gradient board with white/pink metrics, chart lines and legend.
+  - `ConfirmOverlay`: white sheet, blush cancel pill, gradient confirm pill; `OverlayView` colors updated too.
+- **Windows host theme (`windows/src/app/limitless.cpp`)**:
+  - Direct2D UI recolored/recomposed: paper-white canvas, diagonal `#EE0039 -> #54091B` gradient header wave with soft shadow, light DWM caption (`RGB(251,248,249)`), white capsule CTA (`LAUNCH`/`STOP STREAM`) with crimson trailing circle, 3-stop gradient rounded benchmark hero card with white/blush metrics + white/pink chart, white row cards with soft shadows, gradient active pills for bitrate/power/display lock, white cards + dark text, light window background brush. Brand mark now infinity loops.
+- **App icons**:
+  - Generated `windows/assets/limitless.ico` (16/20/24/32/40/48/64/128/256) from the supplied PNG (transparent art composited onto deep ink rounded square) and `windows/limitless.rc` (`1 ICON "assets/limitless.ico"`), enabled `RC` language in `windows/CMakeLists.txt`, loaded icon into window class (`hIcon`/`hIconSm`) so exe/taskbar/titlebar use it.
+  - Generated Android adaptive icon: `res/mipmap-anydpi-v26/ic_launcher.xml` + `ic_launcher_round.xml`, `res/drawable/ic_launcher_foreground.png` (432 px, artwork within safe zone), `res/values/colors.xml` background `#060304`, legacy `mipmap-mdpi..xxxhdpi` PNGs; manifest declares `android:icon`/`android:roundIcon`.
+- **Docs**: README/ARCHITECTURE/PIPELINE/BENCHMARKS updated.
+
+### Verified
+- Host console screenshot: gradient wave header, white capsule STOP STREAM, gradient hero card, white cards and gradient active bitrate/power pills, light titlebar with infinity icon; 120 fps streaming unaffected.
+- Tablet Secondary Display screenshot: white HUD pill (`119.4 FPS / 67.2 ms / 0 DROP`) + crimson dot; streaming resumed after modes.
+- Tablet Six Eyes / Control Deck / Hybrid screenshots: white cards with dark ink, gradient hero card (Six Eyes/Hybrid), gradient primary play circle, dynamic section labels readable over both gradient and white areas, infinity brand mark.
+- Island expanded screenshot: gradient burgundy panel, white mode rail/actions, translucent circles.
+- Bench overlay screenshot: gradient board, white/pink dual-screen metrics and chart.
+- Confirm sheet screenshot: white card, blush CANCEL, gradient CONFIRM, burgundy scrim; CANCEL dismissed cleanly.
+- Windows exe icon extraction confirmed 32 px infinity icon embedded; Android APK contains adaptive/legacy launcher resources; tablet logcat 0 fatal/codec errors; host 120 fps / 0 drops after re-theme.

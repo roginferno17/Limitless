@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Limitless LANGUAGES CXX)
+project(Limitless LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,6 +27,7 @@ target_link_libraries(limitless_pattern_host PRIVATE ws2_32 winmm)
 add_executable(Limitless WIN32
     src/app/limitless.cpp
     src/app/nv12conv.cpp
+    limitless.rc
 )
 set_source_files_properties(src/app/nv12conv.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 target_include_directories(Limitless PRIVATE

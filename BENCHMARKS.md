@@ -297,3 +297,9 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 | Power Sync in portrait | 60 FPS: `VDD 1200x1920 -> 60Hz rc=0`, stream 60.0 fps, devFps 59.8-60.3, E2E 26 ms, drops 0. AUTO/120: `VDD 1200x1920 -> 120Hz rc=0`, stream 120.0 fps, E2E 36-37 ms, drops 0. Orientation stays portrait through both. |
 | Startup reconciliation | VDD left portrait from prior run: host launched, tablet reported landscape -> switched VDD to landscape `rc=0`, streamed ~120 fps 0 drops. |
 | CPU fallback (`LIMITLESS_GPU=0`) | Upright portrait output via `rotateBgraCpu` + `convertBgraToNv12`; software rate ~87 fps (expected explicit fallback, logged `CPU staging path active`). |
+
+
+### Session 19 re-theme & app icon verification (2026-12-15)
+- **Visual QA (screenshots)**: host console (paper canvas, diagonal `#EE0039 -> #54091B` header wave, gradient hero card, white capsule CTA, white cards with gradient active pills, light caption + infinity titlebar icon); tablet Secondary HUD white pill with dark ink; Six Eyes (gradient hero + white metrics), Deck (white tiles, white panels, gradient play circle), Hybrid (gradient hero + white tiles), Island (gradient panel, white text/circles), Bench overlay (gradient board), Confirm sheet (white card + gradient CONFIRM + blush CANCEL).
+- **Icons**: `windows/assets/limitless.ico` generated from supplied PNG, embedded via `limitless.rc`, extracted 32 px icon verified; Android adaptive foreground/background + legacy mipmap resources packed in APK and referenced by manifest.
+- **Runtime unchanged**: host streaming resumed at 119.9-120.1 fps, 0 drops, skip 0 after returning from native modes; tablet 0 fatal/codec errors.

@@ -3745,26 +3745,70 @@ static void uiRender() {
     uiBuildButtons(w);
     g_rt->BeginDraw();
     g_rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    g_rt->Clear(col(0x070708));
+    g_rt->Clear(col(0xFBF8F9));
 
     auto solid = [&](UINT32 rgb, float a = 1.0f) {
         ComPtr<ID2D1SolidColorBrush> b;
         g_rt->CreateSolidColorBrush(col(rgb, a), &b);
         return b;
     };
-    ComPtr<ID2D1SolidColorBrush> bText = solid(0xF2EFE9), bDim = solid(0x8E8B84), bFaint = solid(0x56544E);
-    ComPtr<ID2D1SolidColorBrush> bAccent = solid(0xFF4D1F), bError = solid(0xFF6B5A), bShell = solid(0x111112);
-    ComPtr<ID2D1SolidColorBrush> bCore = solid(0x0B0B0C), bCoreHover = solid(0x161618), bLine = solid(0x1D1D1F);
-    ComPtr<ID2D1SolidColorBrush> bLineSoft = solid(0x161618), bHi = solid(0xFFFFFF, 0.07f), bBlack = solid(0x0A0A0B);
+    ComPtr<ID2D1SolidColorBrush> bText = solid(0x2A2326), bDim = solid(0x6E5A62), bFaint = solid(0x9A8A90);
+    ComPtr<ID2D1SolidColorBrush> bAccent = solid(0xEE0039), bError = solid(0xB00020), bShell = solid(0xFFF5F7);
+    ComPtr<ID2D1SolidColorBrush> bCore = solid(0xFFFFFF), bCoreHover = solid(0xFDEBF0), bLine = solid(0xEADCE0);
+    ComPtr<ID2D1SolidColorBrush> bLineSoft = solid(0xF3E8EC), bHi = solid(0xFFFFFF, 0.95f), bBlack = solid(0x2A2326);
+    ComPtr<ID2D1SolidColorBrush> bOn = solid(0xFFFFFF), bOnDim = solid(0xFFFFFF, 0.74f), bOnFaint = solid(0xFFFFFF, 0.50f);
+    ComPtr<ID2D1SolidColorBrush> bPink = solid(0xFFD6DF), bOnLine = solid(0xFFFFFF, 0.24f), bOnLineSoft = solid(0xFFFFFF, 0.13f);
+    ComPtr<ID2D1SolidColorBrush> bShadow = solid(0x54091B, 0.11f), bShadowSoft = solid(0x54091B, 0.06f);
 
-    // warm signal glow, top-left
+    // Reference-style background: diagonal crimson -> burgundy gradient wave over clean paper-white.
     {
-        D2D1_GRADIENT_STOP stops[2] = {{0.0f, col(0xFF4D1F, 0.075f)}, {1.0f, col(0xFF4D1F, 0.0f)}};
-        ComPtr<ID2D1GradientStopCollection> gsc;
-        g_rt->CreateGradientStopCollection(stops, 2, &gsc);
-        ComPtr<ID2D1RadialGradientBrush> glow;
-        if (SUCCEEDED(g_rt->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(w * 0.11f, -40.0f), D2D1::Point2F(0, 0), 620.0f, 420.0f), gsc.Get(), &glow))) {
-            g_rt->FillRectangle(D2D1::RectF(0, 0, w, h), glow.Get());
+        const float yL = 338.0f, yR = 286.0f;
+        ComPtr<ID2D1PathGeometry> band, shadow;
+        if (SUCCEEDED(g_d2dFactory->CreatePathGeometry(&shadow))) {
+            ComPtr<ID2D1GeometrySink> sk;
+            if (SUCCEEDED(shadow->Open(&sk))) {
+                sk->BeginFigure(D2D1::Point2F(0, yL), D2D1_FIGURE_BEGIN_FILLED);
+                sk->AddLine(D2D1::Point2F(w, yR));
+                sk->AddLine(D2D1::Point2F(w, yR + 40.0f));
+                sk->AddLine(D2D1::Point2F(0, yL + 40.0f));
+                sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sk->Close();
+                D2D1_GRADIENT_STOP gs[2] = {{0.0f, col(0x54091B, 0.18f)}, {1.0f, col(0x54091B, 0.0f)}};
+                ComPtr<ID2D1GradientStopCollection> gsc;
+                g_rt->CreateGradientStopCollection(gs, 2, &gsc);
+                ComPtr<ID2D1LinearGradientBrush> shb;
+                if (SUCCEEDED(g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, yR), D2D1::Point2F(0, yL + 40.0f)), gsc.Get(), &shb))) {
+                    g_rt->FillGeometry(shadow.Get(), shb.Get());
+                }
+            }
+        }
+        if (SUCCEEDED(g_d2dFactory->CreatePathGeometry(&band))) {
+            ComPtr<ID2D1GeometrySink> sk;
+            if (SUCCEEDED(band->Open(&sk))) {
+                sk->BeginFigure(D2D1::Point2F(0, 0), D2D1_FIGURE_BEGIN_FILLED);
+                sk->AddLine(D2D1::Point2F(w, 0));
+                sk->AddLine(D2D1::Point2F(w, yR));
+                sk->AddLine(D2D1::Point2F(0, yL));
+                sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sk->Close();
+                D2D1_GRADIENT_STOP gs[4] = {
+                    {0.0f, col(0xEE0039)}, {0.42f, col(0xCB0032)}, {0.74f, col(0x890022)}, {1.0f, col(0x54091B)}
+                };
+                ComPtr<ID2D1GradientStopCollection> gsc;
+                g_rt->CreateGradientStopCollection(gs, 4, &gsc);
+                ComPtr<ID2D1LinearGradientBrush> gb;
+                if (SUCCEEDED(g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(w, yL)), gsc.Get(), &gb))) {
+                    g_rt->FillGeometry(band.Get(), gb.Get());
+                }
+                // soft paper blush over the lower background
+                D2D1_GRADIENT_STOP bgStops[2] = {{0.0f, col(0xFFFFFF, 0.0f)}, {1.0f, col(0xF7EEF1, 1.0f)}};
+                ComPtr<ID2D1GradientStopCollection> bgGsc;
+                g_rt->CreateGradientStopCollection(bgStops, 2, &bgGsc);
+                ComPtr<ID2D1LinearGradientBrush> bgBr;
+                if (SUCCEEDED(g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 480.0f), D2D1::Point2F(0, h)), bgGsc.Get(), &bgBr))) {
+                    g_rt->FillRectangle(D2D1::RectF(0, 480.0f, w, h), bgBr.Get());
+                }
+            }
         }
     }
 
@@ -3791,18 +3835,46 @@ static void uiRender() {
         g_rt->DrawLine(D2D1::Point2F(x, y0), D2D1::Point2F(x, y1), br, sw);
     };
     auto panel = [&](const D2D1_RECT_F& r, float rad) {
+        fillRR(D2D1::RectF(r.left - 4, r.top + 7, r.right + 4, r.bottom + 13), rad + 4, bShadowSoft.Get());
+        fillRR(D2D1::RectF(r.left + 1, r.top + 8, r.right - 1, r.bottom + 8), rad, bShadow.Get());
         fillRR(r, rad, bShell.Get());
         strokeRR(r, rad, bLine.Get(), 1.0f);
-        D2D1_RECT_F ir = {r.left + 3, r.top + 3, r.right - 3, r.bottom - 3};
-        fillRR(ir, rad - 3, bCore.Get());
+        D2D1_RECT_F ir = {r.left + 2.5f, r.top + 2.5f, r.right - 2.5f, r.bottom - 2.5f};
+        fillRR(ir, rad - 2.5f, bCore.Get());
         hline(ir.left + 18, ir.right - 18, ir.top + 1.0f, bHi.Get(), 1.0f);
     };
+    auto gradientCard = [&](const D2D1_RECT_F& r, float rad) {
+        fillRR(D2D1::RectF(r.left - 5, r.top + 9, r.right + 5, r.bottom + 18), rad + 5, bShadowSoft.Get());
+        fillRR(D2D1::RectF(r.left + 2, r.top + 13, r.right - 2, r.bottom + 13), rad, bShadow.Get());
+        D2D1_GRADIENT_STOP gs[3] = {
+            {0.0f, col(0xEE0039)}, {0.46f, col(0xB0002C)}, {1.0f, col(0x54091B)}
+        };
+        ComPtr<ID2D1GradientStopCollection> gsc;
+        g_rt->CreateGradientStopCollection(gs, 3, &gsc);
+        ComPtr<ID2D1LinearGradientBrush> gb;
+        if (SUCCEEDED(g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)), gsc.Get(), &gb))) {
+            fillRR(r, rad, gb.Get());
+        }
+        ComPtr<ID2D1SolidColorBrush> edge = solid(0xFFFFFF, 0.18f);
+        strokeRR(D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), (rad - 1.0f), edge.Get(), 1.2f);
+    };
+    auto activePill = [&](const D2D1_RECT_F& r, float rad) {
+        D2D1_GRADIENT_STOP gs[3] = {
+            {0.0f, col(0xEE0039)}, {0.52f, col(0xB0002C)}, {1.0f, col(0x54091B)}
+        };
+        ComPtr<ID2D1GradientStopCollection> gsc;
+        g_rt->CreateGradientStopCollection(gs, 3, &gsc);
+        ComPtr<ID2D1LinearGradientBrush> gb;
+        if (SUCCEEDED(g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)), gsc.Get(), &gb))) {
+            fillRR(r, rad, gb.Get());
+        } else {
+            fillRR(r, rad, bAccent.Get());
+        }
+    };
     auto mark = [&](float x, float y, float size, ID2D1Brush* br, float sw) {
-        float a = size * 0.42f;
-        g_rt->DrawLine(D2D1::Point2F(x + a, y), D2D1::Point2F(x, y), br, sw);
-        g_rt->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x, y + a), br, sw);
-        g_rt->DrawLine(D2D1::Point2F(x + size - a, y + size), D2D1::Point2F(x + size, y + size), br, sw);
-        g_rt->DrawLine(D2D1::Point2F(x + size, y + size), D2D1::Point2F(x + size, y + size - a), br, sw);
+        // Textured-Infinity mark: two interlocked loops
+        g_rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x + size * 0.36f, y + size * 0.5f), size * 0.28f, size * 0.34f), br, sw);
+        g_rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x + size * 0.64f, y + size * 0.5f), size * 0.28f, size * 0.34f), br, sw);
     };
 
     const float m = 40.0f;
@@ -3810,21 +3882,21 @@ static void uiRender() {
     bool streaming = g_app.streaming.load();
 
     // ---------------------------------------------------------------- header
-    mark(m, 41.0f, 18.0f, bAccent.Get(), 2.4f);
-    drawText(L"LIMITLESS", D2D1::RectF(m + 30, 30, m + 280, 70), g_fmtBrand.Get(), bText.Get());
+    mark(m, 41.0f, 18.0f, bOn.Get(), 2.4f);
+    drawText(L"LIMITLESS", D2D1::RectF(m + 30, 30, m + 280, 70), g_fmtBrand.Get(), bOn.Get());
     float brandW = measureW(L"LIMITLESS", g_fmtBrand.Get());
     float divX = m + 30 + brandW + 22;
-    vline(divX, 40, 66, bLine.Get());
-    drawText(L"HOST CONSOLE", D2D1::RectF(divX + 16, 40, divX + 260, 66), g_fmtMonoMed.Get(), bDim.Get());
+    vline(divX, 40, 66, bOnLine.Get());
+    drawText(L"HOST CONSOLE", D2D1::RectF(divX + 16, 40, divX + 260, 66), g_fmtMonoMed.Get(), bOnDim.Get());
 
     const wchar_t* linkLbl = streaming ? L"LIVE" : (conn ? L"CONNECTED" : L"STANDBY");
     float linkW = measureW(linkLbl, g_fmtMonoRight.Get());
-    drawText(linkLbl, D2D1::RectF(w - m - linkW - 6, 40, w - m, 66), g_fmtMonoRight.Get(), streaming ? bText.Get() : (conn ? bText.Get() : bDim.Get()));
-    g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w - m - linkW - 18, 53.0f), 4.5f, 4.5f), streaming ? bAccent.Get() : (conn ? bText.Get() : bFaint.Get()));
-    hline(m, w - m, 86, bLine.Get());
+    drawText(linkLbl, D2D1::RectF(w - m - linkW - 6, 40, w - m, 66), g_fmtMonoRight.Get(), streaming ? bOn.Get() : (conn ? bOn.Get() : bOnDim.Get()));
+    g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w - m - linkW - 18, 53.0f), 4.5f, 4.5f), streaming ? bPink.Get() : (conn ? bOn.Get() : bOnFaint.Get()));
+    hline(m, w - m, 86, bOnLine.Get());
 
     // ---------------------------------------------------------------- session block
-    drawText(L"SESSION", D2D1::RectF(m, 100, 320, 118), g_fmtMono.Get(), bDim.Get());
+    drawText(L"SESSION", D2D1::RectF(m, 100, 320, 118), g_fmtMono.Get(), bOnDim.Get());
     std::string status, error;
     {
         std::lock_guard<std::mutex> lk(g_app.statusMu);
@@ -3832,36 +3904,29 @@ static void uiRender() {
         error = g_app.error;
     }
     const wchar_t* stateTitle = streaming ? L"Live on tablet" : (conn ? L"Connected" : L"Ready");
-    drawText(stateTitle, D2D1::RectF(m, 118, w - 300, 160), g_fmtTitle.Get(), bText.Get());
-    drawText(widenStr(status), D2D1::RectF(m, 160, w - 290, 178), g_fmtMono.Get(), bDim.Get());
-    if (!error.empty()) drawText(widenStr(error), D2D1::RectF(m, 178, w - 290, 196), g_fmtMono.Get(), bError.Get());
+    drawText(stateTitle, D2D1::RectF(m, 118, w - 300, 160), g_fmtTitle.Get(), bOn.Get());
+    drawText(widenStr(status), D2D1::RectF(m, 160, w - 290, 178), g_fmtMono.Get(), bOnDim.Get());
+    if (!error.empty()) drawText(widenStr(error), D2D1::RectF(m, 178, w - 290, 196), g_fmtMono.Get(), bPink.Get());
 
-    // primary CTA (pill with button-in-button trailing circle)
+    // primary CTA: reference white capsule with dark ink + crimson trailing circle
     for (auto& b : g_buttons) {
         if (b.id == 1) {
             bool hot = g_hotButton == 1;
             D2D1_RECT_F r = b.rect;
             D2D1_POINT_2F cc = D2D1::Point2F(r.right - 28, (r.top + r.bottom) / 2);
+            fillRR(D2D1::RectF(r.left + 1, r.top + 6, r.right - 1, r.bottom + 6), 28, bShadow.Get());
+            ComPtr<ID2D1SolidColorBrush> pillBr = hot ? solid(0xFDEBF0) : solid(0xFFFFFF);
+            fillRR(r, 28, pillBr.Get());
+            drawText(streaming ? L"STOP STREAM" : L"LAUNCH", D2D1::RectF(r.left + 26, r.top, r.right - 60, r.bottom), g_fmtBtn.Get(), bText.Get());
+            ComPtr<ID2D1SolidColorBrush> cb = solid(hot ? 0xD90035 : 0xEE0039);
+            g_rt->FillEllipse(D2D1::Ellipse(cc, 18, 18), cb.Get());
             if (!streaming) {
-                if (hot) {
-                    ComPtr<ID2D1SolidColorBrush> hb = solid(0xFF5F33);
-                    fillRR(r, 28, hb.Get());
-                } else {
-                    fillRR(r, 28, bAccent.Get());
-                }
-                drawText(L"LAUNCH", D2D1::RectF(r.left + 26, r.top, r.right - 60, r.bottom), g_fmtBtn.Get(), bBlack.Get());
-                ComPtr<ID2D1SolidColorBrush> cb = solid(0x0A0A0B, hot ? 0.26f : 0.14f);
-                g_rt->FillEllipse(D2D1::Ellipse(cc, 18, 18), cb.Get());
-                ComPtr<ID2D1SolidColorBrush> ib = solid(0x0A0A0B);
+                ComPtr<ID2D1SolidColorBrush> ib = solid(0xFFFFFF);
                 g_rt->DrawLine(D2D1::Point2F(cc.x - 5, cc.y + 5), D2D1::Point2F(cc.x + 5, cc.y - 5), ib.Get(), 2.0f);
                 g_rt->DrawLine(D2D1::Point2F(cc.x - 3, cc.y - 5), D2D1::Point2F(cc.x + 5, cc.y - 5), ib.Get(), 2.0f);
                 g_rt->DrawLine(D2D1::Point2F(cc.x + 5, cc.y - 5), D2D1::Point2F(cc.x + 5, cc.y + 3), ib.Get(), 2.0f);
             } else {
-                fillRR(r, 28, hot ? bCoreHover.Get() : bShell.Get());
-                strokeRR(r, 28, bLine.Get(), 1.2f);
-                drawText(L"STOP STREAM", D2D1::RectF(r.left + 26, r.top, r.right - 60, r.bottom), g_fmtBtn.Get(), bText.Get());
-                g_rt->FillEllipse(D2D1::Ellipse(cc, 18, 18), bAccent.Get());
-                ComPtr<ID2D1SolidColorBrush> ib = solid(0x0A0A0B);
+                ComPtr<ID2D1SolidColorBrush> ib = solid(0xFFFFFF);
                 fillRR(D2D1::RectF(cc.x - 4.5f, cc.y - 4.5f, cc.x + 4.5f, cc.y + 4.5f), 1.4f, ib.Get());
             }
         }
@@ -3874,20 +3939,20 @@ static void uiRender() {
         float x = m + i * 168.0f;
         bool active = conn && g_app.mode.load() == i;
         bool hot = conn && g_hotButton == (20 + i);
-        drawText(modeIdx[i], D2D1::RectF(x, 212, x + 30, 240), g_fmtMonoMed.Get(), active ? bAccent.Get() : bFaint.Get());
-        ID2D1Brush* lblBrush = active ? bText.Get() : (hot ? bText.Get() : (conn ? bDim.Get() : bFaint.Get()));
+        drawText(modeIdx[i], D2D1::RectF(x, 212, x + 30, 240), g_fmtMonoMed.Get(), active ? bPink.Get() : bOnFaint.Get());
+        ID2D1Brush* lblBrush = active ? bOn.Get() : (hot ? bOn.Get() : (conn ? bOnDim.Get() : bOnFaint.Get()));
         drawText(modeLbl[i], D2D1::RectF(x + 30, 212, x + 168, 240), g_fmtTab.Get(), lblBrush);
         if (active) {
             float lw = measureW(modeLbl[i], g_fmtTab.Get());
-            g_rt->DrawLine(D2D1::Point2F(x + 30, 246), D2D1::Point2F(x + 30 + lw, 246), bAccent.Get(), 2.4f);
+            g_rt->DrawLine(D2D1::Point2F(x + 30, 246), D2D1::Point2F(x + 30 + lw, 246), bOn.Get(), 2.4f);
         }
     }
-    hline(m, w - m, 258, bLine.Get());
+    hline(m, w - m, 258, bOnLine.Get());
 
     // ---------------------------------------------------------------- dual-screen benchmark board
     D2D1_RECT_F hero = D2D1::RectF(m, 274, w - m, 558);
-    panel(hero, 24);
-    float px = m + 30, pr = w - m - 30;
+    gradientCard(hero, 30);
+    float px = m + 34, pr = w - m - 34;
     float pt = 274 + 26;
 
     double sent = g_app.sendFpsX100.load() / 100.0;
@@ -3900,7 +3965,7 @@ static void uiRender() {
     bool hostLive = streaming && sent > 0.5;
     bool tabLive = streaming && devFps > 0.5;
     float midX = px + (pr - px) * 0.5f;
-    vline(midX, pt + 2, 450, bLineSoft.Get());
+    vline(midX, pt + 2, 450, bOnLine.Get());
 
     wchar_t hBig[32], tBig[32];
     if (hostLive) swprintf(hBig, 32, L"%.1f", sent); else wcscpy(hBig, L"--");
@@ -3934,24 +3999,24 @@ static void uiRender() {
     for (int c = 0; c < 2; c++) {
         ScreenCol& col = cols[c];
         float x0 = col.x0, x1 = col.x1;
-        ID2D1Brush* dotBrush = col.live ? (col.accentDot ? bAccent.Get() : bText.Get()) : bFaint.Get();
+        ID2D1Brush* dotBrush = col.live ? (col.accentDot ? bPink.Get() : bOn.Get()) : bOnFaint.Get();
         g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x0 + 5, pt + 10), 4.0f, 4.0f), dotBrush);
-        drawText(col.title, D2D1::RectF(x0 + 16, pt, x1 - 84, pt + 20), g_fmtMonoMed.Get(), col.live ? bText.Get() : bDim.Get());
-        drawText(col.unit, D2D1::RectF(x1 - 110, pt, x1, pt + 20), g_fmtMonoRight.Get(), bFaint.Get());
-        drawText(col.big, D2D1::RectF(x0 - 2, pt + 12, x0 + 220, pt + 78), g_fmtNumHalf.Get(), col.live ? bText.Get() : bFaint.Get());
+        drawText(col.title, D2D1::RectF(x0 + 16, pt, x1 - 84, pt + 20), g_fmtMonoMed.Get(), col.live ? bOn.Get() : bOnDim.Get());
+        drawText(col.unit, D2D1::RectF(x1 - 110, pt, x1, pt + 20), g_fmtMonoRight.Get(), bOnFaint.Get());
+        drawText(col.big, D2D1::RectF(x0 - 2, pt + 12, x0 + 220, pt + 78), g_fmtNumHalf.Get(), col.live ? bOn.Get() : bOnFaint.Get());
         float cw = (x1 - x0 - 12.0f) * 0.5f;
         for (int k = 0; k < 4; k++) {
             int cc = k % 2, rr = k / 2;
             float cx = x0 + cc * (cw + 12.0f);
             float ly = pt + (rr == 0 ? 78.0f : 118.0f);
-            drawText(col.lbl[k], D2D1::RectF(cx, ly, cx + cw, ly + 16), g_fmtMono.Get(), bDim.Get());
+            drawText(col.lbl[k], D2D1::RectF(cx, ly, cx + cw, ly + 16), g_fmtMono.Get(), bOnDim.Get());
             bool isNa = wcscmp(col.val[k], L"--") == 0;
-            drawText(col.val[k], D2D1::RectF(cx, ly + 12, cx + cw, ly + 40), g_fmtVal.Get(), isNa ? bFaint.Get() : bText.Get());
+            drawText(col.val[k], D2D1::RectF(cx, ly + 12, cx + cw, ly + 40), g_fmtVal.Get(), isNa ? bOnFaint.Get() : bOn.Get());
         }
     }
 
-    // dual FPS history strip: laptop sent (orange) + tablet presented (paper white)
-    hline(px, pr, 460, bLineSoft.Get());
+    // dual FPS history strip: laptop sent (white) + tablet presented (blush pink)
+    hline(px, pr, 460, bOnLine.Get());
     static std::vector<float> hostHist, tabHist;
     static uint64_t lastHistMs = 0;
     uint64_t nowMs = GetTickCount64();
@@ -3969,12 +4034,12 @@ static void uiRender() {
     {
         float lx = pr;
         float tw = measureW(L"TABLET", g_fmtMono.Get());
-        drawText(L"TABLET", D2D1::RectF(lx - tw, 462, lx, 478), g_fmtMono.Get(), bDim.Get());
-        g_rt->DrawLine(D2D1::Point2F(lx - tw - 18, 470), D2D1::Point2F(lx - tw - 6, 470), bText.Get(), 1.6f);
+        drawText(L"TABLET", D2D1::RectF(lx - tw, 462, lx, 478), g_fmtMono.Get(), bOnDim.Get());
+        g_rt->DrawLine(D2D1::Point2F(lx - tw - 18, 470), D2D1::Point2F(lx - tw - 6, 470), bPink.Get(), 1.6f);
         lx = lx - tw - 26;
         float hw = measureW(L"HOST", g_fmtMono.Get());
-        drawText(L"HOST", D2D1::RectF(lx - hw, 462, lx, 478), g_fmtMono.Get(), bDim.Get());
-        g_rt->DrawLine(D2D1::Point2F(lx - hw - 18, 470), D2D1::Point2F(lx - hw - 6, 470), bAccent.Get(), 1.6f);
+        drawText(L"HOST", D2D1::RectF(lx - hw, 462, lx, 478), g_fmtMono.Get(), bOnDim.Get());
+        g_rt->DrawLine(D2D1::Point2F(lx - hw - 18, 470), D2D1::Point2F(lx - hw - 6, 470), bOn.Get(), 1.6f);
     }
     float sy0 = 482.0f, sy1 = 540.0f;
     if (hostHist.size() >= 2) {
@@ -4011,7 +4076,7 @@ static void uiRender() {
                 sk->AddLine(D2D1::Point2F(X(n - 1), sy1));
                 sk->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sk->Close();
-                D2D1_GRADIENT_STOP gs[2] = {{0.0f, col(0xFF4D1F, 0.20f)}, {1.0f, col(0xFF4D1F, 0.0f)}};
+                D2D1_GRADIENT_STOP gs[2] = {{0.0f, col(0xFFFFFF, 0.30f)}, {1.0f, col(0xFFFFFF, 0.0f)}};
                 ComPtr<ID2D1GradientStopCollection> gsc2;
                 g_rt->CreateGradientStopCollection(gs, 2, &gsc2);
                 ComPtr<ID2D1LinearGradientBrush> lb;
@@ -4020,13 +4085,13 @@ static void uiRender() {
             }
         }
         ComPtr<ID2D1PathGeometry> hGeo, tGeo;
-        if (buildLine(hostHist, hGeo)) g_rt->DrawGeometry(hGeo.Get(), bAccent.Get(), 1.8f);
-        if (buildLine(tabHist, tGeo)) g_rt->DrawGeometry(tGeo.Get(), bText.Get(), 1.4f);
-        g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(X(n - 1), Y(hostHist[n - 1])), 3.2f, 3.2f), bAccent.Get());
+        if (buildLine(hostHist, hGeo)) g_rt->DrawGeometry(hGeo.Get(), bOn.Get(), 1.8f);
+        if (buildLine(tabHist, tGeo)) g_rt->DrawGeometry(tGeo.Get(), bPink.Get(), 1.4f);
+        g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(X(n - 1), Y(hostHist[n - 1])), 3.2f, 3.2f), bOn.Get());
         if (tabHist.size() >= 2 && tabHist.back() > 0.5f)
-            g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(X(n - 1), Y(tabHist.back())), 3.0f, 3.0f), bText.Get());
+            g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(X(n - 1), Y(tabHist.back())), 3.0f, 3.0f), bPink.Get());
     } else {
-        drawText(L"FPS HISTORY - START A STREAM TO SAMPLE BOTH SCREENS", D2D1::RectF(px, sy0, pr, sy1), g_fmtMono.Get(), bFaint.Get());
+        drawText(L"FPS HISTORY - START A STREAM TO SAMPLE BOTH SCREENS", D2D1::RectF(px, sy0, pr, sy1), g_fmtMono.Get(), bOnFaint.Get());
     }
 
     // ---------------------------------------------------------------- bitrate preset row
@@ -4052,12 +4117,12 @@ static void uiRender() {
         bool active = g_app.bitrateMbps.load() == rates[b.id - 40];
         bool hot = g_hotButton == b.id;
         if (active) {
-            fillRR(b.rect, 20, bText.Get());
+            activePill(b.rect, 20);
         } else if (hot) {
             fillRR(b.rect, 20, bCoreHover.Get());
             strokeRR(b.rect, 20, bLine.Get(), 1.0f);
         }
-        drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bBlack.Get() : (hot ? bText.Get() : bDim.Get()));
+        drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bOn.Get() : (hot ? bText.Get() : bDim.Get()));
     }
 
     // ---------------------------------------------------------------- Adaptive Power Sync row
@@ -4082,12 +4147,12 @@ static void uiRender() {
         bool active = activeMode == (b.id - 60);
         bool hot = g_hotButton == b.id;
         if (active) {
-            fillRR(b.rect, 20, bText.Get());
+            activePill(b.rect, 20);
         } else if (hot) {
             fillRR(b.rect, 20, bCoreHover.Get());
             strokeRR(b.rect, 20, bLine.Get(), 1.0f);
         }
-        drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bBlack.Get() : (hot ? bText.Get() : bDim.Get()));
+        drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bOn.Get() : (hot ? bText.Get() : bDim.Get()));
     }
 
     // ---------------------------------------------------------------- Display Lock row
@@ -4112,12 +4177,12 @@ static void uiRender() {
             bool active = b.style == 2;
             bool hot = g_hotButton == b.id;
             if (active) {
-                fillRR(b.rect, 20, bText.Get());
+                activePill(b.rect, 20);
             } else if (hot) {
                 fillRR(b.rect, 20, bCoreHover.Get());
                 strokeRR(b.rect, 20, bLine.Get(), 1.0f);
             }
-            drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bBlack.Get() : (b.enabled ? (hot ? bText.Get() : bDim.Get()) : bFaint.Get()));
+            drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bOn.Get() : (b.enabled ? (hot ? bText.Get() : bDim.Get()) : bFaint.Get()));
         }
     }
 
@@ -4387,19 +4452,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wc.hIconSm = LoadIconW(inst, MAKEINTRESOURCEW(1));
     wc.lpszClassName = L"LimitlessWindow";
-    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.hbrBackground = CreateSolidBrush(RGB(251, 248, 249));
     RegisterClassExW(&wc);
     RECT wr = {0, 0, 940, 840};
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     g_hwnd = CreateWindowExW(0, L"LimitlessWindow", L"Limitless", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                              CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, inst, nullptr);
     {
-        BOOL darkMode = TRUE;
+        BOOL darkMode = FALSE;
         DwmSetWindowAttribute(g_hwnd, 20, &darkMode, sizeof(darkMode));
-        COLORREF captionCol = RGB(7, 7, 8);
-        COLORREF textCol = RGB(242, 239, 233);
-        COLORREF borderCol = RGB(29, 29, 31);
+        COLORREF captionCol = RGB(251, 248, 249);
+        COLORREF textCol = RGB(42, 35, 38);
+        COLORREF borderCol = RGB(231, 220, 224);
         DwmSetWindowAttribute(g_hwnd, 35, &captionCol, sizeof(captionCol));
         DwmSetWindowAttribute(g_hwnd, 36, &textCol, sizeof(textCol));
         DwmSetWindowAttribute(g_hwnd, 34, &borderCol, sizeof(borderCol));

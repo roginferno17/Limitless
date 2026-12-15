@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
@@ -33,20 +34,31 @@ object Fonts {
     }
 }
 
-/** Limitless "Obsidian Instrument" palette: warm ink, paper white, one signal orange. */
+/**
+ * Limitless "Textured Infinity" palette: bright crimson #EE0039 bleeding into deep burgundy #54091B,
+ * clean paper-white surfaces, soft blush shadows, charcoal ink. Mirrors the reference gradient card.
+ */
 object Palette {
-    const val BG = 0xFF070708.toInt()
-    const val SHELL = 0xFF111112.toInt()
-    const val CORE = 0xFF0B0B0C.toInt()
-    const val CORE_HOVER = 0xFF161618.toInt()
-    const val TEXT = 0xFFF2EFE9.toInt()
-    const val TEXT_DIM = 0xFF8E8B84.toInt()
-    const val TEXT_FAINT = 0xFF56544E.toInt()
-    const val LINE = 0xFF1D1D1F.toInt()
-    const val LINE_SOFT = 0xFF161618.toInt()
-    const val ACCENT = 0xFFFF4D1F.toInt()
-    const val ERROR = 0xFFFF6B5A.toInt()
-    const val OK = 0xFFC9E2A4.toInt()
+    const val BG = 0xFFFBF8F9.toInt()
+    const val BG_BOTTOM = 0xFFF7EEF1.toInt()
+    const val SHELL = 0xFFFFF5F7.toInt()
+    const val CORE = 0xFFFFFFFF.toInt()
+    const val CORE_HOVER = 0xFFFDEBF0.toInt()
+    const val TEXT = 0xFF2A2326.toInt()
+    const val TEXT_DIM = 0xFF6E5A62.toInt()
+    const val TEXT_FAINT = 0xFF9A8A90.toInt()
+    const val LINE = 0xFFEADCE0.toInt()
+    const val LINE_SOFT = 0xFFF3E8EC.toInt()
+    const val ACCENT = 0xFFEE0039.toInt()
+    const val ACCENT_HOVER = 0xFFFF2D5A.toInt()
+    const val ACCENT_DARK = 0xFFB3002B.toInt()
+    const val BURGUNDY = 0xFF54091B.toInt()
+    const val PINK = 0xFFFFD6DF.toInt()
+    const val ON_GRADIENT = 0xFFFFFFFF.toInt()
+    const val ON_GRADIENT_DIM = 0xCCFFFFFF.toInt()
+    const val ON_GRADIENT_FAINT = 0x88FFFFFF.toInt()
+    const val ERROR = 0xFFB00020.toInt()
+    const val OK = 0xFF1E8A5A.toInt()
 }
 
 /** Shared drawing primitives for the native Canvas UI. UI thread only. */
@@ -70,25 +82,71 @@ object Art {
             s = s * 1664525 + 1013904223
             val v = (s ushr 24) and 0xFF
             val a = if (v > 148) (v - 148) * 2 else 0
-            px[i] = Color.argb(a, 255, 248, 238)
+            px[i] = Color.argb(a, 255, 255, 255)
         }
         val bmp = Bitmap.createBitmap(px, n, n, Bitmap.Config.ARGB_8888)
         noiseShader = BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
     }
 
-    /** Near-black canvas with a faint warm signal glow top-left and analog grain. */
-    fun background(c: Canvas, w: Float, h: Float, glowCx: Float = w * 0.14f, glowCy: Float = -h * 0.08f, glowR: Float = w * 0.52f) {
+    /**
+     * Reference composition: diagonal burgundy gradient wave filling the upper screen with a soft
+     * shadowed edge, clean paper/blush lower area, and subtle analog grain.
+     */
+    fun background(c: Canvas, w: Float, h: Float, @Suppress("UNUSED_PARAMETER") glowCx: Float = 0f,
+                   @Suppress("UNUSED_PARAMETER") glowCy: Float = 0f, @Suppress("UNUSED_PARAMETER") glowR: Float = 0f) {
         c.drawColor(Palette.BG)
-        fill.shader = RadialGradient(
-            glowCx, glowCy, glowR,
-            intArrayOf(0x12FF4D1F, 0x00FF4D1F),
+        fill.shader = LinearGradient(
+            0f, h * 0.40f, 0f, h,
+            intArrayOf(0xFFFDFAFA.toInt(), Palette.BG_BOTTOM),
             floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
         )
+        fill.alpha = 255
         c.drawRect(0f, 0f, w, h, fill)
+
+        val yL = h * 0.57f
+        val yR = h * 0.40f
+        // soft diagonal drop shadow under the burgundy wave
+        val shadow = Path()
+        shadow.moveTo(0f, yL)
+        shadow.lineTo(w, yR)
+        shadow.lineTo(w, yR + 46f)
+        shadow.lineTo(0f, yL + 46f)
+        shadow.close()
+        fill.shader = LinearGradient(
+            0f, yR, 0f, yL + 46f,
+            intArrayOf(0x2A54091B, 0x0054091B), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.alpha = 255
+        c.drawPath(shadow, fill)
+
+        val band = Path()
+        band.moveTo(0f, 0f)
+        band.lineTo(w, 0f)
+        band.lineTo(w, yR)
+        band.lineTo(0f, yL)
+        band.close()
+        fill.shader = LinearGradient(
+            0f, 0f, w, yL,
+            intArrayOf(Palette.ACCENT, 0xFFB4002C.toInt(), Palette.BURGUNDY),
+            floatArrayOf(0f, 0.46f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.alpha = 255
+        c.drawPath(band, fill)
+
+        c.save()
+        c.clipPath(band)
+        fill.shader = RadialGradient(
+            w * 0.18f, h * 0.04f, w * 0.66f,
+            intArrayOf(0x40FF4D6A, 0x00EE0039), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.alpha = 255
+        c.drawRect(0f, 0f, w, yL + 60f, fill)
+        c.restore()
+
         fill.shader = null
         ensureNoise()
         fill.shader = noiseShader
-        fill.alpha = 18
+        fill.alpha = 9
         c.drawRect(0f, 0f, w, h, fill)
         fill.alpha = 255
         fill.shader = null
@@ -128,58 +186,125 @@ object Art {
         return "..."
     }
 
-    /** Machined double-bezel panel: lighter outer shell, recessed core, top inner highlight. */
+    /** Clean white/blush rounded card with soft burgundy shadow and hairline border. */
     fun panel(c: Canvas, r: RectF, rad: Float, u: Float = 1f, shell: Int = Palette.SHELL, core: Int = Palette.CORE) {
         fill.shader = null
         fill.alpha = 255
+        fill.color = 0x1454091B
+        c.drawRoundRect(RectF(r.left + 1f * u, r.top + 9f * u, r.right - 1f * u, r.bottom + 9f * u), rad, rad, fill)
+        fill.color = 0x0A54091B
+        c.drawRoundRect(RectF(r.left - 4f * u, r.top + 6f * u, r.right + 4f * u, r.bottom + 14f * u), rad + 4f * u, rad + 4f * u, fill)
         fill.color = shell
         c.drawRoundRect(r, rad, rad, fill)
         stroke.color = Palette.LINE
-        stroke.strokeWidth = 1.2f * u
+        stroke.strokeWidth = 1.3f * u
+        stroke.pathEffect = null
         c.drawRoundRect(r, rad, rad, stroke)
-        val inset = 5f * u
+        val inset = 2.5f * u
         val rr = RectF(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset)
-        val ir = rad - inset
+        val ir = (rad - inset).coerceAtLeast(1f)
         fill.color = core
         c.drawRoundRect(rr, ir, ir, fill)
         c.save()
         val clip = Path()
         clip.addRoundRect(rr, ir, ir, Path.Direction.CW)
         c.clipPath(clip)
-        stroke.color = 0x18FFFFFF
-        stroke.strokeWidth = 1.2f * u
+        stroke.color = 0xCCFFFFFF.toInt()
+        stroke.strokeWidth = 1.1f * u
         c.drawLine(rr.left + 30f * u, rr.top + 1.1f * u, rr.right - 30f * u, rr.top + 1.1f * u, stroke)
         c.restore()
+        stroke.pathEffect = null
+    }
+
+    /** Signature reference gradient card: #EE0039 bleeding diagonally into #54091B with rounded corners. */
+    fun gradientPanel(c: Canvas, r: RectF, rad: Float, u: Float = 1f) {
+        fill.shader = null
+        fill.alpha = 255
+        fill.color = 0x2454091B
+        c.drawRoundRect(RectF(r.left + 2f * u, r.top + 13f * u, r.right - 2f * u, r.bottom + 13f * u), rad, rad, fill)
+        fill.color = 0x1254091B
+        c.drawRoundRect(RectF(r.left - 5f * u, r.top + 9f * u, r.right + 5f * u, r.bottom + 18f * u), rad + 5f * u, rad + 5f * u, fill)
+        fill.shader = LinearGradient(
+            r.left, r.top, r.right, r.bottom,
+            intArrayOf(Palette.ACCENT, 0xFFB0002C.toInt(), Palette.BURGUNDY),
+            floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.alpha = 255
+        c.drawRoundRect(r, rad, rad, fill)
+        fill.shader = null
+        c.save()
+        val clip = Path()
+        clip.addRoundRect(r, rad, rad, Path.Direction.CW)
+        c.clipPath(clip)
+        fill.shader = RadialGradient(
+            r.left + r.width() * 0.14f, r.top, r.width() * 0.78f,
+            intArrayOf(0x42FF7A92, 0x00EE0039), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.alpha = 255
+        c.drawRect(r, fill)
+        fill.shader = null
+        c.restore()
+        stroke.pathEffect = null
+        stroke.color = 0x3DFFFFFF
+        stroke.strokeWidth = 1.4f * u
+        c.drawRoundRect(RectF(r.left + 1f * u, r.top + 1f * u, r.right - 1f * u, r.bottom - 1f * u), (rad - 1f * u).coerceAtLeast(1f), (rad - 1f * u).coerceAtLeast(1f), stroke)
+    }
+
+    /** Reference pill: rounded capsule with strong crimson→burgundy gradient. */
+    fun gradientPill(c: Canvas, r: RectF, u: Float = 1f) {
+        val rad = r.height() / 2f
+        fill.shader = null
+        fill.alpha = 255
+        fill.color = 0x1F54091B
+        c.drawRoundRect(RectF(r.left + 1f * u, r.top + 5f * u, r.right - 1f * u, r.bottom + 5f * u), rad, rad, fill)
+        fill.shader = LinearGradient(
+            r.left, r.top, r.right, r.bottom,
+            intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.alpha = 255
+        c.drawRoundRect(r, rad, rad, fill)
+        fill.shader = null
+        fill.alpha = 255
     }
 
     fun hr(c: Canvas, x0: Float, x1: Float, y: Float, color: Int = Palette.LINE, w: Float = 1.2f) {
+        stroke.pathEffect = null
         stroke.color = color
         stroke.strokeWidth = w
         c.drawLine(x0, y, x1, y, stroke)
     }
 
     fun vr(c: Canvas, x: Float, y0: Float, y1: Float, color: Int = Palette.LINE, w: Float = 1.2f) {
+        stroke.pathEffect = null
         stroke.color = color
         stroke.strokeWidth = w
         c.drawLine(x, y0, x, y1, stroke)
     }
 
-    /** Expand-bracket brand mark: two opposing L corners. */
+    /** Textured-Infinity brand mark: a hand-drawn brush-ring infinity loop. */
     fun mark(c: Canvas, x: Float, y: Float, size: Float, color: Int = Palette.ACCENT, sw: Float = 2.4f) {
+        stroke.pathEffect = null
         stroke.color = color
         stroke.strokeWidth = sw
-        val a = size * 0.42f
+        stroke.strokeCap = Paint.Cap.ROUND
+        stroke.strokeJoin = Paint.Join.ROUND
+        val cx = x + size * 0.5f
+        val cy = y + size * 0.5f
+        val rx = size * 0.46f
+        val ry = size * 0.31f
         val p = Path()
-        p.moveTo(x + a, y)
-        p.lineTo(x, y)
-        p.lineTo(x, y + a)
-        p.moveTo(x + size - a, y + size)
-        p.lineTo(x + size, y + size)
-        p.lineTo(x + size, y + size - a)
+        p.moveTo(cx, cy)
+        p.cubicTo(cx + rx * 0.26f, cy - ry * 1.35f, cx + rx, cy - ry * 1.12f, cx + rx, cy)
+        p.cubicTo(cx + rx, cy + ry * 1.12f, cx + rx * 0.26f, cy + ry * 1.35f, cx, cy)
+        p.cubicTo(cx - rx * 0.26f, cy + ry * 1.35f, cx - rx, cy + ry * 1.12f, cx - rx, cy)
+        p.cubicTo(cx - rx, cy - ry * 1.12f, cx - rx * 0.26f, cy - ry * 1.35f, cx, cy)
         c.drawPath(p, stroke)
     }
 
     fun dot(c: Canvas, x: Float, y: Float, r: Float, color: Int) {
+        fill.shader = null
+        fill.alpha = 255
         fill.color = color
         c.drawCircle(x, y, r, fill)
     }

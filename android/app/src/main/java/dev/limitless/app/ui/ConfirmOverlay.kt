@@ -74,7 +74,7 @@ class ConfirmOverlay(context: Context) : View(context) {
         val h = height.toFloat()
         if (w == 0f) return
         val u = w / 2560f
-        canvas.drawARGB((190 * anim).toInt().coerceIn(0, 255), 6, 6, 7)
+        canvas.drawARGB((180 * anim).toInt().coerceIn(0, 255), 45, 4, 14)
 
         val pw = 940f * u
         val ph = 404f * u
@@ -101,8 +101,10 @@ class ConfirmOverlay(context: Context) : View(context) {
         confirmR.set(right - 268f * u, btnY, right, btnY + btnH)
         cancelR.set(confirmR.left - 18f * u - 196f * u, btnY, confirmR.left - 18f * u, btnY + btnH)
 
-        // cancel = ghost pill
-        fill.color = if (downBtn == 1) 0xFF1B1B1E.toInt() else 0xFF111113.toInt()
+        // cancel = soft blush pill
+        Art.fill.shader = null
+        Art.fill.alpha = 255
+        fill.color = if (downBtn == 1) Palette.PINK else Palette.CORE_HOVER
         canvas.drawRoundRect(cancelR, btnH / 2f, btnH / 2f, fill)
         Art.stroke.pathEffect = null
         Art.stroke.color = Palette.LINE
@@ -110,10 +112,9 @@ class ConfirmOverlay(context: Context) : View(context) {
         canvas.drawRoundRect(cancelR, btnH / 2f, btnH / 2f, Art.stroke)
         Art.textC(canvas, "CANCEL", cancelR.centerX(), cancelR.centerY(), 18f * u, Palette.TEXT, Fonts.monoMedium, Paint.Align.CENTER, 0.14f)
 
-        // confirm = signal orange pill
-        fill.color = if (downBtn == 2) 0xFFE6431A.toInt() else Palette.ACCENT
-        canvas.drawRoundRect(confirmR, btnH / 2f, btnH / 2f, fill)
-        Art.textC(canvas, "CONFIRM", confirmR.centerX(), confirmR.centerY(), 18f * u, Palette.BG, Fonts.monoMedium, Paint.Align.CENTER, 0.14f)
+        // confirm = signature gradient pill
+        Art.gradientPill(canvas, confirmR, u)
+        Art.textC(canvas, "CONFIRM", confirmR.centerX(), confirmR.centerY(), 18f * u, Palette.ON_GRADIENT, Fonts.monoMedium, Paint.Align.CENTER, 0.14f)
 
         canvas.restore()
         canvas.restore()

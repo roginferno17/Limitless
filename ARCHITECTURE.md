@@ -185,3 +185,27 @@ thermal zones, stream decode/present stats. All rendered natively on Android; un
 See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
 `windows/src/{app,ui,adb,display,capture,encode,transport,stream,input,telemetry,control,core,tools}`,
 `android/app/src/main/java/dev/limitless/{core,net,stream,sixeyes,deck,hybrid,island,cursor,settings}`.
+
+## 12. Visual system & icons ("Textured Infinity")
+
+- **Palette**: bright crimson `#EE0039`, deep burgundy `#54091B`, paper white `#FBF8F9` / `#FFFFFF`, blush
+  surfaces `#FFF5F7` / `#FDEBF0`, charcoal ink `#2A2326`, muted `#6E5A62` / `#9A8A90`, hairlines `#EADCE0`.
+  Reference composition is a diagonal crimson->burgundy gradient wave across the upper screen with a soft shadowed
+  edge over a clean paper/blush lower area, large rounded gradient cards, white capsules/pills, charcoal text and soft
+  burgundy shadows.
+- **Android (`ui/Theme.kt`)**: `Art.background()` draws the diagonal gradient wave + paper lower area + grain;
+  `Art.panel()` draws white/blush rounded cards with soft shadow/border; `Art.gradientPanel()` and
+  `Art.gradientPill()` draw the reference `#EE0039 -> #B0002C -> #54091B` rounded gradient card/capsule;
+  `Art.mark()` is now an infinity loop matching the app icon. Used across `DashboardView` (Six Eyes/Deck/Hybrid,
+  gradient hero card + white panels + gradient primary control), `CursorView` (white HUD pill), `IslandView`
+  (gradient panel, white text, translucent/white quick-action circles), `BenchOverlayView` (gradient board, white/pink
+  metrics and chart), `ConfirmOverlay` (white sheet, blush cancel, gradient confirm) and `OverlayView`.
+- **Windows host (`limitless.cpp`)**: Direct2D UI mirrors the theme: diagonal crimson->burgundy header wave over
+  paper-white canvas, light DWM caption (`RGB 251,248,249`), white capsule CTA with crimson trailing circle,
+  gradient rounded benchmark hero card with white/blush metrics and chart, white row cards with gradient active pills,
+  and the infinity-loop brand mark.
+- **Icons**: `Textured Infinity Within Burgundy Brush Ring.png` is fitted to a deep-ink rounded square master and
+  exported to `windows/assets/limitless.ico` (16-256 px, embedded via `windows/limitless.rc`, `IDI` id 1 loaded into
+  `WNDCLASSEXW.hIcon/hIconSm`) and Android `res/mipmap-anydpi-v26/ic_launcher[_round].xml` adaptive icon
+  (`@color/ic_launcher_background` `#060304` + `drawable/ic_launcher_foreground.png` 432 px safe-zone art) plus legacy
+  `mipmap-*` PNGs; manifest declares `android:icon` + `android:roundIcon`.

@@ -227,14 +227,14 @@ class DashboardView(context: Context) : View(context) {
         val u = w / 2560f
         val m = 76f * u
         val base = 78f * u
-        Art.mark(c, m, base - 25f * u, 24f * u, Palette.ACCENT, 2.8f * u)
-        val bw = Art.text(c, "LIMITLESS", m + 40f * u, base, 30f * u, Palette.TEXT, Fonts.semi, spacing = 0.04f)
+        Art.mark(c, m, base - 25f * u, 24f * u, Palette.ON_GRADIENT, 2.8f * u)
+        val bw = Art.text(c, "LIMITLESS", m + 40f * u, base, 30f * u, Palette.ON_GRADIENT, Fonts.semi, spacing = 0.04f)
         val divX = m + 40f * u + bw + 30f * u
-        Art.vr(c, divX, base - 23f * u, base + 1f * u, Palette.LINE, 1.5f * u)
+        Art.vr(c, divX, base - 23f * u, base + 1f * u, 0x40FFFFFF, 1.5f * u)
         val idx = when (mode) { 1 -> "01"; 2 -> "02"; else -> "03" }
         val ttl = when (mode) { 1 -> "SIX EYES"; 2 -> "CONTROL DECK"; else -> "HYBRID" }
-        Art.text(c, idx, divX + 26f * u, base, 19f * u, Palette.ACCENT, Fonts.monoMedium, spacing = 0.08f)
-        Art.text(c, ttl, divX + 66f * u, base, 19f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.14f)
+        Art.text(c, idx, divX + 26f * u, base, 19f * u, Palette.PINK, Fonts.monoMedium, spacing = 0.08f)
+        Art.text(c, ttl, divX + 66f * u, base, 19f * u, Palette.ON_GRADIENT_DIM, Fonts.mono, spacing = 0.14f)
 
         val labels = arrayOf("DISPLAY", "SIX EYES", "DECK", "HYBRID")
         val tw = 172f * u
@@ -245,15 +245,15 @@ class DashboardView(context: Context) : View(context) {
             val selected = i == mode
             val p = pOf("t$i")
             val cx = left + tw / 2f
-            val col = if (selected) Palette.TEXT else Art.mix(Palette.TEXT_DIM, Palette.TEXT, p)
+            val col = if (selected) Palette.ON_GRADIENT else Art.mix(Palette.ON_GRADIENT_DIM, Palette.ON_GRADIENT, p)
             Art.text(c, labels[i], cx, base, 19f * u, col, if (selected) Fonts.monoMedium else Fonts.mono, Paint.Align.CENTER, 0.12f)
             if (selected) {
-                Art.stroke.color = Palette.ACCENT
+                Art.stroke.color = Palette.ON_GRADIENT
                 Art.stroke.strokeWidth = 2.6f * u
                 c.drawLine(cx - 22f * u, base + 19f * u, cx + 22f * u, base + 19f * u, Art.stroke)
             }
         }
-        Art.hr(c, m, w - m, 126f * u, Palette.LINE, 1.2f * u)
+        Art.hr(c, m, w - m, 126f * u, 0x22FFFFFF, 1.2f * u)
     }
 
     private fun drawFooter(c: Canvas) {
@@ -276,20 +276,32 @@ class DashboardView(context: Context) : View(context) {
     }
 
     private fun sectionLabel(c: Canvas, x: Float, y: Float, index: String, title: String, u: Float, rightNote: String? = null, rightX: Float = 0f) {
-        Art.text(c, index, x, y, 16f * u, Palette.ACCENT, Fonts.monoMedium, spacing = 0.1f)
+        val w = width.coerceAtLeast(1).toFloat()
+        val h = height.coerceAtLeast(1).toFloat()
+        val yL = h * 0.57f
+        val yR = h * 0.40f
+        fun edgeAt(px: Float): Float = yL + (yR - yL) * (px / w)
+        val onDark = y < edgeAt(x) - 6f * u
+        Art.text(c, index, x, y, 16f * u, if (onDark) Palette.PINK else Palette.ACCENT, Fonts.monoMedium, spacing = 0.1f)
         val iw = Art.measure(index, 16f * u, Fonts.monoMedium, 0.1f)
-        Art.text(c, title, x + iw + 16f * u, y, 18f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.16f)
-        if (rightNote != null) Art.text(c, rightNote, rightX, y, 15f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
+        Art.text(c, title, x + iw + 16f * u, y, 18f * u, if (onDark) Palette.ON_GRADIENT_DIM else Palette.TEXT_DIM, Fonts.mono, spacing = 0.16f)
+        if (rightNote != null) {
+            val onDarkRight = y < edgeAt(rightX) - 6f * u
+            Art.text(c, rightNote, rightX, y, 15f * u, if (onDarkRight) Palette.ON_GRADIENT_FAINT else Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
+        }
     }
 
     // ------------------------------------------------------------------ chart
-    private fun drawChart(c: Canvas, r: RectF, hist: ArrayDeque<Float>, u: Float, target: Double? = null) {
+    private fun drawChart(c: Canvas, r: RectF, hist: ArrayDeque<Float>, u: Float, target: Double? = null, onGradient: Boolean = false) {
+        val gridCol = if (onGradient) 0x26FFFFFF else Palette.LINE_SOFT
+        val faintCol = if (onGradient) Palette.ON_GRADIENT_FAINT else Palette.TEXT_FAINT
+        val lineCol = if (onGradient) Palette.ON_GRADIENT else Palette.ACCENT
         for (i in 0..3) {
             val y = r.top + r.height() * i / 3f
-            Art.hr(c, r.left, r.right, y, Palette.LINE_SOFT, 1f * u)
+            Art.hr(c, r.left, r.right, y, gridCol, 1f * u)
         }
         if (hist.size < 2) {
-            Art.text(c, "AWAITING TELEMETRY", r.centerX(), r.centerY() + 6f * u, 16f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.18f)
+            Art.text(c, "AWAITING TELEMETRY", r.centerX(), r.centerY() + 6f * u, 16f * u, faintCol, Fonts.mono, Paint.Align.CENTER, 0.18f)
             return
         }
         var mn = Float.MAX_VALUE
@@ -336,7 +348,8 @@ class DashboardView(context: Context) : View(context) {
         area.close()
         Art.fill.shader = LinearGradient(
             0f, r.top, 0f, r.bottom,
-            intArrayOf(0x40FF4D1F, 0x05FF4D1F), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+            if (onGradient) intArrayOf(0x55FFFFFF, 0x00FFFFFF) else intArrayOf(0x40EE0039, 0x05EE0039),
+            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
         )
         Art.fill.alpha = 255
         c.drawPath(area, Art.fill)
@@ -344,42 +357,48 @@ class DashboardView(context: Context) : View(context) {
 
         if (target != null && target >= mn && target <= mx) {
             val ty = yOf(target.toFloat())
-            Art.stroke.color = 0x3DF2EFE9
+            Art.stroke.color = if (onGradient) 0x70FFFFFF else 0x6654091B
             Art.stroke.strokeWidth = 1.2f * u
             Art.stroke.pathEffect = DashPathEffect(floatArrayOf(7f * u, 9f * u), 0f)
             c.drawLine(r.left, ty, r.right, ty, Art.stroke)
             Art.stroke.pathEffect = null
-            Art.text(c, "TARGET", r.right, ty - 8f * u, 14f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
+            Art.text(c, "TARGET", r.right, ty - 8f * u, 14f * u, faintCol, Fonts.mono, Paint.Align.RIGHT, 0.1f)
         }
         Art.stroke.pathEffect = null
-        Art.stroke.color = Palette.ACCENT
+        Art.stroke.color = lineCol
         Art.stroke.strokeWidth = 3.2f * u
         c.drawPath(line, Art.stroke)
-        Art.fill.color = Palette.ACCENT
+        Art.fill.shader = null
+        Art.fill.color = lineCol
         Art.fill.alpha = 255
         c.drawCircle(lastX, lastY, 5.5f * u, Art.fill)
-        Art.fill.color = Palette.CORE
+        Art.fill.color = if (onGradient) Palette.BURGUNDY else Palette.CORE
         c.drawCircle(lastX, lastY, 2.2f * u, Art.fill)
     }
 
     // ------------------------------------------------------------------ hero (Six Eyes + Hybrid)
     private fun drawHero(c: Canvas, r: RectF, u: Float, pc: PcTelemetry?, showTargetLine: Boolean) {
-        Art.panel(c, r, 36f * u, u)
+        Art.gradientPanel(c, r, 38f * u, u)
         val pad = 50f * u
         val x = r.left + pad
         val right = r.right - pad
         val top = r.top + pad
+        val on = Palette.ON_GRADIENT
+        val onDim = Palette.ON_GRADIENT_DIM
+        val onFaint = Palette.ON_GRADIENT_FAINT
+        val lineCol = 0x33FFFFFF
+        val softLine = 0x24FFFFFF
         val game = pc?.gameFps
         val streamFps = pc?.sendFps
         val isGame = game != null
         val valD = if (isGame) game else streamFps
         val label = if (isGame) "GAME FPS" else "STREAM FPS"
 
-        Art.dot(c, x + 6f * u, top + 11f * u, 5f * u, if (valD != null) Palette.ACCENT else Palette.TEXT_FAINT)
-        Art.text(c, label, x + 24f * u, top + 19f * u, 20f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.16f)
+        Art.dot(c, x + 6f * u, top + 11f * u, 5f * u, if (valD != null) Palette.PINK else onFaint)
+        Art.text(c, label, x + 24f * u, top + 19f * u, 20f * u, onDim, Fonts.monoMedium, spacing = 0.16f)
         val targetFps = pc?.targetFps ?: AppState.hostRefreshHz
         val rightTxt = pc?.encoder?.let { String.format(Locale.US, "%s  /  TARGET %d", it.uppercase(Locale.US), targetFps) } ?: String.format(Locale.US, "TARGET %d FPS", targetFps)
-        Art.text(c, rightTxt, right, top + 19f * u, 16f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
+        Art.text(c, rightTxt, right, top + 19f * u, 16f * u, onFaint, Fonts.mono, Paint.Align.RIGHT, 0.1f)
 
         val numBase = top + 250f * u
         val numStr = when {
@@ -387,12 +406,12 @@ class DashboardView(context: Context) : View(context) {
             isGame -> String.format(Locale.US, "%.0f", valD)
             else -> String.format(Locale.US, "%.1f", valD)
         }
-        val color = if (valD == null) Palette.TEXT_FAINT else Palette.TEXT
+        val color = if (valD == null) onFaint else on
         val nw = Art.text(c, numStr, x - 8f * u, numBase, 236f * u, color, Fonts.semi, spacing = -0.035f)
-        if (valD != null) Art.text(c, "FPS", x - 8f * u + nw + 18f * u, numBase, 32f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.12f)
+        if (valD != null) Art.text(c, "FPS", x - 8f * u + nw + 18f * u, numBase, 32f * u, onDim, Fonts.monoMedium, spacing = 0.12f)
 
         val lineY = top + 316f * u
-        Art.hr(c, x, right, lineY, Palette.LINE_SOFT, 1.2f * u)
+        Art.hr(c, x, right, lineY, lineCol, 1.2f * u)
         val cells: List<Pair<String, String>> = if (isGame) listOf(
             "TARGET" to "$targetFps FPS",
             "AVERAGE" to (pc?.avgFps?.let { String.format(Locale.US, "%.1f", it) } ?: "N/A"),
@@ -405,17 +424,17 @@ class DashboardView(context: Context) : View(context) {
         val colW = (right - x) / 3f
         for ((i, cell) in cells.withIndex()) {
             val cx = x + i * colW
-            if (i > 0) Art.vr(c, cx - 26f * u, lineY + 22f * u, lineY + 82f * u, Palette.LINE_SOFT, 1.2f * u)
-            Art.text(c, cell.first, cx, lineY + 38f * u, 15f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.14f)
-            Art.text(c, cell.second, cx, lineY + 78f * u, 30f * u, if (cell.second == "N/A") Palette.TEXT_FAINT else Palette.TEXT, Fonts.medium)
+            if (i > 0) Art.vr(c, cx - 26f * u, lineY + 22f * u, lineY + 82f * u, softLine, 1.2f * u)
+            Art.text(c, cell.first, cx, lineY + 38f * u, 15f * u, onFaint, Fonts.mono, spacing = 0.14f)
+            Art.text(c, cell.second, cx, lineY + 78f * u, 30f * u, if (cell.second == "N/A") onFaint else on, Fonts.medium)
         }
 
         val chart = RectF(x, lineY + 112f * u, right, r.bottom - 44f * u)
         if (isGame || streamFps != null) {
             val hist = if (isGame) gameHist else streamHist
-            drawChart(c, chart, hist, u, target = if (isGame && showTargetLine) targetFps.toDouble() else null)
+            drawChart(c, chart, hist, u, target = if (isGame && showTargetLine) targetFps.toDouble() else null, onGradient = true)
         } else {
-            drawChart(c, chart, ArrayDeque(), u)
+            drawChart(c, chart, ArrayDeque(), u, onGradient = true)
         }
     }
 
@@ -648,7 +667,7 @@ class DashboardView(context: Context) : View(context) {
         c.scale(s, s, r.centerX(), r.centerY())
         Art.panel(
             c, r, 28f * u, u,
-            shell = Art.mix(Palette.SHELL, 0xFF1C1C1F.toInt(), p),
+            shell = Art.mix(Palette.SHELL, Palette.PINK, p),
             core = Art.mix(Palette.CORE, Palette.CORE_HOVER, p)
         )
         Icons.draw(c, item.icon, r.left + 58f * u, r.top + 62f * u, 46f * u, Art.mix(Palette.TEXT, Palette.ACCENT, p), 2.4f * u)
@@ -692,11 +711,15 @@ class DashboardView(context: Context) : View(context) {
         val p = pOf(item.key)
         val rr = rad * (1f - 0.06f * p)
         if (primary) {
-            Art.fill.shader = null
+            Art.fill.shader = LinearGradient(
+                cx - rr, cy - rr, cx + rr, cy + rr,
+                intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
+                floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+            )
             Art.fill.alpha = 255
-            Art.fill.color = Art.mix(Palette.TEXT, Palette.ACCENT, p * 0.25f)
             c.drawCircle(cx, cy, rr, Art.fill)
-            Icons.draw(c, item.icon, cx, cy, rad * 0.82f, Palette.BG, 2.6f * u)
+            Art.fill.shader = null
+            Icons.draw(c, item.icon, cx, cy, rad * 0.82f, Palette.ON_GRADIENT, 2.6f * u)
         } else {
             Art.fill.shader = null
             Art.fill.alpha = 255
