@@ -426,9 +426,12 @@ struct DisplayLockState {
     int kind = 0;
     std::string device;
     std::string label;
+    POINT lastCursor{};       // last known cursor position inside the locked display
+    bool hasLastCursor = false;
 };
 static std::mutex g_dlMu;
 static DisplayLockState g_dl;
+static void releaseInjectedTouch();
 
 static constexpr int kDisplayLockHotkeyId = 0x4C44;          // Ctrl+Alt+L (configurable): toggle / unlock
 static constexpr int kDisplayLockLaptopHotkeyId = 0x4C45;    // Ctrl+[: lock Laptop / primary
@@ -797,13 +800,29 @@ static void displayLockEnforce() {
     if (r.right <= r.left || r.bottom <= r.top) return;
     POINT pt{};
     if (GetCursorPos(&pt)) {
-        if (pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom) {
+        bool inside = pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+        if (inside) {
+            g_dl.lastCursor = pt;
+            g_dl.hasLastCursor = true;
+        } else {
+            // Anything programmatic that moves the cursor out of the locked display (for example Windows
+            // promoting a synthetic touch on the tablet/VDD display to legacy mouse messages) must not
+            // drag the locked pointer around or onto the other display. Put it back exactly where it was
+            // last seen inside the lock instead of clamping it to the nearest edge.
             int nx = pt.x, ny = pt.y;
-            if (nx < r.left) nx = r.left;
-            else if (nx >= r.right) nx = r.right - 1;
-            if (ny < r.top) ny = r.top;
-            else if (ny >= r.bottom) ny = r.bottom - 1;
+            if (g_dl.hasLastCursor && g_dl.lastCursor.x >= r.left && g_dl.lastCursor.x < r.right &&
+                g_dl.lastCursor.y >= r.top && g_dl.lastCursor.y < r.bottom) {
+                nx = g_dl.lastCursor.x;
+                ny = g_dl.lastCursor.y;
+            } else {
+                if (nx < r.left) nx = r.left;
+                else if (nx >= r.right) nx = r.right - 1;
+                if (ny < r.top) ny = r.top;
+                else if (ny >= r.bottom) ny = r.bottom - 1;
+            }
             SetCursorPos(nx, ny);
+            g_dl.lastCursor = POINT{nx, ny};
+            g_dl.hasLastCursor = true;
         }
     }
     RECT cur{};
@@ -825,6 +844,9 @@ static bool applyDisplayLock(const DisplayTarget& t, bool moveInto, const char* 
     // Serialize the whole update with the 4 ms watchdog and release path so a target switch cannot be
     // overwritten by the old rect mid-flight.
     std::lock_guard<std::mutex> lk(g_dlMu);
+    // End any in-flight tablet touch injection before the lock rectangle changes so a held contact can
+    // never keep dragging a button on a different display or survive the lock switch.
+    releaseInjectedTouch();
     // Decide whether the cursor must move before changing the clip (ClipCursor itself can clamp the
     // cursor onto the new rect's edge). Then apply the clip first so SetCursorPos is not clamped by an
     // old lock rectangle when switching targets (e.g. Tablet -> Laptop via Ctrl+[/Ctrl+]).
@@ -845,6 +867,12 @@ static bool applyDisplayLock(const DisplayTarget& t, bool moveInto, const char* 
     g_dl.kind = t.kind;
     g_dl.device = t.device;
     g_dl.label = t.label.empty() ? "Display" : t.label;
+    g_dl.hasLastCursor = false;
+    POINT curPt{};
+    if (GetCursorPos(&curPt) && curPt.x >= r.left && curPt.x < r.right && curPt.y >= r.top && curPt.y < r.bottom) {
+        g_dl.lastCursor = curPt;
+        g_dl.hasLastCursor = true;
+    }
     llog(std::string("display lock: locked to ") + t.label + " (" + t.device + ") rect=" +
          std::to_string(r.left) + "," + std::to_string(r.top) + "-" + std::to_string(r.right) + "," + std::to_string(r.bottom) +
          " by " + why + " hotkey=" + g_dlHotkeyLabel);
@@ -857,6 +885,7 @@ static void releaseDisplayLock(const char* why) {
     std::string label;
     {
         std::lock_guard<std::mutex> lk(g_dlMu);
+        releaseInjectedTouch();
         was = g_dl.active;
         label = g_dl.label;
         g_dl.active = false;
@@ -864,6 +893,7 @@ static void releaseDisplayLock(const char* why) {
         g_dl.rect = RECT{};
         g_dl.device.clear();
         g_dl.label.clear();
+        g_dl.hasLastCursor = false;
         ClipCursor(nullptr);
     }
     if (was) {
@@ -975,6 +1005,7 @@ static void displayLockHandleDisplayChange() {
     std::string label;
     {
         std::lock_guard<std::mutex> lk(g_dlMu);
+        releaseInjectedTouch();
         active = g_dl.active;
         dev = g_dl.device;
         kind = g_dl.kind;
@@ -1006,8 +1037,10 @@ static void displayLockHandleDisplayChange() {
     t.label = label;
     {
         std::lock_guard<std::mutex> lk(g_dlMu);
+        releaseInjectedTouch();
         g_dl.rect = t.rect;
         g_dl.device = t.device;
+        g_dl.hasLastCursor = false;
     }
     ClipCursor(&t.rect);
     displayLockEnforce();
@@ -2417,27 +2450,159 @@ static bool keyTap(WORD vk) {
     return SendInput(2, in, sizeof(INPUT)) == 2;
 }
 
+struct TouchInjectionState {
+    bool mouseDown = false;
+    bool synthDown = false;
+    bool synthDeviceTried = false;
+    bool synthFailureLogged = false;
+    bool synthActiveLogged = false;
+    HSYNTHETICPOINTERDEVICE synthDev = nullptr;
+    POINT synthLast{};
+};
+static std::mutex g_touchMu;
+static TouchInjectionState g_touch;
 static std::atomic<bool> g_touchDown{false};
-static void releaseInjectedTouch() {
-    if (g_touchDown.exchange(false)) {
+
+static bool pointOnTabletDisplay(int sx, int sy) {
+    int l = g_geo.capL.load(), t = g_geo.capT.load(), r = g_geo.capR.load(), b = g_geo.capB.load();
+    if (r <= l || b <= t) return false;
+    if (sx < l || sx >= r || sy < t || sy >= b) return false;
+    DisplayTarget disp;
+    if (!resolveDisplayAtPoint(POINT{sx, sy}, disp)) return false;
+    return disp.kind == 2; // fail closed: never inject onto the Laptop/other display
+}
+
+static POINTER_TYPE_INFO makeSyntheticTouch(POINT pt, bool down, bool update) {
+    POINTER_TYPE_INFO ti{};
+    ti.type = PT_TOUCH;
+    POINTER_TOUCH_INFO& t = ti.touchInfo;
+    t.pointerInfo.pointerType = PT_TOUCH;
+    t.pointerInfo.pointerId = 1;
+    t.pointerInfo.ptPixelLocation = pt;
+    t.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY |
+                                 (down ? POINTER_FLAG_DOWN : (update ? POINTER_FLAG_UPDATE : POINTER_FLAG_UP));
+    t.touchFlags = TOUCH_FLAG_NONE;
+    t.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+    t.rcContact = RECT{pt.x - 2, pt.y - 2, pt.x + 2, pt.y + 2};
+    t.orientation = 90;
+    t.pressure = (down || update) ? 32000 : 0;
+    return ti;
+}
+
+static bool ensureSyntheticTouchDeviceLocked() {
+    if (g_touch.synthDev) return true;
+    if (g_touch.synthDeviceTried) return false;
+    g_touch.synthDeviceTried = true;
+    g_touch.synthDev = CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE);
+    if (!g_touch.synthDev) {
+        llog("touch: CreateSyntheticPointerDevice failed (err=" + std::to_string(GetLastError()) + "); locked-display touch unavailable");
+    }
+    return g_touch.synthDev != nullptr;
+}
+
+// Caller must hold g_touchMu; returns false when the injection failed.
+static bool injectSyntheticTouchLocked(POINT pt, bool down, bool update) {
+    if (!g_touch.synthDev) return false;
+    POINTER_TYPE_INFO ti = makeSyntheticTouch(pt, down, update);
+    if (!InjectSyntheticPointerInput(g_touch.synthDev, &ti, 1)) {
+        if (!g_touch.synthFailureLogged) {
+            g_touch.synthFailureLogged = true;
+            llog("touch: InjectSyntheticPointerInput failed (err=" + std::to_string(GetLastError()) + ")");
+        }
+        return false;
+    }
+    g_touch.synthFailureLogged = false;
+    return true;
+}
+
+static void releaseInjectedTouchLocked() {
+    if (g_touch.mouseDown) {
         INPUT in{};
         in.type = INPUT_MOUSE;
         in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
         SendInput(1, &in, sizeof(INPUT));
+        g_touch.mouseDown = false;
     }
+    if (g_touch.synthDown) {
+        injectSyntheticTouchLocked(g_touch.synthLast, false, false);
+        g_touch.synthDown = false;
+    }
+    g_touchDown.store(g_touch.mouseDown || g_touch.synthDown);
 }
+static void releaseInjectedTouch() {
+    std::lock_guard<std::mutex> lk(g_touchMu);
+    releaseInjectedTouchLocked();
+}
+
 static void injectTouch(int action, int x, int y) {
     int sx = 0, sy = 0;
-    bool pos = streamToScreen(x, y, sx, sy);
-    if (pos) SetCursorPos(sx, sy);
-    if (action == 0 && pos && !g_touchDown.exchange(true)) {
-        INPUT in{};
-        in.type = INPUT_MOUSE;
-        in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-        SendInput(1, &in, sizeof(INPUT));
+    bool pos = streamToScreen(x, y, sx, sy) && pointOnTabletDisplay(sx, sy);
+    // Same lock order as the display-lock paths: g_dlMu -> g_touchMu.
+    std::lock_guard<std::mutex> dl(g_dlMu);
+    std::lock_guard<std::mutex> tl(g_touchMu);
+    bool locked = g_dl.active;
+    int lockedKind = locked ? g_dl.kind : 0;
+    bool mouseAllowed = true;
+    bool useSynthetic = false;
+    if (locked) {
+        if (lockedKind == 2) {
+            // Locked to the Tablet/VDD display: the host mouse cursor is already confined to the target
+            // display, so normal mouse injection is allowed only inside the exact lock rectangle.
+            mouseAllowed = pos && sx >= g_dl.rect.left && sx < g_dl.rect.right &&
+                           sy >= g_dl.rect.top && sy < g_dl.rect.bottom;
+        } else {
+            // Locked elsewhere (Laptop/other display): never move, unclip, or click the host mouse cursor.
+            // Deliver the tablet's touch to the Tablet/VDD display as synthetic pointer contacts instead.
+            // Any Windows touch-to-mouse promotion is corrected by displayLockEnforce, which restores the
+            // cursor to its last in-lock position and re-applies ClipCursor every 4 ms.
+            mouseAllowed = false;
+            useSynthetic = true;
+        }
+    } else {
+        mouseAllowed = pos;
+    }
+
+    if (action == 0) {
+        releaseInjectedTouchLocked(); // a new DOWN must never stack on an unreleased button/contact
+        if (!pos) return;
+        if (useSynthetic) {
+            if (!ensureSyntheticTouchDeviceLocked()) return;
+            if (!g_touch.synthActiveLogged) {
+                g_touch.synthActiveLogged = true;
+                llog("touch: display lock excludes tablet; routing touch to tablet/VDD display via synthetic pointer input (cursor lock untouched)");
+            }
+            g_touch.synthLast = POINT{sx, sy};
+            if (injectSyntheticTouchLocked(g_touch.synthLast, true, false)) {
+                g_touch.synthDown = true;
+                g_touchDown.store(true);
+            }
+        } else if (mouseAllowed) {
+            SetCursorPos(sx, sy);
+            if (!g_touch.mouseDown) {
+                INPUT in{};
+                in.type = INPUT_MOUSE;
+                in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+                SendInput(1, &in, sizeof(INPUT));
+                g_touch.mouseDown = true;
+                g_touchDown.store(true);
+            }
+        }
+    } else if (action == 1) {
+        if (g_touch.synthDown) {
+            if (pos) {
+                g_touch.synthLast = POINT{sx, sy};
+                injectSyntheticTouchLocked(g_touch.synthLast, false, true);
+            }
+        } else if (g_touch.mouseDown && mouseAllowed) {
+            SetCursorPos(sx, sy);
+        }
     } else if (action == 2 || action == 3) {
+        if (pos) {
+            if (g_touch.synthDown) g_touch.synthLast = POINT{sx, sy};
+            else if (g_touch.mouseDown && mouseAllowed) SetCursorPos(sx, sy);
+        }
         // release even if the UP/CANCEL lands outside the active area (letterbox) so the button never sticks
-        releaseInjectedTouch();
+        releaseInjectedTouchLocked();
     }
 }
 

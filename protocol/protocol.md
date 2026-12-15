@@ -98,6 +98,7 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 | 15+ | reserved | future control messages |
 
 Host -> device `Touch` (type 4) carries host-forwarded Island pointer events (`action` 0=down, 2=up, coordinates in stream space) while the Island is expanded; the host installs its `WH_MOUSE_LL` click-swallow hook for the expanded Island in every mode, including native modes where the video stream is stopped.
+Device -> host `Touch` (same type 4 layout) carries tablet screen touches in Secondary Display (`action` 0=down, 1=move, 2=up, 3=cancel; coordinates in stream space). The host maps it to the current Tablet/VDD display rect and fails closed unless the target is confirmed on the VDD/tablet monitor — it is never injected onto the Laptop/another display. Unlocked or locked to Tablet, injection uses mouse move/down/up inside the VDD/lock rect; when Display Lock targets another display (e.g., Laptop), the host delivers synthetic touch pointer contacts (`InjectSyntheticPointerInput`) to the Tablet/VDD display without moving/unclipping the cursor, preserving lock status; UP/CANCEL and lock target changes release active injection.
 
 ### Device -> host
 | type | name | payload |

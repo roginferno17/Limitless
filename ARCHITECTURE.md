@@ -154,11 +154,22 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   drawn only in Secondary Display. Island hover/click handling works in **every mode** (Secondary Display, Six Eyes,
   Control Deck, Hybrid), so moving the host cursor to the top-center activation zone opens the Island over native
   dashboards too. Clicks on the rest of the native-mode UI still require touch (full pointer bridge remains future work).
-- Touch/pen: Android `MotionEvent` → `InputEvent` (normalized 0..65535) → host `InjectSyntheticPointerInput`
-  (touch + pen with pressure/tilt) for touch-aware apps; falls back to `SendInput` mouse for legacy.
+- Touch/pen: Android `MotionEvent` → `InputEvent` → host `Touch` control message (stream space). The host maps
+  the touch to the current Tablet/VDD display rect and **fails closed** unless `MonitorFromPoint` confirms the target is
+  the VDD/tablet monitor — a tablet touch can never be mapped onto the Laptop or another display. Unlocked or locked to
+  Tablet: normal mouse move/down/up injection (`SetCursorPos` + `SendInput`, including drag during `action=1`) inside
+  the VDD/lock rect. When Display Lock targets another display (e.g., Laptop): the host never moves, unclips, or clicks
+  the host mouse cursor; it delivers the same down/update/up stream to the Tablet/VDD display as synthetic pointer
+  contacts (`CreateSyntheticPointerDevice(PT_TOUCH)` + `InjectSyntheticPointerInput`, real virtual-screen pixels), so
+  touches still act on the tablet's displayed desktop without interfering with the lock. Windows touch-to-mouse
+  promotion for legacy apps is compensated by the 4 ms lock watchdog, which restores the cursor to its last in-lock
+  position and re-applies `ClipCursor`. UP/CANCEL and any lock change release the active button/contact so nothing sticks;
+  touching never changes or releases Display Lock.
 - Display Lock: keeps the cursor on one full display (Laptop/primary, Tablet/VDD, or whichever monitor is under the
-  cursor) via `ClipCursor(monitorRect)`, re-asserted every 4 ms by the cursor-sender watchdog (clamps `SetCursorPos` and
-  restores the clip if Windows/another app releases or narrows it). Global hotkeys: `Ctrl+Alt+L` (default toggle/unlock,
+  cursor) via `ClipCursor(monitorRect)`, re-asserted every 4 ms by the cursor-sender watchdog (clamps `SetCursorPos`,
+  restores the clip if Windows/another app releases or narrows it, and remembers the last in-lock cursor position so a
+  synthetic-touch promotion or other programmatic jump is restored to where the cursor was rather than dragged to an
+  edge). In-flight tablet touch injection is released whenever the lock target changes or releases. Global hotkeys: `Ctrl+Alt+L` (default toggle/unlock,
   configurable as `HKCU\Software\Limitless\displayLockKey`, e.g. `Ctrl+Alt+Shift+F9`) locks the display under the cursor
   when unlocked and unlocks when locked; `Ctrl+[` toggles the Laptop/primary display lock (locks it, switches from
   another display, or releases when already locked to Laptop); `Ctrl+]` toggles the Tablet/VDD display lock the same

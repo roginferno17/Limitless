@@ -29,6 +29,13 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    Tablet audio (`audio_to_tablet`) uses documented WASAPI loopback on the current default render endpoint; while
    active the host mutes that endpoint and restores its original mute state on toggle-off, connection loss, exit, and
    on next startup after a crash (`audioMuteBackup`). No audio is recorded or persisted.
+   Tablet touch injection is strictly scoped to the Tablet/VDD display: the host maps to virtual-screen pixels, rejects
+   any point not confirmed to be on the VDD/Tablet monitor (`MonitorFromPoint`, fail closed), and never targets the
+   Laptop/other displays. When Display Lock targets another display, the host does not move, unclip, or click the mouse
+   cursor at all; it sends synthetic pointer contacts (`CreateSyntheticPointerDevice`/`InjectSyntheticPointerInput`,
+   documented Win32 APIs) to the Tablet/VDD coordinates so touches still act on the tablet's displayed desktop, while the
+   4 ms lock watchdog restores the cursor to its last in-lock position and re-applies `ClipCursor`. Touch input can never
+   unlock, switch, or otherwise change Display Lock; active injection is released on UP/CANCEL and any lock change.
    Camera override (`camera_override`) uses the tablet's own front camera with Android runtime CAMERA permission; video
    frames are live-only, passed through a local ProgramData file-backed mapping readable only by LOCAL SERVICE / SYSTEM /
    local users, and deleted when override stops (nothing recorded/persisted). The Windows 11 Media Foundation virtual
@@ -46,7 +53,7 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
 9. **Failsafes**: Camera override restores laptop camera PnP state on toggle-off/disconnect/control-loss/host exit and on startup after a forced kill (`cameraDisabledBackup`). Display Lock clip is released on unlock hotkey, host app exit, or if the locked display is removed
    (persists across stream/mode/disconnect by design); mouse hooks are released on island collapse/disconnect/host exit
    (the Island works in every mode, including native modes with the video stream stopped);
-   injected buttons are released when capture ends or a held button is detected.
+   injected buttons/contacts are released when capture ends, a held button is detected, or Display Lock target changes/releases.
 10. **Least privilege**: normal operation without admin. Admin/UAC is requested only for the one-time VDD
     install/uninstall, optional ASUS ACPI / PresentMon helper features, and camera override's temporary laptop-webcam
     PnP toggle / virtual-camera COM registration by `limitless_camtool.exe` (clearly signaled).

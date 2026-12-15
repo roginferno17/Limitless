@@ -761,3 +761,54 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Display Lock toggles**: `Ctrl+[` lock Laptop -> same again release; `Ctrl+]` lock Tablet (cursor centered 2880,600) -> same again release; `Ctrl+[` then `Ctrl+]` switched target -> `Ctrl+]` released; `[ + ]` chord locked Laptop (`0,0-1920,1080`) -> same chord again released (`0,0-3840,1200`). Log lines `released from ... by hotkey Ctrl+[ / Ctrl+] / [ + ]`.
 - **Cursor shapes on tablet (screenshots, 2560x1600)**: over OpenCode input text box -> crisp I-beam (light stem + thin dark outline); over blue `BENCHMARKS.md` link -> clean white pointing-hand/finger; over background -> new HD arrow with thin outline and no blurry border/halo. Shapes update at hotspot on change.
 - **Final state**: display lock unlocked, host running, APK installed on `dd5697a0`, Secondary Display streaming ~120 fps / 0 drops.
+
+## 2026-12-15 - Session 31 (Display-lock-safe touch scoping: never inject onto Laptop; touches stay on Tablet/VDD and lock stays untouched)
+
+### Request
+- While Display Lock was held on the Laptop screen, swiping/touching the tablet touchscreen caused the gesture to pass
+  onto the Laptop (cursor clipped to Laptop edge, button/drag events injected there).
+- Touch features must only ever be applied to the tablet screen / Tablet/VDD display no matter whether Display Lock is
+  active, and touching must not interfere with the current lock status or cursor.
+
+### Fix
+- **Host touch scoping (`windows/src/app/limitless.cpp`)**:
+  - `pointOnTabletDisplay(sx, sy)` validates the mapped screen point against the current capture/VDD rect and
+    `MonitorFromPoint` monitor classification (`kind == 2`); fails closed (no injection) if not on the Tablet/VDD monitor.
+  - `injectTouch` now serializes with Display Lock (`g_dlMu` -> `g_touchMu`) and branches per lock target:
+    - Unlocked or locked to Tablet (`kind==2`): normal mouse injection (`SetCursorPos` + `SendInput` left down/up and
+      `action=1` drag moves) only when the point is inside the VDD/lock rect.
+    - Locked to Laptop/other display: never calls `SetCursorPos`, never clicks/clips/unclips the host mouse cursor.
+      Delivers the touch stream to the Tablet/VDD screen coordinates as synthetic pointer contacts via documented
+      `CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE)` + `InjectSyntheticPointerInput`
+      (DOWN / UPDATE / UP with true virtual-screen pixels), so touches still act on the tablet's displayed desktop while
+      the lock stays untouched.
+  - New DOWN releases any stale button/contact first; UP/CANCEL release active mouse button and synthetic contact; moves
+    update cursor or synthetic contact position (swipes/drags work in both paths). Logs once:
+    `touch: display lock excludes tablet; routing touch to tablet/VDD display via synthetic pointer input (cursor lock untouched)`.
+- **Display Lock cursor preservation**:
+  - `DisplayLockState` now keeps `lastCursor` / `hasLastCursor`. `displayLockEnforce()` updates it while the cursor is
+    inside the lock rect; if a touch-promoted mouse jump or other programmatic move puts the cursor outside, it restores
+    the last in-lock position (instead of clamping to an edge) and re-applies `ClipCursor` every 4 ms.
+  - `applyDisplayLock`, `releaseDisplayLock`, and `displayLockHandleDisplayChange` release any active injected
+    touch/button/contact while holding `g_dlMu`, so switching targets mid-swipe never leaves a stuck button/contact.
+- **Docs**: ARCHITECTURE inputs/display lock; SECURITY touch scoping; PIPELINE Phase 5; protocol Touch device->host note;
+  BENCHMARKS; PROGRESS. No Android/APK change was required (Android already sends touch down/move/up/cancel).
+
+### Verified (host build + live tablet `dd5697a0`, Secondary Display)
+- **Unlocked**: tablet tap `(1280,800)` mapped to screen `(2880,600)`; test window on VDD received mouse down/up at exact
+  screen `2880,600`, cursor moved `500,500 -> 2880,600`, no Laptop window events, clip full `0,0-3840,1200`.
+- **Locked to Laptop (`Ctrl+[`, cursor `400,250`)**: tablet tap -> host logged the synthetic-touch routing line; VDD test
+  window received `WM_POINTERDOWN/UP` and promoted mouse click at screen `2880,600`; cursor stayed exactly `400,250`;
+  clip stayed `0,0-1920,1080`; Laptop test window received **0 events**. Tablet swipe `(1280,800)->(1400,760)` produced
+  synthetic pointer updates `2880,600 -> 2970,570` and mouse down/up ending at `2970,570`; cursor/clip again unchanged.
+  A legacy Win32 button on VDD (`TabletButton` id=1) received `WM_COMMAND id=1 code=0` while locked to Laptop with cursor
+  still `400,250` and clip still Laptop.
+- **Lock switch mid-swipe**: started a 1.2 s swipe while Laptop-locked and sent `Ctrl+]` mid-gesture -> lock switched to
+  Tablet, synthetic contact was released, no stuck left button (`GetAsyncKeyState(VK_LBUTTON)` up), clip Tablet; later
+  gesture events stayed on Tablet and no Laptop injection occurred.
+- **Locked to Tablet (`Ctrl+]`)**: tablet tap moved cursor `2880,600 -> 2970,570` inside VDD and clicked VDD test window;
+  clip stayed `1920,0-3840,1200`; unlock restored full clip. Unlocked swipe moved cursor `500,500 -> 2970,570` and
+  clicked VDD only.
+- **Final state**: Display Lock unlocked (`clip 0,0-3840,1200`), host running, Secondary Display streaming ~120 fps / 0 drops.
+- **Note**: when locked to Laptop, legacy (non-touch-aware) Win32 controls still click via Windows touch-to-mouse
+  promotion, which adds ~0.6-0.8 s promotion latency observed in the probes; touch-aware apps receive `WM_POINTER` immediately.
