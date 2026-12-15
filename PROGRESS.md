@@ -925,3 +925,52 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
   `ShowWindowAsync(SW_SHOWNOACTIVATE)`; final check found zero offscreen/iconic windows; test probe process closed;
   cursor back at 900,500 visible, clip `0,0-3840,1200` unlocked; host running latest build, Secondary Display streaming
   ~120 fps / 0 drops. Elevated windows on a non-active display remain subject to normal Windows UIPI (logged warning).
+
+## 2026-12-15 - Session 34 (TABLET AUDIO fix: tablet media stream was muted/0 so route was silent)
+
+### Report
+- Tablet audio feature did not really work (tapping Island `TABLET AUDIO` muted PC output but no sound came from the tablet).
+
+### Diagnosis
+- Reproduced live with the route active: host WASAPI capture/PCM path and Android `AudioTrack` were running
+  (`AUDIO_OUTPUT_FLAG_FAST`, fast track active, `Written` advancing at ~48,000 frames/s = 192 KB/s continuously, 0
+  underruns). But `dumpsys audio` showed tablet **`STREAM_MUSIC: Muted: true, streamVolume: 0`** (speaker volume 0/150,
+  last set by system UI earlier). `AudioTrack` was using `USAGE_MEDIA` -> `STREAM_MUSIC`, so all samples were routed to a
+  muted/zero-volume stream: the tablet was silent while the PC endpoint was muted by the host, producing total silence.
+- Verified the host/transport was not the cause on this machine: standalone WASAPI loopback probe on the default
+  `Speakers (Realtek(R) Audio)` endpoint (48000 Hz/2ch/32-bit float) captured a 440 Hz test tone at RMS 0.262 unmuted,
+  RMS 0.276 while endpoint muted, and RMS 0.268 when loopback was started with the endpoint already muted -> endpoint
+  mute does not silence loopback capture here. Host stream conversion and delivery were also confirmed end-to-end by
+  the new Android diagnostic (below): a 1.5 s PC tone reached Android as PCM16 peak 22411 while the route was active.
+
+### Fix (`android/app/src/main/java/dev/limitless/app/net/AudioServer.kt`, `MainActivity.kt`)
+- `AudioServer` now receives application `Context` (from `MainActivity.startChannels`).
+- On the first active audio connection, before `AudioTrack.play()`:
+  - Requests **media audio focus** (`AUDIOFOCUS_GAIN`, attributes USAGE_MEDIA/CONTENT_TYPE_MUSIC).
+  - Checks tablet `STREAM_MUSIC`: if muted or volume 0, sets a safe audible level = 60% of max (90/150 on Xiaomi Pad 5;
+    if muted at a nonzero volume, unmutes to that existing volume) and remembers original volume/mute state.
+  - Logs `media volume was muted=... vol=... -> raised to ...` or `media volume audible vol=...`.
+- Reference-counts overlapping connections/reconnects (`routeConns`) so focus/volume are managed once and restored only
+  when the last connection ends. `endRouteAudio()` abandons audio focus and restores the original media volume/mute
+  state if the user did not change it while the route was active (if the user adjusted volume, their setting is left).
+  Called from the connection `finally` and from `AudioServer.stop()` fallback.
+- Added first-audible-PCM diagnostic (`peak > 2048`) logged once per connection; logs `track?` low-latency setup remains
+  unchanged. No audio is recorded or persisted.
+
+### Verified
+- Reset tablet to the broken state (`STREAM_MUSIC Muted: true, streamVolume: 0`) and forced-killed host while audio was
+  active; next host start logged `audio: recovered stale PC output mute state on startup`, cleared `audioMuteBackup`,
+  and PC endpoint was unmuted.
+- Toggled route ON via Island: host log route start + PC endpoint muted; Android logcat:
+  `audio focus requested result=1`,
+  `media volume was muted=true vol=0/150 -> raised to 90 muted=false for tablet audio`,
+  `tablet audio started rate=48000 stereo PCM16 buf=15376`.
+  `dumpsys audio` confirmed `STREAM_MUSIC Muted: false, streamVolume: 90`; AudioFlinger track was an active fast track.
+- Played 1.5 s 440 Hz WAV on PC: Android logged
+  `tablet audio first audible PCM received peak=22411` (~1.65 s after route start, during the tone), confirming
+  PC WASAPI loopback -> float->PCM16 -> port 44004 -> tablet AudioTrack carries real audible samples.
+- Toggled route OFF via Island: host logged `audio: tablet audio route stopped; PC output restored` and
+  `deck result: audio_to_tablet ok=1 PC audio restored to previous output`; `audioMuteBackup` cleared; PC endpoint
+  probe reported `endpoint muted=0`; Android logged `restored tablet media volume to vol=0 muted=true`; `dumpsys audio`
+  showed `STREAM_MUSIC` restored to muted true/0; AudioFlinger app tracks active=0.
+- Host streaming unaffected (video ~120 fps / 0 drops); updated APK installed on `dd5697a0`.

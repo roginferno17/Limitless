@@ -299,9 +299,15 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   state, and clears the backup; `restoreStaleAudioMuteOnStartup()` undoes a leftover mute after a forced kill.
 - **Android (`net/AudioServer.kt`)**: listens on loopback `127.0.0.1:44004` with the standard handshake (channel 4),
   reads the `AUDL` config, creates an `AudioTrack` (USAGE_MEDIA/MUSIC, PCM16 stereo, source sample rate, low-latency
-  fast track, ~80 ms buffer), and writes incoming PCM chunks with urgent-audio thread priority. Closing the host
-  socket releases the track. `MainActivity` owns the server lifecycle and updates `AppState.audioToTablet` from
-  `AudioState`.
+  fast track, ~80 ms buffer), and writes incoming PCM chunks with urgent-audio thread priority. Before playing it
+  requests `AUDIOFOCUS_GAIN` (media attributes); if the tablet's `STREAM_MUSIC` is muted or at volume 0 (common while
+  the tablet is used as a secondary screen, which previously made the route silent even though PCM flowed), it
+  temporarily unmutes / raises media volume to 60% of max (e.g. 90/150 on the Xiaomi Pad 5), remembering the original
+  volume/mute state and restoring it when the last connection ends unless the user changed it in the meantime.
+  Overlapping reconnect sockets are reference-counted so volume/focus is restored only after the last one closes;
+  AudioFocus is abandoned on end. Logs volume changes and the first audible PCM chunk (`peak > 2048`) for diagnostics.
+  Closing the host socket releases the track; `MainActivity` owns the server lifecycle (passing application context)
+  and updates `AppState.audioToTablet` from `AudioState`.
 - **Scope/limits**: redirects the current Windows default render endpoint (speakers, headphones, Bluetooth A2DP) via
   loopback + endpoint mute; per-app audio routed by an app to a different endpoint and exclusive-mode audio bypassing
   the shared mixer are not captured. Live-only; no recording.

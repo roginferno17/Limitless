@@ -99,7 +99,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         telemetry = tel
         val vid = VideoServer(PORT_VIDEO, token) { reason -> ctl.sendRequestIdr(reason) }
         video = vid
-        val aud = AudioServer(PORT_AUDIO, token)
+        val aud = AudioServer(applicationContext, PORT_AUDIO, token)
         audio = aud
         val cam = CameraServer(PORT_CAMERA, token, applicationContext)
         camera = cam

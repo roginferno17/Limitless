@@ -60,6 +60,7 @@ Used while the Island **TABLET AUDIO** quick action is active (`audio_to_tablet`
   - followed by raw little-endian stereo signed 16-bit PCM frames at `sampleRate` (continuous stream, no per-frame header).
 - Host captures the current Windows default render endpoint with WASAPI loopback (native mix format float32/PCM16/24/32 converted to stereo PCM16; native sample rate preserved). While active the host mutes that default endpoint so audio comes only from the tablet speakers; it follows default endpoint changes (including Bluetooth A2DP devices) by polling every 500 ms and reconnecting the audio socket if the format changes. Closing the socket stops playback on the tablet.
 - Original endpoint mute state is restored when the route is toggled off, the stream/control connection drops, the host exits, or (after a crash) on next host startup via `HKCU\Software\Limitless\audioMuteBackup`.
+- On the device, the audio server requests media audio focus and, if `STREAM_MUSIC` is muted or at volume 0, temporarily unmutes/raises media volume (60% of max) so the route is audible; the original device media volume/mute state is restored when the last audio connection closes unless the user changed it while active.
 - Audio is live-only and never persisted/recorded.
 
 ## 1.2 Camera channel (device -> host, port 44005)
