@@ -303,3 +303,11 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Visual QA (screenshots)**: host console (paper canvas, diagonal `#EE0039 -> #54091B` header wave, gradient hero card, white capsule CTA, white cards with gradient active pills, light caption + infinity titlebar icon); tablet Secondary HUD white pill with dark ink; Six Eyes (gradient hero + white metrics), Deck (white tiles, white panels, gradient play circle), Hybrid (gradient hero + white tiles), Island (gradient panel, white text/circles), Bench overlay (gradient board), Confirm sheet (white card + gradient CONFIRM + blush CANCEL).
 - **Icons**: `windows/assets/limitless.ico` generated from supplied PNG, embedded via `limitless.rc`, extracted 32 px icon verified; Android adaptive foreground/background + legacy mipmap resources packed in APK and referenced by manifest.
 - **Runtime unchanged**: host streaming resumed at 119.9-120.1 fps, 0 drops, skip 0 after returning from native modes; tablet 0 fatal/codec errors.
+
+
+### Session 20 RTX VRAM footprint & optimization (2026-12-15)
+- **Environment**: RTX 4060 Laptop GPU 8188 MiB, Windows GPU Process Memory counters + nvidia-smi; Limitless streaming 1920x1200@120 GPU NV12 path; system baseline ~2034-2043 MiB from other apps/games.
+- **Before**: Limitless dedicated GPU memory **107.51 MB** streaming; 0 MB host idle. Allocations: 4-slot BGRA ring = 36.9 MB (2 slots unused), NVENC bitstream buffer `frameSize*2` = 6.9 MB, CPU NV12 buffer 3.5 MB allocated on GPU path.
+- **After**: **88.74 MB** dedicated (-18.77 MB, -17.5%; nvidia-smi matched delta 2043 -> 2140 MiB = +97 MiB); native mode / stopped stream = **0 MB** dedicated. Ring 2 slots (both used), bitstream 2 MiB, lazy NV12.
+- **Smoothness**: steady SF batches mean 8.333 ms / 120.0-120.01 fps, 0 intervals >12 ms (6 batches of ~125 intervals; one first-batch 16.7 ms interval only during stream restart warmup); host sent 120.0 fps, devFps 119-120, drops 0, skip 0, E2E ~37-62 ms. CPU fallback still functional.
+- **Telemetry note**: Six Eyes `VRAM` reads system-wide NVML memory-used; Limitless's own dedicated footprint is ~89 MB streaming (~1.1% of 8 GB) and 0 MB in native modes/stopped.

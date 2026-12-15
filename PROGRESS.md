@@ -516,3 +516,27 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Bench overlay screenshot: gradient board, white/pink dual-screen metrics and chart.
 - Confirm sheet screenshot: white card, blush CANCEL, gradient CONFIRM, burgundy scrim; CANCEL dismissed cleanly.
 - Windows exe icon extraction confirmed 32 px infinity icon embedded; Android APK contains adaptive/legacy launcher resources; tablet logcat 0 fatal/codec errors; host 120 fps / 0 drops after re-theme.
+
+
+## 2026-12-15 - Session 20 (low RTX VRAM footprint for gaming sessions)
+
+### Request
+- Make sure Limitless does not consume a lot of RTX VRAM, since VRAM pressure hurts gaming sessions on the 8 GB RTX 4060 Laptop GPU.
+
+### Measured baseline (RTX 4060 Laptop GPU, 8188 MiB, Windows GPU Process Memory counters)
+- Limitless host idle (no stream): **0 MB dedicated GPU memory**.
+- Limitless streaming (1920x1200@120, GPU NV12 zero-copy path): **107.51 MB dedicated** (GPU total delta ~+105-125 MiB; ~2.1 GB total system usage was other apps/browsers/games, not Limitless).
+- Wasted allocations found: capture jitter ring allocated 4 BGRA textures (4 x 1920x1200x4 B = 36.9 MB) while the pacing loop only ever keeps 2 queued frames; NVENC bitstream buffer reserved `frameSize*2` (~6.9 MB) although even the 120 Mbps preset needs far less; CPU NV12 frame buffer (3.5 MB system RAM) was allocated even on the GPU zero-copy path.
+
+### Fix
+- `Capture::kCapRing`: 4 -> **2** slots (both slots are used to hold the newest 2 queued frames + prefill; verified 120 fps/0 skip steady state and SurfaceFlinger cadence 120.01 fps with 0 >12 ms intervals).
+- `Encoder`: NVENC bitstream buffer size `frameSize*2` -> **2 MiB** (`2 * 1024 * 1024`), sufficient for every frame at all presets.
+- Stream worker: allocate the CPU fallback `nv12` vector only when `!cap.gpuPath`; GPU path avoids the extra 3.5 MB system buffer.
+- Capture log updated to `2-slot BGRA capture jitter buffer`.
+- Stream worker still owns the D3D11 duplication device/ring/NVENC session and destroys them on STOP / native modes / disconnect, so idle and native tablet modes use 0 MB dedicated GPU memory.
+
+### Verified
+- **Dedicated VRAM while streaming**: 107.51 MB -> **88.74 MB** (-18.77 MB, -17.5%; ~1.1% of 8188 MiB); nvidia-smi delta ~+97 MiB (from 2043 to 2140 MiB in the matched run).
+- **Native/stopped**: Six Eyes mode (stream worker stopped) -> **0 MB dedicated** for Limitless, confirming full release; returning to Secondary restores streaming ~88.7 MB.
+- **Performance unchanged**: host 120.0 fps sent, devFps 119-120, E2E ~37-62 ms, drops 0, credit skips 0; SurfaceFlinger steady batches 6x~125 intervals mean 8.333 ms (120.0 fps), 0 intervals >12 ms (a single first-batch 16.7 ms interval appears only at stream restart warmup). CPU fallback path (`LIMITLESS_GPU=0`) still works with lazy NV12 allocation.
+- **Note**: the Six Eyes/Six VRAM readout is system-wide GPU memory (NVML), including browsers/games/Windows, not Limitless's own footprint. Limitless itself is ~89 MB dedicated while streaming and 0 MB when not streaming.

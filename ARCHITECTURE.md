@@ -53,8 +53,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 ## 4. Video pipeline (host)
 
 1. **Capture** `IDXGIOutputDuplication` on the VDD monitor output → BGRA D3D11 texture (same adapter as VDD render adapter).
-   The stream worker pumps Duplication during its pacing idle window into a 4-slot BGRA ring (max 2 newest queued,
-   2-frame prefill); each 8.33ms send slot converts one queued frame to NV12 via a pre-created VideoProcessor input
+   The stream worker pumps Duplication during its pacing idle window into a 2-slot BGRA ring (both slots hold the
+   newest 2 queued frames; 2-frame prefill); each 8.33ms send slot converts one queued frame to NV12 via a pre-created VideoProcessor input
    view and flushes once before NVENC. This absorbs DWM/VDD delivery jitter (mixed 144Hz primary / 120Hz VDD) so every
    encoded frame is fresh. Stream worker runs `THREAD_PRIORITY_HIGHEST`; the high-res waitable-timer pacing loop keeps an
    exact nanosecond slot grid (`frameDurNs`), recovers lateness gradually (<=0.2 ms/frame bounded slew, >8 ms stalls
@@ -68,7 +68,13 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 5. **Pace/backpressure**: bounded frame ring; device sends `VStats` every 5 ms (~200 Hz) with consumed seq / renderedSeq
    / decode-present queue; before the first rendered frame the host primes at most 6 frames, then caps outstanding at 12
    and skips *new capture* non-blockingly when full (never compressed refs). Decoder overflow ⇒ `REQUEST_IDR`.
-6. **Orientation / portrait capture**: stream dimensions are dynamic — `1920x1200` landscape or `1200x1920` portrait.
+6. **Low VRAM footprint**: the capture jitter ring has exactly 2 BGRA slots (the pacing loop only ever queues 2;
+   ~18.4 MB at 1920x1200 instead of 36.9 MB for 4), the NVENC bitstream buffer is capped at 2 MiB instead of
+   `frameSize*2` (~6.9 MB), and the CPU NV12 buffer is only allocated on the explicit CPU fallback path. The stream
+   worker owns the D3D11 duplication device/ring/NVENC session and releases all of them on STOP, mode switch to native
+   tablet modes, or disconnect: measured Limitless dedicated GPU memory is ~88.7 MB while streaming (of 8 GB RTX 4060
+   VRAM) and 0 MB when not streaming.
+7. **Orientation / portrait capture**: stream dimensions are dynamic — `1920x1200` landscape or `1200x1920` portrait.
    The tablet reports orientation (`Orientation` control message 109); the host rotates the VDD with
    `ChangeDisplaySettingsEx` (`DM_DISPLAYORIENTATION` + swapped width/height, position and refresh preserved),
    updates stream/geometry dimensions and reconnects the video socket with the new size if streaming. DXGI Desktop

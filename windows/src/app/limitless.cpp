@@ -1940,7 +1940,7 @@ struct Capture {
     // Small capture jitter buffer: DWM/VDD frame delivery is slightly lumpy at 120 Hz; captured
     // frames are copied into a ring of BGRA textures and converted to NV12 one per 8.33 ms send slot
     // so every encoded frame is a fresh desktop frame (no duplicate-timeout/skip bursts at the encoder).
-    static constexpr int kCapRing = 4;
+    static constexpr int kCapRing = 2; // two queued frames is the max the pacing loop keeps
     ComPtr<ID3D11Texture2D> ringBgra[kCapRing];
     ComPtr<ID3D11VideoProcessorInputView> ringIn[kCapRing];
     uint64_t ringCapUs[kCapRing]{};
@@ -2155,7 +2155,7 @@ struct Capture {
                     }
                     if (ringOk) {
                         gpuPath = true;
-                        llog("capture: GPU NV12 path enabled (D3D11 VideoProcessor + NVENC DIRECTX input, 4-slot BGRA capture jitter buffer)");
+                        llog("capture: GPU NV12 path enabled (D3D11 VideoProcessor + NVENC DIRECTX input, 2-slot BGRA capture jitter buffer)");
                     } else {
                         llog("capture: capture ring allocation failed");
                     }
@@ -2489,7 +2489,9 @@ struct Encoder {
         registered = rr.registeredResource;
         NV_ENC_CREATE_BITSTREAM_BUFFER cb{};
         cb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-        cb.size = (uint32_t)(frameSize * 2);
+        // Largest encoded frame is far below 2 MiB even at the 120 Mbps preset; avoid reserving
+        // frameSize*2 (~7 MiB) of GPU-visible bitstream buffer.
+        cb.size = 2u * 1024u * 1024u;
         if (api->nvEncCreateBitstreamBuffer(session, &cb) != NV_ENC_SUCCESS) { err = "nvEncCreateBitstreamBuffer failed"; return false; }
         bitstream = cb.bitstreamBuffer;
         frameIdx = 0;
@@ -2753,7 +2755,8 @@ static void streamWorkerThread() {
         PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
         return;
     }
-    std::vector<uint8_t> nv12((size_t)streamW * streamH * 3 / 2);
+    std::vector<uint8_t> nv12;
+    if (!cap.gpuPath) nv12.resize((size_t)streamW * streamH * 3 / 2);
     std::vector<uint8_t> rotBgra;
     std::vector<uint8_t> bs;
     std::vector<uint8_t> pkt;
