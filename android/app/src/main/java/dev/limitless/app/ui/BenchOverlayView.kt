@@ -20,7 +20,7 @@ import java.util.Locale
  * Live dual-screen benchmark board layered over the Secondary Display video.
  * Shows the laptop host pipeline (capture/encode/send/bitrate/in-flight) and the tablet decoder
  * (presented/decode/e2e/drops/queue) side by side at the same time, plus overlaid FPS history lines.
- * Toggled by tapping the bottom-left HUD pill or via Island > BENCH.
+ * Toggled via Island > BENCH or the bench_toggle control RPC.
  */
 class BenchOverlayView(context: Context) : View(context) {
     private val hostHist = ArrayDeque<Float>()

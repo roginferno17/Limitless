@@ -5,22 +5,13 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Rect
 import android.graphics.RectF
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
-import android.view.MotionEvent
 import android.view.View
-import dev.limitless.app.core.AppState
-import dev.limitless.app.core.Proto
-import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 
 /**
- * Native cursor overlay (drawn in every mode) + quiet link HUD (Secondary Display only).
+ * Native cursor overlay (drawn in every mode).
  * Vector-rendered HD cursor with Windows-style shape categories sent by the host (arrow, I-beam,
  * hand, crosshair, resize, move, busy, unavailable). Crisp thin outline, no blurry shadow.
  */
@@ -29,7 +20,6 @@ class CursorView(context: Context) : View(context) {
     @Volatile var cursorY: Float = -100f
     @Volatile var cursorVisible: Boolean = false
     @Volatile var cursorShape: Int = 0
-    var onToggleBench: (() -> Unit)? = null
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
         color = 0xFFFFFFFF.toInt()
@@ -41,8 +31,6 @@ class CursorView(context: Context) : View(context) {
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
     }
-    private val pill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val pillStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
     private val arrowPath = Path().apply {
         moveTo(0f, 0f)
@@ -93,72 +81,12 @@ class CursorView(context: Context) : View(context) {
 
     private val prevRect = RectF()
     private val curRect = RectF()
-    private val hudRect = RectF()
-    private val clip = Rect()
-    private var hudText = ""
-    private var hudLive = false
-    private var hudW = 0f
-    private var hudDirty = true
-    private var lastHudMs = 0L
-
-    private val handler = Handler(Looper.getMainLooper())
-    private val ticker = object : Runnable {
-        override fun run() {
-            if (visibility == VISIBLE && refreshHud(false)) invalidateRect(hudRect)
-            handler.postDelayed(this, 400)
-        }
-    }
-
-    init {
-        Fonts.init(context)
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        handler.post(ticker)
-    }
-
-    override fun onDetachedFromWindow() {
-        handler.removeCallbacks(ticker)
-        super.onDetachedFromWindow()
-    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        hudDirty = true
-        refreshHud(true)
         prevRect.setEmpty()
         curRect.setEmpty()
         if (cursorVisible) cursorBounds(cursorX, cursorY, w / 2560f, curRect)
-    }
-
-    /** Recomputes the HUD string; returns true when the rendered HUD needs to be repainted. */
-    private fun refreshHud(force: Boolean): Boolean {
-        if (width == 0 || AppState.mode != Proto.MODE_SECONDARY) return false
-        val now = SystemClock.uptimeMillis()
-        if (!force && !hudDirty && now - lastHudMs < 450) return false
-        lastHudMs = now
-        hudDirty = false
-        val st = AppState.stats
-        val live = st.fpsPresented > 0.5f
-        val text = if (live) {
-            String.format(Locale.US, "%.1f FPS   %.1f MS   %d DROP", st.fpsPresented, st.e2eAvgUs / 1000.0, st.dropped.toInt())
-        } else {
-            "WAITING FOR STREAM"
-        }
-        val u = width / 2560f
-        val oldW = hudW
-        val changed = text != hudText || live != hudLive
-        hudText = text
-        hudLive = live
-        hudW = Art.measure(text, 17f * u, Fonts.mono, 0.06f)
-        val ph = 42f * u
-        val px = 30f * u
-        val py = height - 26f * u - ph
-        val pw = 50f * u + hudW + 26f * u
-        hudRect.set(px - 2f * u, py - 2f * u, px + pw + 2f * u, py + ph + 2f * u)
-        if (force || changed) return true
-        return abs(hudW - oldW) > 0.5f
     }
 
     private fun cursorBounds(x: Float, y: Float, u: Float, out: RectF) {
@@ -189,27 +117,6 @@ class CursorView(context: Context) : View(context) {
         if (!prevRect.isEmpty) invalidateRect(prevRect)
         if (!curRect.isEmpty && (changed || curRect != prevRect)) invalidateRect(curRect)
         if (!changed && cursorVisible && curRect == prevRect) invalidateRect(curRect)
-    }
-
-    private var hudTouchActive = false
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                if (AppState.mode == Proto.MODE_SECONDARY && AppState.hudVisible && !hudRect.isEmpty && hudRect.contains(event.x, event.y)) {
-                    hudTouchActive = true
-                    onToggleBench?.invoke()
-                    return true
-                }
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (hudTouchActive) {
-                    hudTouchActive = false
-                    return true
-                }
-            }
-        }
-        return false
     }
 
     private fun drawPathShape(c: Canvas, path: Path, k: Float, outlineGrid: Float) {
@@ -307,25 +214,8 @@ class CursorView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width == 0) return
-        val u = width / 2560f
-        if (AppState.mode == Proto.MODE_SECONDARY && AppState.hudVisible && !hudRect.isEmpty) {
-            canvas.getClipBounds(clip)
-            val overlaps = clip.right > hudRect.left && clip.left < hudRect.right && clip.bottom > hudRect.top && clip.top < hudRect.bottom
-            if (overlaps) {
-                if (hudText.isEmpty()) refreshHud(true)
-                val ph = hudRect.height() - 4f * u
-                val px = hudRect.left + 2f * u
-                val py = hudRect.top + 2f * u
-                pill.color = 0xF5FFFFFF.toInt()
-                canvas.drawRoundRect(RectF(px, py, px + (hudRect.width() - 4f * u), py + ph), ph / 2f, ph / 2f, pill)
-                pillStroke.color = Palette.LINE
-                pillStroke.strokeWidth = 1.4f * u
-                canvas.drawRoundRect(RectF(px, py, px + (hudRect.width() - 4f * u), py + ph), ph / 2f, ph / 2f, pillStroke)
-                Art.dot(canvas, px + 22f * u, py + ph / 2f, 4f * u, if (hudLive) Palette.ACCENT else Palette.TEXT_FAINT)
-                Art.textC(canvas, hudText, px + 38f * u, py + ph / 2f, 17f * u, Palette.TEXT, Fonts.mono, spacing = 0.06f)
-            }
-        }
         if (cursorVisible) {
+            val u = width / 2560f
             canvas.save()
             canvas.translate(cursorX, cursorY)
             drawCursorShape(canvas, cursorShape, u)

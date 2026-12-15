@@ -74,7 +74,6 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         benchOverlay.visibility = View.GONE
         root.addView(benchOverlay, FrameLayout.LayoutParams(-1, -1))
         cursorView = CursorView(this)
-        cursorView.onToggleBench = { toggleBench() }
         root.addView(cursorView, FrameLayout.LayoutParams(-1, -1))
         island = IslandView(this)
         island.listener = this
@@ -117,7 +116,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         dashboard.visibility = if (secondary) View.GONE else View.VISIBLE
         dashboard.mode = mode
         dashboard.invalidate()
-        // Pointer overlay is shown in every mode; its HUD pill is drawn only in Secondary Display.
+        // Pointer overlay is shown in every mode.
         cursorView.visibility = View.VISIBLE
         cursorView.invalidate()
         benchOverlay.visibility = if (secondary && AppState.benchVisible) View.VISIBLE else View.GONE

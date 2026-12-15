@@ -1102,3 +1102,25 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Synthetic instantaneous Escape was used for the overlay cancellation test; real keyboard Escape is caught by the same
   polling path. Windows did not close the grouped thumbnail overlay on synthetic Escape in this build, but its
   toggle/click-off/dismiss guards are covered structurally and by the foreground-return cancellation branch.
+
+## 2026-12-16 - Session 37 (Remove bottom-left stream HUD pill from Secondary Display)
+
+### Request
+- Remove the ugly bottom-left pill showing FPS / ping(E2E ms) / drops on the tablet.
+
+### Implementation
+- **`android/app/src/main/java/dev/limitless/app/ui/CursorView.kt`**: removed the Secondary Display stream HUD pill
+  entirely — its `hud*` state/measurement/layout, 400 ms `Handler` ticker, `pill`/`pillStroke` paints, HUD
+  `onDraw` block (white capsule + status dot + mono text), `onTouchEvent` hit target that toggled the bench overlay,
+  and now-unused imports/`Fonts.init`. `CursorView` is now a pure HD vector cursor overlay in every mode.
+- **`MainActivity.kt`**: removed the now-unused `cursorView.onToggleBench` wiring and updated the pointer-overlay
+  comment. Bench board remains available via Island > `BENCH` and the `bench_toggle` control RPC.
+- **`BenchOverlayView.kt`**: updated KDoc to reference Island > BENCH / RPC instead of the removed pill tap.
+- **Docs**: ARCHITECTURE (cursor section + source list), PIPELINE (Phase 6 bench toggle + Phase 5 cursor-only
+  overlay note), BENCHMARKS, PROGRESS. No host or wire-protocol changes.
+
+### Verified
+- `gradlew.bat --offline assembleDebug` succeeded; APK installed on `dd5697a0` (`lastUpdateTime 2026-12-16 04:28:30`).
+- Relaunched Limitless (`--autolaunch`) and captured tablet screenshot (`2560x1600`): bottom-left HUD pill is gone
+  (clean desktop/wallpaper, no FPS/MS/DROP capsule, no invisible touch block); host streaming ~120 fps / 0 drops.
+  Bench overlay still reachable from Island `BENCH` (unchanged path).

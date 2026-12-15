@@ -162,8 +162,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   I-beam/text 1, hand/finger 2, crosshair 3, resize 4-7, move 8, wait 9, help 10, up-arrow 11, no 12; unknown custom
   cursors fall back to arrow). `CursorView` renders all shapes as crisp hardware-antialiased vector paths at high-DPI
   (thin ~2 px dark outline, white fill, no blurry shadow; I-beam over typable fields, hand pointer over links/buttons),
-  sized ~42 px tall at 2560x1600. The pointer is visible only while the host cursor is inside the VDD monitor bounds, no touch is active, and Windows reports the system cursor as actually shown (`CURSOR_SHOWING` with non-null `hCursor`). When a foreground app/game hides the system cursor (`ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls, fullscreen video, etc.) the tablet overlay is suppressed so no artificial arrow floats over game crosshairs; transition logging records hidden/visible. The stream HUD pill is
-  drawn only in Secondary Display. Island hover/click handling works in **every mode** (Secondary Display, Six Eyes,
+  sized ~42 px tall at 2560x1600. The pointer is visible only while the host cursor is inside the VDD monitor bounds, no touch is active, and Windows reports the system cursor as actually shown (`CURSOR_SHOWING` with non-null `hCursor`). When a foreground app/game hides the system cursor (`ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls, fullscreen video, etc.) the tablet overlay is suppressed so no artificial arrow floats over game crosshairs; transition logging records hidden/visible. `CursorView` is cursor-only; the old bottom-left stream HUD pill (FPS/latency/drops) was removed in Session 37. Island hover/click handling works in **every mode** (Secondary Display, Six Eyes,
   Control Deck, Hybrid), so moving the host cursor to the top-center activation zone opens the Island over native
   dashboards too. Clicks on the rest of the native-mode UI still require touch (full pointer bridge remains future work).
 - Touch/pen: Android `MotionEvent` → `InputEvent` → host `Touch` control message (stream space). The host maps
@@ -275,7 +274,7 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   `Art.panel()` draws white/blush rounded cards with soft shadow/border; `Art.gradientPanel()` and
   `Art.gradientPill()` draw the reference `#EE0039 -> #B0002C -> #54091B` rounded gradient card/capsule;
   `Art.mark()` is now an infinity loop matching the app icon. Used across `DashboardView` (Six Eyes/Deck/Hybrid,
-  gradient hero card + white panels + gradient primary control), `CursorView` (white HUD pill), `IslandView`
+  gradient hero card + white panels + gradient primary control), `CursorView` (cursor-only overlay), `IslandView`
   (gradient panel, white text, translucent/white quick-action circles), `BenchOverlayView` (gradient board, white/pink
   metrics and chart), `ConfirmOverlay` (white sheet, blush cancel, gradient confirm) and `OverlayView`.
 - **Windows host (`limitless.cpp`)**: Direct2D UI mirrors the theme: diagonal crimson->burgundy header wave over

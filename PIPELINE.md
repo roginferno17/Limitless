@@ -60,7 +60,8 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 
 ## Phase 6 — Six Eyes `[~]`
 - [x] Native Android dashboard: stream stats, NVML GPU util/temp/power/VRAM, CPU util, RAM, ping, laptop battery/AC, tablet battery/charging/temp, active app, sparkline; N/A for unsupported
-- [x] Simultaneous dual-screen benchmark board: host Direct2D board (LAPTOP SCREEN vs TABLET SCREEN + dual FPS history) and tablet live overlay over the video (HUD tap or Island > BENCH), showing both pipelines at once
+- [x] Simultaneous dual-screen benchmark board: host Direct2D board (LAPTOP SCREEN vs TABLET SCREEN + dual FPS history) and tablet live overlay over the video (Island > BENCH or `bench_toggle` RPC), showing both pipelines at once
+- [x] Cursor-only Secondary Display overlay (session 37): removed the bottom-left stream HUD pill (FPS / E2E ms / DROP) plus its 400 ms ticker and invisible tap target from `CursorView`; cursor vector overlay remains in every mode, bench board remains reachable via Island > BENCH (verified clean 2560x1600 screenshot with no pill, stream ~120 fps / 0 drops; 2026-12-16)
 - [ ] PresentMon ETW Game FPS / avg / 1% lows / frame-time graph (helper/elevation approved)
 - [ ] CPU temp/clock, fan RPM (ASUS ACPI, admin opt-in), widget layout customization, low-overhead verification
 
