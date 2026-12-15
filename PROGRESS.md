@@ -1019,3 +1019,86 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
   `restored tablet media volume to vol=0 muted=true`; AudioFlinger active app tracks 0; PC endpoint unmuted.
 - **Final state**: route off, host latest build running, streaming ~120 fps / 0 drops, updated APK installed on
   `dd5697a0`, cursor neutral, backup empty.
+
+## 2026-12-16 - Session 36 (Per-display app/window placement overhaul: UIA taskbar click classification, grouped thumbnails, overlay dismiss guards)
+
+### Request
+- Fix per-display app/window placement glitches so every combination of active apps/windows can be opened on each
+  display reliably.
+
+### Implementation (host-only: `windows/src/app/limitless.cpp`, `windows/CMakeLists.txt`)
+- **Read-only taskbar click classification (UI Automation)**: added `<UIAutomationClient.h>` + `oleaut32` link.
+  `queryTaskbarButton()` queries `Shell_TrayWnd`/`Shell_SecondaryTrayWnd` descendants via `IUIAutomation` and checks
+  which button rectangle contains the click: `AutomationId` `Appid:` app buttons (with running/pinned state from the
+  button name), `StartButton`/`SearchButton` launchers, or other/tray/empty taskbar. Click classification now produces a
+  typed `ClickContext`/`ClickKind` (`App`, `TaskbarApp`, `TaskbarUnknown`, `TaskbarLauncher`, `TaskbarOther`,
+  `ShellOverlay`, `Desktop`) with separate new-window and existing-window arm flags, expiries and one-shot consumption.
+  If the taskbar UIA tree is empty/unavailable, classification falls back to conservative `TaskbarUnknown` click
+  handling with the same minimize/dismissal guards. No hooks, no input injection, no new privileges.
+- **New-window routing precedence**: Control Deck launch intent > fresh classified click context > same-process window >
+  foreground app/shell monitor. A single plain desktop-background click is treated as a weak intent: background popups
+  from an app that already has windows on another display stay with that app's display (`same-app window`), while a
+  desktop double-click (600 ms/4 px repeat detection) or a launch with no existing process window keeps explicit
+  desktop-display intent. Every click resets pending placement reinforcement (`clickStamp`) so it never fights the
+  user or leaks a stale click into a later background window.
+- **Existing-window activation**:
+  - Direct taskbar app-button activation on the other display moves/restores the window there (maximized preserved).
+  - Clicking the active app's taskbar button on its own display keeps the minimize and ignores the foreground hand-off
+    (next foreground window is not moved); clicking it on the other display's taskbar restores and moves the app there.
+  - Clicking the host's own Limitless taskbar button consumes the click but never moves the host window.
+  - Clicking a grouped taskbar button opens a shell thumbnail overlay (`XamlExplorerHostIslandWindow`); selecting a
+    thumbnail routes the selected existing window to the clicked display via the ShellOverlay click context.
+  - Overlay selection/dismissal guards: taskbar-launcher and ShellOverlay clicks only arm existing-window moves for
+    app-selector surfaces (Start/Search/Task View/thumbnail overlays) and never for system flyouts
+    (`ShellExperienceHost`/`shellhost`/`textinputhost`); if a taskbar-app click opened a grouped overlay and the
+    foreground returns to the same pre-overlay app on dismissal without a selection, the intent is cancelled and the
+    app is not moved. Clicking Start/tray again to dismiss or clicking off the overlay never moves the prior app.
+  - Escape cancellation: the existing 4 ms cursor thread polls `GetAsyncKeyState(VK_ESCAPE)` (including the
+    pressed-since-last-poll bit for very short taps; no keyboard hook) and a later Escape cancels the previous click
+    context's arm flags so dismissing Start/flyouts/overlays with Escape never moves the returned foreground app or
+    leaks to a later window.
+- **Touch click recording**: `injectTouch` records tablet touch DOWN as a click at the mapped Tablet/VDD point before
+  mouse/synthetic-pointer injection and sets/extends the synthetic-click guard, preventing the cursor thread's
+  `VK_LBUTTON` poll from overwriting the click context with a duplicate/injected event (including under Display Lock's
+  synthetic pointer path). `recordLaunchClick` keeps a 40 ms same-point dedupe for duplicate mouse/touch observations
+  and computes the double-click repeat flag before updating the timestamp.
+- **Docs**: ARCHITECTURE section 6 placement paragraph, SECURITY placement paragraph, PIPELINE Phase 5 checklist,
+  BENCHMARKS Session 36 verification, README status. No Android/APK change and no wire-protocol change.
+
+### Verified
+- **Taskbar app activation/moves**: `PTestA` Laptop `640,270-1280,750` -> Tablet taskbar click -> DISPLAY9
+  `2560,324-3200,804` (`moved existing ... -> Tablet (taskbar/shell click)`); Tablet -> Laptop taskbar click -> back to
+  `640,270-1280,750`; active-app-on-other-display path verified both ways; maximized `PTestE` moved both ways with
+  maximized rect `1909,-11-3851,1139` preserved.
+- **Own-display minimize**: active `PTestF` on Tablet + its Tablet taskbar button -> `iconic=True`, foreground moved to
+  `PTestA` still on Laptop, no placement move logged.
+- **Grouped taskbar thumbnails**: `latepopup.exe` with 2 windows (Laptop + Tablet); grouped button on Tablet opened
+  `XamlExplorerHostIslandWindow`; clicking the left `LateMain2` thumbnail moved it Laptop -> Tablet; reverse grouped
+  thumbnail selection on Laptop moved it Tablet -> Laptop. Logs `moved existing 'LateMain2' ... (taskbar/shell click)`.
+- **Start launcher / overlay guards**: Start button on Tablet (`2283,1164`) opened the Start/Search overlay on Tablet;
+  external new-window launch while Start was open routed `PTestF` to Tablet `(taskbar launcher click)`; second Start click
+  closed the overlay returning `LatePopup2` unchanged on Tablet. Active `PTestA` on Laptop + Start on Tablet + click
+  inside Start search box + instant synthetic Escape closed Start and returned `PTestA` on Laptop with no move log
+  (Escape cancellation verified; fixed 40-byte `INPUT` test helper sent=1+1). System clock/Notification Center clicks on
+  Laptop (`1824,1050`) and Tablet (`3790,1164`) never moved active `PTestF` on Tablet.
+- **Desktop / background / touch**:
+  - Single desktop click on Tablet then external `PTestG` launch -> Tablet `(desktop click) moved`.
+  - `LateMain4` on Laptop + single desktop click on Tablet + delayed same-process `LatePopup4` -> stayed Laptop
+    `(same-app window) ok` (weak desktop click did not hijack a background popup).
+  - `adb -s dd5697a0 shell input tap` on empty Tablet desktop -> foreground `Progman`; touch tap on Tablet `PTestA`
+    taskbar icon moved `PTestA` to Tablet via recorded touch click.
+  - Display Lock to Laptop (`Ctrl+[`: clip `0,0-1920,1080`, cursor `1124,1050`): Tablet taskbar tap logged
+    `touch: display lock excludes tablet; routing touch to tablet/VDD display via synthetic pointer input (cursor lock
+    untouched)` and moved `PTestA` -> Tablet with cursor `1124,1050` and clip `0,0-1920,1080` unchanged; `Ctrl+[`
+    release restored clip `0,0-3840,1200`. Cursor woken after synthetic touch.
+- **Final state**: test processes (`ptestA/B/F/G`, `latepopup`) closed, user windows remained on Laptop, host latest build
+  running streaming ~120 fps / 0 drops (E2E ~45-50 ms), audio route off and backup empty, updated APK unchanged.
+
+### Notes / limits
+- A PowerShell/.NET UIA client occasionally returned 0 descendants for the secondary taskbar after Start open/close;
+  the host's native `IUIAutomation` query returned the expected tree, and the `TaskbarUnknown` fallback preserves
+  safety if a provider is unavailable. `XamlExplorerHostIslandWindow` has no UIA descendants, so thumbnail clicks are
+  classified by the overlay root/exe and the foreground transition.
+- Synthetic instantaneous Escape was used for the overlay cancellation test; real keyboard Escape is caught by the same
+  polling path. Windows did not close the grouped thumbnail overlay on synthetic Escape in this build, but its
+  toggle/click-off/dismiss guards are covered structurally and by the foreground-return cancellation branch.

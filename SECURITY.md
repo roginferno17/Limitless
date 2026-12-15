@@ -26,9 +26,13 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    documented `ClipCursor` + global `RegisterHotKey` combos (default Ctrl+Alt+L toggle/unlock, configurable via registry;
    Ctrl+[ toggles Laptop; Ctrl+] toggles Tablet) and detects the `[ + ]` current-display toggle chord via documented
    `GetAsyncKeyState` polling in the existing 4 ms cursor thread (no keyboard hook).
-   Per-display app placement uses only documented Win32 polling/window-placement APIs (`GetAsyncKeyState`,
-   `EnumWindows`, `GetWindowRect`, `SetWindowPos`/`SetWindowPlacement`) at the host's own integrity; it adds no
-   hooks or injection and cannot move elevated windows (Windows UIPI) — those stay OS-placed and the failure is logged.
+   Per-display app placement uses documented Win32 polling/window-placement APIs (`GetAsyncKeyState`, `EnumWindows`,
+   `GetWindowRect`, `SetWindowPos`/`SetWindowPlacement`) plus a read-only UI Automation (`IUIAutomation`) descendant
+   query of the shell taskbar window (`Shell_TrayWnd`/`Shell_SecondaryTrayWnd`) to identify the clicked taskbar button;
+   it adds no hooks or injection, runs at the host's own integrity, and cannot move elevated windows (Windows UIPI) —
+   those stay OS-placed and the failure is logged. Escape-key cancellation for overlay dismissals uses the existing
+   4 ms cursor thread's documented `GetAsyncKeyState` polling (including the pressed-since-last-poll bit; no keyboard
+   hook).
    Active-display-only Win+D likewise uses only documented polling/window APIs: a dedicated 2 ms `GetAsyncKeyState`
    watcher (no keyboard hook; plain Win+D only) and top-level enumeration/placement via `EnumWindows`,
    `GetWindowPlacement`/`SetWindowPlacement` and `ShowWindowAsync` at normal host integrity. It only reverts shell

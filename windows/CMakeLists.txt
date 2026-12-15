@@ -36,7 +36,7 @@ target_include_directories(Limitless PRIVATE
 )
 target_compile_definitions(Limitless PRIVATE ${LIMITLESS_COMMON_DEFS})
 target_link_libraries(Limitless PRIVATE
-    ws2_32 winmm d3d11 dxgi d2d1 dwrite dwmapi windowscodecs ole32 shell32 powrprof iphlpapi advapi32 gdi32 user32 uuid
+    ws2_32 winmm d3d11 dxgi d2d1 dwrite dwmapi windowscodecs ole32 oleaut32 shell32 powrprof iphlpapi advapi32 gdi32 user32 uuid
     mfplat mfuuid mfsensorgroup
 )
 

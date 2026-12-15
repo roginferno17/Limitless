@@ -125,21 +125,33 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   updates geometry/DisplayInfo and reconnects the stream with the matching dimensions. In native modes the VDD rotates
   without starting a stream and the next Secondary mode launch captures the new orientation. Switching 120 <-> 60 Hz
   in either orientation keeps the display orientation (rotated modes are enumerated as 1200x1920@120/60 etc.).
-- **Per-display app placement**: a host polling thread (~35 ms, no hooks/injection) routes newly opened top-level app
-  windows to the display they were opened from. Launch source: Control Deck launch intent → Tablet/VDD display;
-  otherwise the recent left-click recorded by the 4 ms cursor thread (`GetAsyncKeyState` + shell/taskbar/Start/desktop
-  classification via `WindowFromPoint`, covering mouse, touch-injected clicks and inside-app new-window triggers);
-  otherwise the foreground app/shell monitor for keyboard launches (background popups while Limitless is focused are
-  left alone). Placement keeps the window fully inside the target work area, centers/clamps as needed, reinforces for
-  ~0.8 s with a drag guard, and moves an existing window activated from another monitor's taskbar/Start to that display
-  (maximized state preserved via `SetWindowPlacement`). **Shell-overlay guard**: transient shell surfaces (Start/Search
-  `Windows.UI.Core.CoreWindow`, Task View/Alt-Tab, Action Center/flyouts, ShellExperienceHost etc. — excluding desktop
-  and taskbars) are tracked as overlays; when one is dismissed and focus returns to the same app that was foreground
-  before the overlay (e.g. pressing the Windows/Start icon twice on the tablet), or focus leaves an overlay without a
-  fresh click (stale-click guard), that foreground restore is never treated as a taskbar activation and the app is not
-  moved. Genuine clicks on another display's taskbar app button still route the existing window. Windows open before
-  host start are untouched; elevated windows cannot be moved by the non-elevated host (Windows UIPI) and stay under OS
-  placement (logged as failed).
+- **Per-display app placement**: a host polling thread (~35 ms, no hooks/injection) with a read-only UI Automation
+  (`IUIAutomation`) query of the primary/secondary taskbar descendant tree routes new top-level windows to the display
+  they were opened from and moves existing windows only for classified app activations. Each left click recorded by the
+  4 ms cursor thread (`GetAsyncKeyState`; mouse and tablet touch clicks, the latter recorded explicitly in `injectTouch`
+  with a synthetic-click guard) is classified into a typed `ClickContext` (`ClickKind`: `TaskbarApp` from `Appid:`
+  buttons with running/pinned state, `TaskbarLauncher` Start/Search, `TaskbarUnknown` conservative fallback when UIA is
+  unavailable, `TaskbarOther` tray/clock/empty, `ShellOverlay`, `Desktop`, or `App`) with separate new-window and
+  existing-window arms, expiries and one-shot consumption. A 40 ms same-point dedupe and 600 ms/4 px double-click
+  detection prevent duplicate observations and distinguish desktop shortcut launches from a single background click.
+  New-window routing precedence: Control Deck launch intent → Tablet/VDD; fresh classified click context → clicked
+  display (a single plain desktop click is weak and defers to same-process windows for background popups, while a
+  desktop double-click keeps explicit launch intent); otherwise another window of the same process (background popups
+  stay with their app), then the foreground app/shell monitor for keyboard launches. Placement keeps the window fully
+  inside the target work area, centers/clamps as needed, reinforces for ~1.2 s with drag guard and cancels reinforcement
+  on any newer click. Existing-window behavior: clicking an app's taskbar button on the other display moves/restores it
+  there (maximized preserved via `SetWindowPlacement`); clicking the active app's taskbar button on its own display
+  keeps the minimize and leaves the next foreground window untouched, while clicking it on the other display's taskbar
+  restores and moves the app there; grouped taskbar buttons open a thumbnail overlay (`XamlExplorerHostIslandWindow`)
+  and selecting a thumbnail routes the selected window to the clicked display through the ShellOverlay click context.
+  **Overlay/dismissal guards**: transient shell surfaces (Start/Search/Task View/thumbnail overlays vs. system flyouts
+  from ShellExperienceHost/shellhost/textinputhost, which never arm existing-window moves) are tracked; when Start/
+  flyouts are dismissed returning to the prior app, a grouped thumbnail overlay closes back to its pre-overlay app, or
+  Escape is pressed (`GetAsyncKeyState` polled in the 4 ms cursor thread including the pressed-since-last-poll bit, no
+  keyboard hook), the click intent is cancelled and the returned foreground app is never moved. The host's own
+  Limitless window is never moved (clicks on its taskbar button are consumed). Windows open before host start are
+  untouched; elevated windows cannot be moved by the non-elevated host (Windows UIPI) and stay under OS placement
+  (logged as failed).
 
 ## 7. Input, cursor, Island
 

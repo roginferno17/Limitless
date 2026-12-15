@@ -16,6 +16,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <UIAutomationClient.h>
 #include <sddl.h>
 #include <powrprof.h>
 #include <iphlpapi.h>
@@ -1054,14 +1055,19 @@ static void displayLockHandleDisplayChange() {
 // ============================================================================ per-display app launch routing
 // New top-level app windows open on the display where the user opened them (clicked Start/taskbar/
 // desktop/shortcut or tapped the tablet screen). A short-lived launch intent lets Control Deck
-// launches target the tablet display. Polling only; no process injection or persistent input hooks.
+// launches target the tablet display. Existing windows activated from another display's taskbar/
+// Start overlay are moved there. Polling + UI Automation click classification only; no hooks and
+// no input injection.
 struct LastClickState {
     std::atomic<LONG> x{0};
     std::atomic<LONG> y{0};
     std::atomic<uint64_t> ns{0}; // nowNs timestamp; 0 = never clicked
-    std::atomic<int> shell{0};   // 1 when the click landed on a shell/taskbar/desktop/Start surface
+    std::atomic<int> shell{0};   // legacy/unused by the new classifier (kept for compatibility)
+    std::atomic<int> doubleClick{0}; // true when this click repeated the previous click point within 600 ms
 };
 static LastClickState g_lastClick;
+static std::atomic<uint64_t> g_clickInjectGuardNs{0}; // ignore synthetic cursor-thread clicks caused by our own touch injection
+static std::atomic<uint64_t> g_escapeNs{0};           // last Escape key edge (pressed after a click cancels its placement intent)
 static std::atomic<uint64_t> g_deckLaunchNs{0};
 static std::atomic<LONG> g_deckLaunchX{0}, g_deckLaunchY{0};
 
@@ -1129,7 +1135,7 @@ static bool isShellClickPoint(POINT pt) {
 // Transient shell surfaces (Start/Search/Task View/Action Center/flyouts/Alt-Tab) that sit over the
 // desktop and can hand focus back to the previously active app when dismissed. Unlike the desktop
 // (Progman/WorkerW) and taskbars, a foreground change out of one of these overlays is not a taskbar
-// app activation signal.
+// app activation signal by itself.
 static bool isShellOverlayWindow(HWND h) {
     if (!h || !IsWindow(h)) return false;
     std::wstring cls = windowClassName(h);
@@ -1152,11 +1158,19 @@ static bool isShellOverlayWindow(HWND h) {
 }
 
 static void recordLaunchClick(POINT pt) {
+    uint64_t now = nowNs();
+    uint64_t oldNs = g_lastClick.ns.load();
+    LONG oldX = g_lastClick.x.load(), oldY = g_lastClick.y.load();
+    // Touch/mouse injection can observe the same physical touch twice (control channel + SendInput
+    // left-down poll); keep the first timestamp for the same point so click intent is not reset.
+    if (oldNs && now >= oldNs && now - oldNs < 40000000ULL && labs(oldX - pt.x) <= 1 && labs(oldY - pt.y) <= 1) return;
+    bool repeated = oldNs && now >= oldNs && now - oldNs <= 600000000ULL && labs(oldX - pt.x) <= 4 && labs(oldY - pt.y) <= 4;
     // Store payload before the timestamp so a reader seeing a fresh timestamp sees the same event.
     g_lastClick.x.store(pt.x);
     g_lastClick.y.store(pt.y);
     g_lastClick.shell.store(isShellClickPoint(pt) ? 1 : 0);
-    g_lastClick.ns.store(nowNs());
+    g_lastClick.doubleClick.store(repeated ? 1 : 0);
+    g_lastClick.ns.store(now);
 }
 
 static void setDeckLaunchIntent() {
@@ -1174,7 +1188,7 @@ static void setDeckLaunchIntent() {
 }
 
 static bool isRoutableAppWindow(HWND hwnd) {
-    if (!hwnd || hwnd == g_hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) return false;
     if (GetWindow(hwnd, GW_OWNER)) return false; // owned dialogs/popups follow their owner
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -1275,41 +1289,310 @@ static MoveResult moveWindowToTarget(HWND hwnd, POINT source) {
                : MoveResult::Failed;
 }
 
+// ---------------------------------------------------------------------------- click classification (UIA)
+enum class ClickKind { None, App, TaskbarApp, TaskbarUnknown, TaskbarLauncher, TaskbarOther, ShellOverlay, Desktop };
+
+struct ClickContext {
+    uint64_t ns = 0;
+    POINT pt{};
+    ClickKind kind = ClickKind::None;
+    HWND fgBefore = nullptr;
+    HMONITOR fgBeforeMon = nullptr;
+    std::wstring taskbarAppId;
+    std::wstring taskbarName;
+    bool existingArmed = false;
+    bool newArmed = false;
+    bool existingConsumed = false;
+    bool newConsumed = false;
+    bool doubleClick = false;
+    uint64_t existingExpiryNs = 0;
+    uint64_t newExpiryNs = 0;
+};
+
+static ClickContext g_clickCtx;
+
+struct TaskbarButtonHit {
+    bool queryOk = false;
+    bool isApp = false;
+    bool hasRunningWindow = false;
+    bool isLauncher = false;
+    std::wstring appId;
+    std::wstring name;
+};
+
+static HWND taskbarWindowAtPoint(POINT pt) {
+    static const wchar_t* classes[] = {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
+    for (auto* cls : classes) {
+        HWND h = FindWindowW(cls, nullptr);
+        if (!h || !IsWindow(h) || !IsWindowVisible(h)) continue;
+        RECT r{};
+        if (GetWindowRect(h, &r) && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom) return h;
+    }
+    return nullptr;
+}
+
+static std::wstring bstrToWString(BSTR b) {
+    std::wstring out;
+    if (b) {
+        UINT n = SysStringLen(b);
+        out.assign(b, n);
+        SysFreeString(b);
+    }
+    return out;
+}
+
+// Query the taskbar's UIA descendant tree (no hooks/injection) to see whether the clicked point is
+// an app button (AutomationId starts with "Appid:") or the Start/Search launcher button. This lets
+// us distinguish genuine app activations from tray/Start/Show Desktop clicks that only change focus
+// as a side effect (and must never move unrelated windows).
+static TaskbarButtonHit queryTaskbarButton(POINT pt, HWND tray, IUIAutomation* uia) {
+    TaskbarButtonHit hit;
+    if (!tray || !uia) return hit;
+    ComPtr<IUIAutomationElement> root;
+    if (FAILED(uia->ElementFromHandle(tray, &root)) || !root) return hit;
+    ComPtr<IUIAutomationCondition> cond;
+    if (FAILED(uia->CreateTrueCondition(&cond)) || !cond) return hit;
+    ComPtr<IUIAutomationElementArray> arr;
+    if (FAILED(root->FindAll(TreeScope_Descendants, cond.Get(), &arr)) || !arr) return hit;
+    int len = 0;
+    arr->get_Length(&len);
+    // An empty tree means the taskbar UIA provider is unavailable/stale (observed after Start
+    // open/close on the secondary taskbar); caller falls back to conservative click handling.
+    if (len <= 0) return hit;
+    hit.queryOk = true;
+    double bestAppArea = 0;
+    for (int i = 0; i < len; i++) {
+        ComPtr<IUIAutomationElement> el;
+        if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+        RECT r{};
+        if (FAILED(el->get_CurrentBoundingRectangle(&r))) continue;
+        if (pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom) continue;
+        BSTR aidB = nullptr;
+        HRESULT hr = el->get_CurrentAutomationId(&aidB);
+        std::wstring aid = (SUCCEEDED(hr) && aidB) ? bstrToWString(aidB) : L"";
+        if (aid.rfind(L"Appid:", 0) == 0) {
+            double area = (double)(r.right - r.left) * (double)(r.bottom - r.top);
+            if (!hit.isApp || area < bestAppArea) {
+                hit.isApp = true;
+                bestAppArea = area;
+                hit.appId = aid.substr(6);
+                BSTR nm = nullptr;
+                if (SUCCEEDED(el->get_CurrentName(&nm)) && nm) hit.name = bstrToWString(nm);
+            }
+        } else if (aid == L"StartButton" || aid == L"SearchButton") {
+            hit.isLauncher = true;
+        }
+    }
+    if (hit.isApp) {
+        bool hasRunning = hit.name.find(L"running window") != std::wstring::npos;
+        bool pinnedOnly = hit.name.find(L"pinned") != std::wstring::npos && !hasRunning;
+        hit.hasRunningWindow = hasRunning || (!pinnedOnly && hit.name.empty());
+    }
+    return hit;
+}
+
+static ClickContext classifyClick(uint64_t ns, POINT pt, HWND fgBefore, IUIAutomation* uia) {
+    ClickContext ctx;
+    ctx.ns = ns;
+    ctx.pt = pt;
+    ctx.fgBefore = fgBefore;
+    ctx.doubleClick = g_lastClick.doubleClick.load() != 0;
+    if (fgBefore && IsWindow(fgBefore)) ctx.fgBeforeMon = MonitorFromWindow(fgBefore, MONITOR_DEFAULTTONEAREST);
+    bool fgBeforeOverlay = fgBefore && isShellOverlayWindow(fgBefore);
+    HWND tray = taskbarWindowAtPoint(pt);
+    if (tray) {
+        TaskbarButtonHit hit = queryTaskbarButton(pt, tray, uia);
+        if (!hit.queryOk) {
+            // UIA unavailable: conservative fallback; minimize + overlay-return guards still apply.
+            ctx.kind = ClickKind::TaskbarUnknown;
+            ctx.existingArmed = true;
+            ctx.existingExpiryNs = ns + 2500000000ULL;
+            ctx.newArmed = true;
+            ctx.newExpiryNs = ns + 8000000000ULL;
+        } else if (hit.isApp) {
+            ctx.kind = ClickKind::TaskbarApp;
+            ctx.taskbarAppId = hit.appId;
+            ctx.taskbarName = hit.name;
+            if (hit.hasRunningWindow) {
+                ctx.existingArmed = true;
+                ctx.existingExpiryNs = ns + 3000000000ULL;
+            }
+            ctx.newArmed = true;
+            ctx.newExpiryNs = ns + (hit.hasRunningWindow ? 2000000000ULL : 8000000000ULL);
+        } else if (hit.isLauncher) {
+            ctx.kind = ClickKind::TaskbarLauncher;
+            // Clicking Start/Search while the overlay is already open dismisses/refocuses it; only
+            // arm a launch display when opening it from a non-overlay state.
+            if (!fgBeforeOverlay) {
+                ctx.newArmed = true;
+                ctx.newExpiryNs = ns + 15000000000ULL;
+            }
+        } else {
+            ctx.kind = ClickKind::TaskbarOther; // tray icons, clock, Show Desktop, taskbar empty area
+        }
+        return ctx;
+    }
+    HWND under = WindowFromPoint(pt);
+    HWND root = under ? GetAncestor(under, GA_ROOT) : nullptr;
+    if (root && isShellOverlayWindow(root)) {
+        ctx.kind = ClickKind::ShellOverlay;
+        DWORD rootPid = 0;
+        GetWindowThreadProcessId(root, &rootPid);
+        std::wstring exe = processBaseName(rootPid);
+        // Start/Search/Task View/thumbnail overlays select app windows; system flyouts
+        // (notification/calendar/volume/network) do not and must not arm existing-window moves.
+        bool appSelector = exe != L"shellexperiencehost.exe" && exe != L"shellhost.exe" && exe != L"textinputhost.exe";
+        if (appSelector) {
+            ctx.existingArmed = true;
+            ctx.existingExpiryNs = ns + 3000000000ULL;
+            ctx.newArmed = true;
+            ctx.newExpiryNs = ns + 10000000000ULL;
+        } else {
+            ctx.newArmed = true;
+            ctx.newExpiryNs = ns + 3000000000ULL;
+        }
+    } else if (root) {
+        std::wstring cls = windowClassName(root);
+        if (cls == L"Progman" || cls == L"WorkerW") {
+            ctx.kind = ClickKind::Desktop;
+            ctx.newArmed = true;
+            ctx.newExpiryNs = ns + 10000000000ULL;
+        } else if (isShellRootWindow(root)) {
+            ctx.kind = ClickKind::TaskbarOther;
+        } else {
+            ctx.kind = ClickKind::App;
+            ctx.newArmed = true;
+            ctx.newExpiryNs = ns + 2000000000ULL;
+        }
+    } else {
+        ctx.kind = ClickKind::None;
+    }
+    return ctx;
+}
+
+static bool taskbarKindOf(ClickKind kind) {
+    return kind == ClickKind::TaskbarApp || kind == ClickKind::TaskbarUnknown;
+}
+
+static const char* clickHowLabel(ClickKind kind) {
+    switch (kind) {
+        case ClickKind::TaskbarApp: return "taskbar app click";
+        case ClickKind::TaskbarUnknown: return "taskbar click";
+        case ClickKind::TaskbarLauncher: return "taskbar launcher click";
+        case ClickKind::ShellOverlay: return "shell overlay click";
+        case ClickKind::Desktop: return "desktop click";
+        case ClickKind::App: return "click";
+        default: return "click";
+    }
+}
+
+// ---------------------------------------------------------------------------- placement routing
 struct PendingPlacement {
     POINT source{};
     uint64_t nextNs = 0;
     uint64_t deadlineNs = 0;
     int checksLeft = 0;
+    uint64_t clickStamp = 0;
 };
 
-static bool routeNewAppWindow(HWND hwnd, std::unordered_map<HWND, PendingPlacement>& pending) {
+static bool centerOfWindow(HWND h, POINT& out) {
+    if (!h || !IsWindow(h)) return false;
+    RECT r{};
+    if (IsIconic(h)) {
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        if (!GetWindowPlacement(h, &wp)) return false;
+        r = wp.rcNormalPosition;
+    } else if (!GetWindowRect(h, &r)) {
+        return false;
+    }
+    if (r.right <= r.left || r.bottom <= r.top) return false;
+    out.x = r.left + (r.right - r.left) / 2;
+    out.y = r.top + (r.bottom - r.top) / 2;
+    return true;
+}
+
+static bool sameProcessWindowSource(DWORD pid, HWND exclude, POINT& out, HWND& matched) {
+    HWND fg = GetForegroundWindow();
+    if (fg && fg != exclude && fg != g_hwnd) {
+        DWORD fpid = 0;
+        GetWindowThreadProcessId(fg, &fpid);
+        if (fpid == pid && centerOfWindow(fg, out)) {
+            matched = fg;
+            return true;
+        }
+    }
+    struct FindCtx {
+        DWORD pid = 0;
+        HWND exclude = nullptr;
+        HWND found = nullptr;
+        POINT pt{};
+    } fc;
+    fc.pid = pid;
+    fc.exclude = exclude;
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<FindCtx*>(lp);
+        if (!h || h == c->exclude || h == g_hwnd || !IsWindowVisible(h)) return TRUE;
+        if (GetAncestor(h, GA_ROOT) != h) return TRUE;
+        if (GetWindow(h, GW_OWNER)) return TRUE;
+        DWORD hp = 0;
+        GetWindowThreadProcessId(h, &hp);
+        if (hp != c->pid) return TRUE;
+        LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;
+        wchar_t title[256] = {};
+        int tn = GetWindowTextW(h, title, 255);
+        bool hasText = false;
+        for (int i = 0; i < tn; i++) if (title[i] > L' ') { hasText = true; break; }
+        if (!hasText) return TRUE;
+        if (!centerOfWindow(h, c->pt)) return TRUE;
+        c->found = h;
+        return FALSE;
+    }, (LPARAM)&fc);
+    if (fc.found) {
+        matched = fc.found;
+        out = fc.pt;
+        return true;
+    }
+    return false;
+}
+
+static bool routeNewAppWindow(HWND hwnd, std::unordered_map<HWND, PendingPlacement>& pending, bool& usedClick) {
     uint64_t now = nowNs();
     POINT source{};
     std::string how;
     uint64_t deckT = g_deckLaunchNs.load();
+    bool clickUsable = g_clickCtx.ns && now >= g_clickCtx.ns && g_clickCtx.newArmed && !g_clickCtx.newConsumed &&
+                       now - g_clickCtx.ns <= g_clickCtx.newExpiryNs;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    POINT sameP{};
+    HWND matched = nullptr;
+    bool hasSameProcess = pid && sameProcessWindowSource(pid, hwnd, sameP, matched);
+    // A plain desktop-background single click is a weak intent: background popups from an app that
+    // already has windows on another display should stay with that app. A desktop double-click
+    // (shortcut/icon launch) keeps its display intent, as do apps with no existing window.
+    bool weakDesktopClick = clickUsable && g_clickCtx.kind == ClickKind::Desktop && hasSameProcess && !g_clickCtx.doubleClick;
     if (deckT && now >= deckT && now - deckT <= 10000000000ULL) {
         source.x = g_deckLaunchX.load();
         source.y = g_deckLaunchY.load();
         g_deckLaunchNs.store(0); // one launch intent per Deck action
         how = "tablet deck";
+    } else if (clickUsable && !weakDesktopClick) {
+        source = g_clickCtx.pt;
+        usedClick = true;
+        how = clickHowLabel(g_clickCtx.kind);
     } else {
-        uint64_t clickT = g_lastClick.ns.load();
-        POINT cp{g_lastClick.x.load(), g_lastClick.y.load()};
-        if (clickT && now >= clickT && now - clickT <= 8000000000ULL) {
-            source = cp;
-            how = g_lastClick.shell.load() ? "shell click" : "click";
+        // No click/Deck intent: prefer another window of the same process (background app popups
+        // should stay on that app's display), then the foreground app/shell overlay's display.
+        if (hasSameProcess) {
+            source = sameP;
+            how = "same-app window";
         } else {
-            // No recent mouse/touch action: allow keyboard/Start or app-driven launches when the
-            // foreground window gives a clear launch display; otherwise leave OS placement alone
-            // (e.g. background update popups while Limitless itself is focused).
             HWND fg = GetForegroundWindow();
-            if (fg && fg != g_hwnd && fg != hwnd) {
-                RECT fr{};
-                if (GetWindowRect(fg, &fr) && fr.right > fr.left && fr.bottom > fr.top) {
-                    source.x = fr.left + (fr.right - fr.left) / 2;
-                    source.y = fr.top + (fr.bottom - fr.top) / 2;
-                    how = "foreground";
-                }
+            if (fg && fg != g_hwnd && fg != hwnd && centerOfWindow(fg, sameP)) {
+                source = sameP;
+                how = "foreground";
             }
             if (how.empty()) return false;
         }
@@ -1320,8 +1603,6 @@ static bool routeNewAppWindow(HWND hwnd, std::unordered_map<HWND, PendingPlaceme
     MoveResult mr = moveWindowToTarget(hwnd, source);
     wchar_t title[256] = {};
     GetWindowTextW(hwnd, title, 255);
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
     const char* result = mr == MoveResult::Moved ? " moved" : (mr == MoveResult::AlreadyOnTarget ? " ok" : " move failed (elevated window?)");
     llog("app placement: new window '" + wideToUtf8Small(title) + "' pid=" + std::to_string(pid) + " -> " + targetLabel +
          " (" + how + ")" + result);
@@ -1330,17 +1611,15 @@ static bool routeNewAppWindow(HWND hwnd, std::unordered_map<HWND, PendingPlaceme
     pp.nextNs = now + 120000000ULL;
     pp.deadlineNs = now + 1200000000ULL;
     pp.checksLeft = 3;
+    pp.clickStamp = g_lastClick.ns.load();
     pending[hwnd] = pp;
     return true;
 }
 
-static void routeExistingForeground(HWND fg, std::unordered_map<HWND, PendingPlacement>& pending) {
+static void moveExistingForeground(HWND fg, const ClickContext& ctx, std::unordered_map<HWND, PendingPlacement>& pending) {
     if (!isRoutableAppWindow(fg)) return;
-    uint64_t clickT = g_lastClick.ns.load();
-    if (!clickT || !g_lastClick.shell.load()) return;
-    uint64_t now = nowNs();
-    if (now < clickT || now - clickT > 2500000000ULL) return;
-    POINT cp{g_lastClick.x.load(), g_lastClick.y.load()};
+    if (!ctx.ns) return;
+    POINT cp = ctx.pt;
     HMONITOR targetHm = MonitorFromPoint(cp, MONITOR_DEFAULTTONEAREST);
     if (!targetHm || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == targetHm) return;
     DisplayTarget dt;
@@ -1360,9 +1639,11 @@ static void routeExistingForeground(HWND fg, std::unordered_map<HWND, PendingPla
          " (taskbar/shell click)");
     PendingPlacement pp;
     pp.source = cp;
+    uint64_t now = nowNs();
     pp.nextNs = now + 180000000ULL;
     pp.deadlineNs = now + 800000000ULL;
     pp.checksLeft = 2;
+    pp.clickStamp = g_lastClick.ns.load();
     pending[fg] = pp;
 }
 
@@ -1370,6 +1651,11 @@ static void processPendingPlacements(std::unordered_map<HWND, PendingPlacement>&
     for (auto it = pending.begin(); it != pending.end();) {
         HWND h = it->first;
         if (!IsWindow(h) || !IsWindowVisible(h) || now > it->second.deadlineNs) {
+            it = pending.erase(it);
+            continue;
+        }
+        // Any new user click (drag, focus change) cancels reinforcement so we never fight the user.
+        if (g_lastClick.ns.load() != it->second.clickStamp) {
             it = pending.erase(it);
             continue;
         }
@@ -1866,7 +2152,11 @@ static void winDThread() {
 
 static void windowPlacementThread() {
     // Everything already open when Limitless starts is left untouched; only windows appearing after
-    // startup are routed.
+    // startup are routed, and existing windows are moved only when a classified taskbar/overlay app
+    // click activates them on another display.
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IUIAutomation* uia = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia)))) uia = nullptr;
     std::unordered_set<HWND> seen;
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
         reinterpret_cast<std::unordered_set<HWND>*>(lp)->insert(h);
@@ -1875,7 +2165,9 @@ static void windowPlacementThread() {
     std::unordered_map<HWND, PendingPlacement> pending;
     HWND lastFg = GetForegroundWindow();
     HWND lastNonOverlayFg = (lastFg && !isShellOverlayWindow(lastFg)) ? lastFg : nullptr;
-    uint64_t overlaySinceNs = (lastFg && isShellOverlayWindow(lastFg)) ? nowNs() : 0;
+    bool overlayFromTaskbarApp = false;
+    HWND overlayOriginFg = nullptr;
+    uint64_t lastProcessedClickNs = 0;
     while (g_app.running.load()) {
         std::vector<HWND> handles;
         handles.reserve(256);
@@ -1884,44 +2176,127 @@ static void windowPlacementThread() {
             return TRUE;
         }, (LPARAM)&handles);
         updateWinDCache(handles);
+
+        uint64_t now = nowNs();
+        uint64_t clickNs = g_lastClick.ns.load();
+        if (clickNs && clickNs != lastProcessedClickNs) {
+            lastProcessedClickNs = clickNs;
+            POINT cp{g_lastClick.x.load(), g_lastClick.y.load()};
+            g_clickCtx = classifyClick(clickNs, cp, lastFg, uia);
+        }
+        // Escape dismisses shell overlays/menus. Cancel the prior click's placement intent so the
+        // foreground returning to the app underneath an overlay never moves it or leaks to a later
+        // background window. (Polled in the cursor thread with GetAsyncKeyState; no keyboard hook.)
+        if (g_clickCtx.ns && g_escapeNs.load() > g_clickCtx.ns) {
+            g_clickCtx.existingArmed = false;
+            g_clickCtx.newArmed = false;
+        }
+
         std::unordered_set<HWND> newThisPoll;
+        bool usedClick = false;
         for (HWND h : handles) {
             if (seen.find(h) != seen.end()) continue;
             if (!isRoutableAppWindow(h)) continue;
             seen.insert(h);
             newThisPoll.insert(h);
-            routeNewAppWindow(h, pending);
+            routeNewAppWindow(h, pending, usedClick);
         }
+        if (usedClick) {
+            g_clickCtx.newConsumed = true;
+            g_clickCtx.newArmed = false;
+        }
+
         HWND fg = GetForegroundWindow();
+        ClickContext& ctx = g_clickCtx;
+        bool clickFresh = ctx.ns && now >= ctx.ns;
         if (fg && fg != lastFg) {
+            bool retry = false;
             bool prevOverlay = isShellOverlayWindow(lastFg);
             bool curOverlay = isShellOverlayWindow(fg);
-            bool retry = false;
+            bool cancelGroupedOverlayDismiss = prevOverlay && !curOverlay && overlayFromTaskbarApp && overlayOriginFg && fg == overlayOriginFg;
             if (seen.find(fg) != seen.end() && !newThisPoll.count(fg)) {
                 if (IsIconic(fg)) {
                     retry = true; // taskbar activation may still be restoring it
-                } else {
-                    // Dismissing a transient shell overlay (e.g. pressing the Windows/Start icon
-                    // twice to open then close Start/Search) restores focus to the app that was
-                    // already foreground before the overlay. That is not a taskbar activation of
-                    // that app, so never move it. Also ignore focus leaving an overlay without a
-                    // fresh click (e.g. Alt-Tab out of Start) using an older shell click.
-                    uint64_t clickT = g_lastClick.ns.load();
-                    bool returnedToPriorApp = prevOverlay && fg == lastNonOverlayFg;
-                    bool staleClickOutOfOverlay = prevOverlay && overlaySinceNs != 0 && (!clickT || clickT < overlaySinceNs);
-                    if (!returnedToPriorApp && !staleClickOutOfOverlay) routeExistingForeground(fg, pending);
+                } else if (clickFresh && ctx.existingArmed && !ctx.existingConsumed &&
+                           now - ctx.ns <= ctx.existingExpiryNs) {
+                    bool taskbarKind = (ctx.kind == ClickKind::TaskbarApp || ctx.kind == ClickKind::TaskbarUnknown);
+                    if (taskbarKind) {
+                        HWND fb = ctx.fgBefore;
+                        if (fb && fb != fg && IsWindow(fb) && IsIconic(fb)) {
+                            // Clicking the active app's taskbar button minimized it. If it was clicked
+                            // on the display it already lived on, keep the minimize and ignore the
+                            // foreground hand-off. If clicked on the OTHER display's taskbar, the
+                            // per-display intent is to open it there: restore it and move it.
+                            ctx.existingConsumed = true;
+                            ctx.newArmed = false;
+                            HMONITOR clickMon = MonitorFromPoint(ctx.pt, MONITOR_DEFAULTTONEAREST);
+                            if (fb && ctx.fgBeforeMon && clickMon && ctx.fgBeforeMon != clickMon) {
+                                ShowWindow(fb, SW_RESTORE);
+                                if (!IsIconic(fb)) {
+                                    moveExistingForeground(fb, ctx, pending);
+                                } else {
+                                    PendingPlacement pp;
+                                    pp.source = ctx.pt;
+                                    uint64_t t = nowNs();
+                                    pp.nextNs = t + 80000000ULL;
+                                    pp.deadlineNs = t + 800000000ULL;
+                                    pp.checksLeft = 3;
+                                    pp.clickStamp = g_lastClick.ns.load();
+                                    pending[fb] = pp;
+                                }
+                            }
+                        } else if (ctx.kind == ClickKind::TaskbarUnknown && prevOverlay && !curOverlay &&
+                                   fg == lastNonOverlayFg) {
+                            // UIA fallback: clicking Start/tray again dismisses the overlay and restores
+                            // the prior app; never treat that as a taskbar app activation.
+                            ctx.existingConsumed = true;
+                            ctx.newArmed = false;
+                        } else if (cancelGroupedOverlayDismiss) {
+                            // A grouped taskbar button opened a thumbnail overlay which was dismissed
+                            // (Escape/toggle/click-off) without selecting a window; focus returned to the
+                            // same window that was active before the overlay, so cancel without moving it.
+                            ctx.existingConsumed = true;
+                            ctx.newArmed = false;
+                        } else if (!curOverlay) {
+                            // Direct taskbar app activation (including our own window, which is not
+                            // moved): consume the click so no later background window inherits it.
+                            if (isRoutableAppWindow(fg)) moveExistingForeground(fg, ctx, pending);
+                            ctx.existingConsumed = true;
+                            ctx.newArmed = false;
+                        }
+                    } else if (ctx.kind == ClickKind::ShellOverlay) {
+                        if (isRoutableAppWindow(fg)) {
+                            moveExistingForeground(fg, ctx, pending);
+                            ctx.existingConsumed = true;
+                            ctx.newArmed = false;
+                        }
+                    }
                 }
             }
             if (!retry) {
                 lastFg = fg;
-                if (curOverlay) {
-                    if (!prevOverlay || overlaySinceNs == 0) overlaySinceNs = nowNs();
-                } else {
-                    overlaySinceNs = 0;
-                    lastNonOverlayFg = fg;
+                if (!curOverlay) lastNonOverlayFg = fg;
+                if (!prevOverlay && curOverlay) {
+                    // Remember when a shell overlay was opened from a taskbar app click (grouped
+                    // thumbnail preview), so dismissing it without a selection never moves the app.
+                    bool fromTaskbarApp = clickFresh && taskbarKindOf(ctx.kind) && ctx.existingArmed && !ctx.existingConsumed;
+                    overlayFromTaskbarApp = fromTaskbarApp;
+                    overlayOriginFg = fromTaskbarApp ? (lastNonOverlayFg ? lastNonOverlayFg : ctx.fgBefore) : nullptr;
+                } else if (!curOverlay) {
+                    overlayFromTaskbarApp = false;
+                    overlayOriginFg = nullptr;
+                }
+                // Closing Start/Search/flyout without a new window (e.g. Escape or clicking the
+                // active app back) must drop the pending launcher window-intent.
+                if (prevOverlay && !curOverlay && ctx.newArmed && !ctx.newConsumed &&
+                    (ctx.kind == ClickKind::ShellOverlay || ctx.kind == ClickKind::TaskbarLauncher ||
+                     ctx.kind == ClickKind::TaskbarUnknown) &&
+                    (seen.find(fg) != seen.end() || fg == GetDesktopWindow())) {
+                    ctx.newArmed = false;
                 }
             }
         }
+
         std::unordered_set<HWND> current;
         current.reserve(handles.size() * 2 + 16);
         for (HWND h : handles) current.insert(h);
@@ -1932,6 +2307,8 @@ static void windowPlacementThread() {
         processPendingPlacements(pending, nowNs());
         Sleep(35);
     }
+    if (uia) uia->Release();
+    CoUninitialize();
 }
 
 // ============================================================================ ADB
@@ -3142,6 +3519,12 @@ static void releaseInjectedTouch() {
 static void injectTouch(int action, int x, int y) {
     int sx = 0, sy = 0;
     bool pos = streamToScreen(x, y, sx, sy) && pointOnTabletDisplay(sx, sy);
+    if (action == 0 && pos) {
+        // Record tablet touch launches explicitly too (covers synthetic-pointer touch where
+        // Windows promotes contacts to mouse asynchronously without a matching VK_LBUTTON poll).
+        recordLaunchClick(POINT{sx, sy});
+        g_clickInjectGuardNs.store(nowNs() + 300000000ULL);
+    }
     // Same lock order as the display-lock paths: g_dlMu -> g_touchMu.
     std::lock_guard<std::mutex> dl(g_dlMu);
     std::lock_guard<std::mutex> tl(g_touchMu);
@@ -3171,6 +3554,7 @@ static void injectTouch(int action, int x, int y) {
         releaseInjectedTouchLocked(); // a new DOWN must never stack on an unreleased button/contact
         if (!pos) return;
         if (useSynthetic) {
+            g_clickInjectGuardNs.store(std::max(g_clickInjectGuardNs.load(), nowNs() + 1800000000ULL));
             if (!ensureSyntheticTouchDeviceLocked()) return;
             if (!g_touch.synthActiveLogged) {
                 g_touch.synthActiveLogged = true;
@@ -4550,8 +4934,17 @@ static void cursorSenderThread() {
     bool prevLButton = false;
     bool prevCursorShown = true;
     bool prevBracketChord = false;
+    bool prevEscape = false;
     while (g_app.running.load()) {
         displayLockEnforce();
+        {
+            SHORT es = GetAsyncKeyState(VK_ESCAPE);
+            bool escDown = (es & 0x8000) != 0;
+            // Catch both normal holds and ultra-short synthetic taps via the "pressed since last
+            // poll" bit so Escape cancellation never depends on key hold duration.
+            if ((escDown && !prevEscape) || ((es & 0x0001) && !escDown)) g_escapeNs.store(nowNs());
+            prevEscape = escDown;
+        }
         // Compact [ + ] chord: both bracket keys held together without Ctrl/Alt/Shift/Win locks the
         // display under the cursor. Polled with documented GetAsyncKeyState (same 4 ms thread, no hook).
         {
@@ -4582,7 +4975,10 @@ static void cursorSenderThread() {
                              : "cursor: system cursor hidden by foreground app (tablet overlay suppressed)");
         }
         bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        if (ldown && !prevLButton && havePt) recordLaunchClick(pt);
+        if (ldown && !prevLButton && havePt) {
+            uint64_t clickNow = nowNs();
+            if (clickNow >= g_clickInjectGuardNs.load()) recordLaunchClick(pt);
+        }
         prevLButton = ldown;
         if (havePt && g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET) {
             int sx, sy;
