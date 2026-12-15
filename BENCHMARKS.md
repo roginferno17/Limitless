@@ -231,4 +231,12 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
   - UI: Island expand animation 28 frames, 0% janky, 8 ms p50 / 10 ms p90 (was 14 frames, 78% janky, 21 ms p50).
   - Host worker: grab 0.3-0.45 ms, enc 2.7-2.9 ms, send 0.05-0.1 ms; tgt stayed 40 (adaptive no false step).
 
+### Session 14 presentation smoothness measurements (final pipeline, 2026-12-15)
+- Host pacing: stream worker HIGHEST; high-res waitable timer + 300us spin; late >900us restarts 8.33ms grid (no catch-up bursts); non-blocking credit cap 5; adaptive threshold >=24 skips/3s. Loop intervals 7.8-9.0ms typical; grab 0.27-0.47ms, enc 2.6-2.9ms, send 0.06-0.08ms; sent 116-120 fps, devFps 113-121, E2E 28-42ms, drops 0, skip 0-4/s, preset 40 with zero false adaptive steps over 15s and across Home/Back.
+- Capture: 4-slot BGRA jitter ring (max 2 queued newest frames + 2-frame prefill) pumped during pacing idle; fresh frame on every encoded slot (capFps 115-120); eliminates 10-30/s DWM/VDD duplicate/timeout frames seen with single-poll capture on the mixed 144Hz-primary/120Hz-VDD desktop.
+- Tablet presentation (SurfaceFlinger --latency on SurfaceView BLAST layer): mean **8.33ms, 120.0 fps, max 8.85ms, 0 >12ms, 0 <6ms across 500 intervals** (previously 117-119 fps with 14-32 gaps >12ms per ~500 samples). TextureView rejected: 92 fps, mean 10.87ms, 148/500 >12ms; single-buffer SurfaceTexture unsupported by OMX decoder.
+- Lockstep decoder->GL: one decoded output buffer released per vsync (FIFO, MAX_IN_FLIGHT=2, QUEUE_CAP=2); debug counters (before cleanup) 120.0 GL draws/s, 117-119.5 unique texture updates/s, seqSkip 0, dup 1-2 per 2s.
+- Cursor: host 250Hz (4ms high-res timer) vs old Sleep(16) ~63Hz; tablet CursorView during 3s circular 250Hz cursor probe: 346 UI frames (~115 fps), 0% janky, p50 7ms / p90 8ms / p99 9ms.
+- Regression: mode switching (all 4), Home/Back resume (+341ms first frame), force-stop -> Launch, Power Sync 60->120 (sent 60.0 -> 120.0; E2E 27-31 -> 25-30ms); 0 crashes.
+
 ## 6. Phase 10 — game FPS impact matrix (to fill)

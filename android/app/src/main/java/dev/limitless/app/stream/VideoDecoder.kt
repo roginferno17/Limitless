@@ -46,6 +46,9 @@ class VideoDecoder(
     private var configData: ByteArray? = null
     private var configDirty: Boolean = false
     private val pending = ArrayDeque<Frame>()
+    private class OutBuf(val index: Int, val seq: Long)
+    private val outQueue = ArrayDeque<OutBuf>()
+    private var inFlight = 0 // frames submitted to codec but not yet released to the display
     private val frameMap = HashMap<Long, Long>() // seq -> captureUs
     private val queuedMap = HashMap<Long, Long>() // seq -> queue time (device us)
     @Volatile private var stopped = false
@@ -68,36 +71,14 @@ class VideoDecoder(
         }
 
         override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-            if (codec !== mc) return
-            try {
-                mc.releaseOutputBuffer(index, true)
-            } catch (t: Throwable) {
-                Log.w(TAG, "releaseOutputBuffer: $t")
-                return
-            }
             synchronized(lock) {
                 if (codec !== mc) return
-                // releaseOutputBuffer(index, true) hands the frame to SurfaceFlinger for presentation.
-                val nowDev = AppState.nowUs()
+                // Hold decoded buffers here and release exactly one per display vsync from the renderer
+                // (releaseNextFrame). That keeps SurfaceTexture single-frame in flight, in sequence, at
+                // the panel cadence with no async drops/reordering.
                 stats.decoded = stats.decoded + 1
-                stats.presented = stats.presented + 1
-                stats.lastPresentedUs = nowDev
-                val seq = info.presentationTimeUs
-                stats.renderedSeq = seq
-                val q = queuedMap.remove(seq)
-                if (q != null) {
-                    val d = nowDev - q
-                    if (d in 0..5_000_000) {
-                        stats.decodeAvgUs = if (stats.decodeAvgUs == 0L) d else (stats.decodeAvgUs * 15 + d) / 16
-                    }
-                }
-                val captureUs = frameMap.remove(seq)
-                if (captureUs != null && captureUs > 0 && AppState.clockValid) {
-                    val lat = nowDev + AppState.clockOffsetUs - captureUs
-                    if (lat in 0..2_000_000) {
-                        stats.e2eAvgUs = if (stats.e2eAvgUs == 0L) lat else (stats.e2eAvgUs * 15 + lat) / 16
-                    }
-                }
+                outQueue.addLast(OutBuf(index, info.presentationTimeUs))
+                lock.notifyAll()
             }
         }
 
@@ -264,6 +245,7 @@ class VideoDecoder(
             return
         }
         while (pending.isNotEmpty()) {
+            if (inFlight >= MAX_IN_FLIGHT) break // small lookahead: low latency + jitter absorption
             val f = pending.first()
             if (stats.awaitKey && (f.flags and Proto.FLAG_KEY) == 0) {
                 pending.removeFirst()
@@ -287,6 +269,7 @@ class VideoDecoder(
                 val now = AppState.nowUs()
                 if (stats.awaitKey) stats.awaitKey = false
                 c.queueInputBuffer(idx, 0, f.size, f.seq, flags)
+                inFlight++
                 frameMap[f.seq] = f.captureUs
                 queuedMap[f.seq] = now
                 releaseFrame(f)
@@ -332,6 +315,8 @@ class VideoDecoder(
         val c = codec
         codec = null
         inputIdx = -1
+        outQueue.clear()
+        inFlight = 0
         frameMap.clear()
         queuedMap.clear()
         if (c != null) {
@@ -344,6 +329,50 @@ class VideoDecoder(
             } catch (_: Throwable) {
             }
         }
+    }
+
+    /** Release the next decoded frame (FIFO) to the SurfaceTexture. Called once per display vsync. */
+    fun releaseNextFrame(): Boolean {
+        val mc: MediaCodec
+        val ob: OutBuf
+        var needPump = false
+        synchronized(lock) {
+            if (stopped || pendingReset) return false
+            mc = codec ?: return false
+            ob = outQueue.pollFirst() ?: return false
+            inFlight = (inFlight - 1).coerceAtLeast(0)
+            needPump = pending.isNotEmpty() && inFlight < MAX_IN_FLIGHT && !pendingReset
+        }
+        try {
+            mc.releaseOutputBuffer(ob.index, true)
+        } catch (t: Throwable) {
+            Log.w(TAG, "releaseOutputBuffer: $t")
+            if (needPump) handler.post { synchronized(lock) { pumpLocked() } }
+            return false
+        }
+        if (needPump) handler.post { synchronized(lock) { pumpLocked() } }
+        synchronized(lock) {
+            val nowDev = AppState.nowUs()
+            stats.presented = stats.presented + 1
+            stats.lastPresentedUs = nowDev
+            val seq = ob.seq
+            stats.renderedSeq = seq
+            val q = queuedMap.remove(seq)
+            if (q != null) {
+                val d = nowDev - q
+                if (d in 0..5_000_000) {
+                    stats.decodeAvgUs = if (stats.decodeAvgUs == 0L) d else (stats.decodeAvgUs * 15 + d) / 16
+                }
+            }
+            val captureUs = frameMap.remove(seq)
+            if (captureUs != null && captureUs > 0 && AppState.clockValid) {
+                val lat = nowDev + AppState.clockOffsetUs - captureUs
+                if (lat in 0..2_000_000) {
+                    stats.e2eAvgUs = if (stats.e2eAvgUs == 0L) lat else (stats.e2eAvgUs * 15 + lat) / 16
+                }
+            }
+        }
+        return true
     }
 
     fun stop() {
@@ -359,6 +388,7 @@ class VideoDecoder(
 
     companion object {
         private const val TAG = "LimitlessDec"
-        private const val QUEUE_CAP = 3
+        private const val QUEUE_CAP = 2
+        private const val MAX_IN_FLIGHT = 2
     }
 }

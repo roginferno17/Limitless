@@ -12,7 +12,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Host `limitless_pattern_host`; 1920×1200@120 HEVC verified 120 fps sustained, 0 drops, 11–25 ms E2E at 25–60 Mbps
 - [x] H.264 slower; bitrate ladder; charging verified during 120 fps runs (20→46 %, 2.55–3.0 A)
 - [~] 2560×1600@120 borderline (~118–120 fps @60 Mbps w/ latency drift; ~110 fps @110–120 Mbps)
-- [x] Host-side in-flight credit limiter (VStats v1.1 44-byte `renderedSeq`, sent ~100 Hz; cap 6 outstanding incl. feedback lag + 4 ms credit wait) — 3-min soak: 119.75 fps sent, 0 drops, E2E p50 19.5 / p95 31.8 / max 36.6 ms
+- [x] Host-side in-flight credit limiter (VStats v1.1 44-byte `renderedSeq`, sent ~200 Hz; cap 5, non-blocking slot skip) + 4-slot BGRA capture jitter ring + late-frame 8.33 ms grid restart; session 14: sent 116-120 fps, 0 drops, E2E 28-42 ms, 0 false adaptive steps
 - [x] 5-minute extended-display soak: 119.88 fps sent/presented, 0 drops, E2E p50 20.0 / p95 30.8 / max 38.1 ms, 0 false adaptive steps (BENCHMARKS §4)
 - [ ] 30–60 min continuous soak + external glass-to-glass latency
 
@@ -28,7 +28,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Signed VDD 26.12.3 installed (driver package imported as `oem168.inf`, device `ROOT\MTTVDD\0000` OK, no reboot); `vdd_settings.xml` exposes 1920×1200@120/60, 2560×1600@120/60, 1600×1000@120/60
 - [x] Extend topology: laptop panel 1920×1080@144 primary + VDD 1920×1200@120 extended right at (1920,0); saved via SetDisplayConfig (SDC_SAVE_TO_DATABASE)
 - [x] Host captures the VDD/secondary DXGI output (adapter+output enumeration, primary fallback); native 1920×1200@120, no letterbox; verified with a window placed on the extended display showing only on the tablet (120 fps, 0 drops, E2E p50 20.7 / p95 31.6 ms at 40 Mbps preset)
-- [x] Adaptive bitrate ladder (step-down on sustained credit-limiter pressure; 3-consecutive-second hysteresis; `AUTO xx` surfaced in host UI/telemetry/logs; preset re-click resets) — verified 120→60→40 and 5-min soak at 40 with 0 false adaptations
+- [x] Adaptive bitrate ladder (step-down on sustained credit-limiter pressure >=24 skips/3s; 3-consecutive-second hysteresis; `AUTO xx` surfaced in host UI/telemetry/logs; preset re-click resets) — verified 120→60→40 and 5-min soak at 40; threshold raised to 24 in session 14 to avoid false steps from normal non-blocking latency-cap skips
 - [ ] Reboot persistence check; S23/tethering unaffected sanity; 2560×1600@120 extended mode re-test with v1.1 credit limiter
 
 ## Phase 4 — Instant launch, connectivity, Adaptive Power Sync `[~]`
@@ -39,7 +39,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Startup timing benchmarks: cold first frame 1046-1066 ms after doLaunch (≈1.14 s from host start), warm 875-881 ms (≈0.98 s); `am start` ≈500 ms; cold target <1 s marginally missed (~50-150 ms, overlap capture/NVENC init next)
 
 ## Phase 5 — Input & Smart Cursor Lock `[~]`
-- [x] Single-touch → PC mouse move/down/up (`SetCursorPos` + `SendInput`), cursor overlay from host stream (60 Hz)
+- [x] Single-touch → PC mouse move/down/up (`SetCursorPos` + `SendInput`), cursor overlay from host stream (host polls at ~250 Hz; measured ~115 fps UI draws, 0% janky)
 - [x] Manual cursor lock via ClipCursor (Deck/Island tile), release on stop/disconnect
 - [ ] Multi-touch/scroll/pen, auto-lock on game focus/window, Alt+Tab release, emergency hotkey, accuracy tests
 
@@ -65,5 +65,6 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Host pipeline/CPU/latency optimization + Android overlay/frame-buffer allocation optimization (BENCHMARKS §3.1)
 - [x] Adaptive bitrate/quality ladder (bitrate adapts before frame-rate pressure) — BENCHMARKS §4
 - [x] D3D11 zero-copy NVENC pipeline (VideoProcessor BGRA→NV12 + DIRECTX input) — BENCHMARKS §3.2
+- [x] Real 120 Hz feel fixes (2026-12-15): non-blocking credit cap + capture jitter ring + GL continuous vsync swap + lockstep one-frame-per-vsync decoder release + 250 Hz cursor; SurfaceFlinger --latency 120.0 fps max <9 ms, 0 outliers (BENCHMARKS Session 14)
 - [ ] QSV (oneVPL) encoder A/B, dynamic 2560×1600@120 stream mode, 30–60 min soak + external glass-to-glass
 ## Phase 11 — Final release `[ ]`

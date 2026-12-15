@@ -198,8 +198,9 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     }
 
     private fun statsLoop(s: Socket) {
-        // VStats v1.1: 44 bytes, sent at ~100 Hz (direct write, no queue hop) so the host's renderedSeq
-        // credit limiter gets fresh feedback. Rate/bitrate windows stay at 250 ms for stable displayed numbers.
+        // VStats v1.1: 44 bytes, sent at ~200 Hz (direct write, no queue hop) so the host's renderedSeq
+        // credit limiter gets fresh feedback with minimal queue build-up. Rate/bitrate windows stay at
+        // 250 ms for stable displayed numbers.
         try {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
         } catch (_: Throwable) {
@@ -209,7 +210,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         var prevBytes = AppState.stats.bytesInWindow
         var prevTime = AppState.nowUs()
         while (current === s) {
-            Thread.sleep(10)
+            Thread.sleep(5)
             if (current !== s) break
             val st = AppState.stats
             val now = AppState.nowUs()

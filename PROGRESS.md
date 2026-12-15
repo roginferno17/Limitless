@@ -348,3 +348,37 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Island expand animation: gfxinfo 28 frames, **0% janky**, 50th 8 ms / 90th 10 ms (previously 14 frames, 78% janky / 50th 21 ms).
 - Host adaptive stayed at preset 40 in fresh runs (tgt=40), tablet battery 100% charging, temp 26 C.
 
+
+
+## 2026-12-15 - Session 14 (real 120 Hz feel: host pacing + capture jitter ring + tablet lockstep vsync presentation + 250 Hz cursor)
+
+### Diagnosis (measured, not inferred)
+- Host `sentFps` hid three real jitter sources:
+  1. **Capture polling duplicates/timeouts**: primary panel is 144 Hz, VDD is 120 Hz; DWM/VDD desktop frames arrive lumpy (LastPresentTime gaps 4-21 ms, timeouts 10-30/s with poll-per-frame), causing host to re-encode the same frame / skip frames irregularly.
+  2. **Pacing bursts**: 4 ms credit-limiter busy-wait + absolute deadline catch-up compressed frames after any stall (NVENC 4-15 ms spikes, DXGI `ReleaseFrame` 2-14 ms stalls) into clusters; tablet saw arrival gaps <4 ms and >12 ms.
+  3. **Tablet presentation**: `GLSurfaceView` WHEN_DIRTY latched ~117-119 fps with 16.7 ms gaps; async SurfaceTexture dropped/reordered when callbacks clustered; TextureView was tested and rejected (SF window layer 92 fps, mean 10.87 ms, 148/500 intervals >12 ms); single-buffer SurfaceTexture is rejected by the OMX decoder (`configure/start failed`). `CursorState` was sent every 16 ms (~60 Hz), so pointer motion was 60 fps on a 120 Hz panel.
+- SurfaceFlinger `--latency` on the GL video layer showed ~117-119 fps with 2-4% 16.7 ms intervals; host E2E drifted to 60-90 ms when credit cap 10 let backlog accumulate.
+
+### Fix
+- **Host (limitless.cpp)**:
+  - Stream worker thread `THREAD_PRIORITY_HIGHEST`; high-res waitable timer pacing with 300 us spin margin; late frames restart the 8.33 ms cadence instead of compressing catch-up bursts (`loopLate` when >900 us late).
+  - Credit limiter made non-blocking (cap 5, skipped slot stays on grid; no 4 ms busy-wait); adaptive bitrate pressure threshold raised to >=24 credit skips over 3 s so normal latency-cap skips (2-4/s) never trigger false 40->25 quality drops/resets.
+  - 4-slot BGRA capture jitter ring: Desktop Duplication pumped during the pacing idle window (when >1.3 ms slack), newest 2 frames retained, prefill 2 frames at start; each 8.33 ms slot converts the oldest queued frame to NV12 via pre-created VideoProcessor input view + single Flush before NVENC (fresh frame every slot; no duplicates, no per-frame view creation).
+  - Cursor sender polls `GetCursorPos` every 4 ms on a high-res waitable timer (~250 Hz, sends only changed coordinates) instead of `Sleep(16)`.
+- **Tablet**:
+  - `VideoDecoder`: decoded output buffers are held in FIFO `outQueue` and released by `releaseNextFrame()` exactly once per display vsync from the renderer (`AppState.releaseNextDecoded`); bounded lookahead `MAX_IN_FLIGHT=2`, `QUEUE_CAP=2`; stats/credit feedback (`renderedSeq`, `fpsPresented`, `lastPresentedUs`) update at release.
+  - `VideoGlView`: `RENDERMODE_CONTINUOUSLY` (swaps a buffer every panel vsync so SF never misses a composition) + `updateTexImage()` every draw + lockstep release; GL thread priority `URGENT_DISPLAY`. No listener/drop path.
+  - `VideoServer`: video socket thread priority `URGENT_DISPLAY` + `TCP_NODELAY`; installs/clears `releaseNextDecoded`.
+  - `ControlChannel`: VStats feedback every 5 ms (~200 Hz) for tighter credit accounting (rate windows still 250 ms).
+  - `MainActivity`: GL rendering runs only while resumed AND in Secondary Display; pauses when switching to Six Eyes / Deck / Hybrid and resumes on return (preserves the continuous-renderer perf win without burning GPU in native modes).
+  - Cursor overlay keeps host-cursor coordinates in all modes; host 250 Hz updates; CursorView renders on the UI thread at display cadence.
+
+### Verified (2560x1600@120 panel, SurfaceFlinger `--latency` on SurfaceView BLAST layer)
+- **Presentation cadence (final)**: 500 intervals mean **8.33 ms / 120.0 fps, max 8.85 ms, 0 intervals >12 ms, 0 <6 ms** (before: 117-119 fps with 16.7 ms gaps). Lockstep debug counters before cleanup: 120.0 draws/s, 117-119.5 texture updates/s, seq skips = 0 (ordered FIFO), only ~1-2 duplicate vsyncs per 2 s.
+- **Host**: loop 8.33 ms stable; sent 116-120 fps (cap 5 intentionally limits queue latency; 0-4 non-blocking skips/s), tablet devFps 113-121, E2E **28-42 ms** (was 55-90 ms with backlog), drops 0, capFps 115-120, grab ~0.3 ms, enc ~2.7 ms, send ~0.07 ms; adaptive stayed at preset 40 with 0 false steps during 15 s and after Home/Back.
+- **Cursor motion**: compiled 250 Hz cursor probe (750 moves/3 s); tablet `gfxinfo` 346 frames / 3 s (~115 fps), **0% janky**, p50 7 ms, p90 8 ms, p99 9 ms (was ~65 fps / matching 63 Hz host updates).
+- **Mode switching (host rail Secondary -> Six Eyes -> Deck -> Hybrid -> Secondary)**: no crashes; stream stops/resumes; first frame +312 ms; SF latency after return mean 8.33 ms / 120 fps max 9.33 ms; cursor overlay remains present in all modes.
+- **Home/Back -> return**: `stream_stop` -> `stream_start`, first frame +341 ms, host sent 116-118 fps, E2E 34-37 ms, SF 120.0 fps max 8.6 ms, no crashes.
+- **Force-stop -> single Launch**: reconnects, sent 115-120 fps, devFps 122, E2E 33 ms, 0 drops, no crashes.
+- **Power Sync 60 FPS**: host sent 60.0 fps, tablet devFps 58.7-59.3, E2E 27-31 ms, skip 0, drops 0; host log: tablet `host refresh request 60Hz (panel mode=2 60.000004Hz)`. Note: during this check SurfaceFlinger `mActiveSfDisplayMode` stayed at 120 Hz (MIUI display policy), so the panel still swapped 120 with duplicated 60 fps content; 120 FPS restore verified E2E 25-30 ms, SF 120.0 fps max 8.55 ms. (Panel refresh reduction behavior unchanged from prior build; follow up if battery saving matters.)
+- Tablet battery 100% charging, temperature ~29.5 C; host responding; tablet errors: only one benign decoder-stall warning during background pause (stream closed immediately after).

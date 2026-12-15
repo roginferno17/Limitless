@@ -40,6 +40,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private val reqSeq = AtomicInteger(1000)
     private var pausedStream = false
     private var activePointerId = -1
+    private var activityResumed = false
+    private var glRunning = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -105,6 +107,16 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         benchOverlay.visibility = if (secondary && AppState.benchVisible) View.VISIBLE else View.GONE
         if (benchOverlay.visibility == View.VISIBLE) benchOverlay.invalidate()
         if (secondary) applyRefresh(AppState.hostRefreshHz)
+        updateGlRunning()
+    }
+
+    /** Continuous GL rendering only runs while the activity is resumed and in Secondary Display. */
+    private fun updateGlRunning() {
+        if (!::surfaceView.isInitialized) return
+        val want = activityResumed && AppState.mode == Proto.MODE_SECONDARY
+        if (want == glRunning) return
+        glRunning = want
+        if (want) surfaceView.onResume() else surfaceView.onPause()
     }
 
     /** Adaptive Power Sync: switch Surface frame rate + tablet panel refresh (120 <-> 60 Hz). */
@@ -348,12 +360,14 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onPause() {
         super.onPause()
-        if (::surfaceView.isInitialized) surfaceView.onPause()
+        activityResumed = false
+        updateGlRunning()
     }
 
     override fun onResume() {
         super.onResume()
-        if (::surfaceView.isInitialized) surfaceView.onResume()
+        activityResumed = true
+        updateGlRunning()
     }
 
     override fun onStop() {

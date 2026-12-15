@@ -17,7 +17,7 @@
                                                                    │ USB 2.0 HS 480 Mbps (adb tunnel ~263 Mbps)
 ┌────────────────────────── Android (Kotlin, custom Views, AGSL, no AndroidX) ─────────────────────────┐
 │ MainActivity (fullscreen, immersive, keep-screen-on, 120 Hz)                                         │
-│  ├ VideoGlView (MediaCodec → SurfaceTexture → GLSurfaceView RGB quad; HWC RGB surface 120 Hz)       │
+│  ├ VideoGlView (MediaCodec → SurfaceTexture → GLSurfaceView continuous 120Hz + lockstep release)     │
 │  ├ Native UI layer: Six Eyes / Control Deck / Hybrid (custom Canvas + Choreographer)                │
 │  ├ Island overlay (AGSL RuntimeShader glass pill, invisible unless hovered)                         │
 │  └ Cursor overlay (host-driven, native 120 Hz)                                                       │
@@ -53,6 +53,12 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 ## 4. Video pipeline (host)
 
 1. **Capture** `IDXGIOutputDuplication` on the VDD monitor output → BGRA D3D11 texture (same adapter as VDD render adapter).
+   The stream worker pumps Duplication during its pacing idle window into a 4-slot BGRA ring (max 2 newest queued,
+   2-frame prefill); each 8.33ms send slot converts one queued frame to NV12 via a pre-created VideoProcessor input
+   view and flushes once before NVENC. This absorbs DWM/VDD delivery jitter (mixed 144Hz primary / 120Hz VDD) so every
+   encoded frame is fresh. Stream worker runs `THREAD_PRIORITY_HIGHEST`, high-res waitable-timer pacing with 300us spin,
+   restarts the 8.33ms grid after stalls instead of catch-up bursts, and uses a non-blocking in-flight cap (5) with
+   adaptive bitrate pressure threshold >=24 skips/3s (normal latency-cap skips 2-4/s do not change quality).
 2. **Convert** BGRA→NV12 on GPU (compute/pixel shader, same adapter).
 3. **Encode** NVENC (D3D11 registered NV12 texture, zero copy) or QSV (oneVPL D3D11 allocator on iGPU).
    HEVC Main, ULTRA_LOW_LATENCY tuning, P1–P3, CBR, no B-frames, lookahead off, VBV = 1 frame,
@@ -66,10 +72,15 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 
 - `MediaCodec.createByCodecName("OMX.qcom.video.decoder.hevc")` (fallback AVCC / by type), async callback mode, Surface input.
 - Keys: `KEY_LOW_LATENCY=1`, `KEY_OPERATING_RATE=Integer.MAX_VALUE`, `KEY_PRIORITY=0`.
-- **Output path: MediaCodec → SurfaceTexture (external OES) → `VideoGlView` (GLSurfaceView, one textured quad, RENDERMODE_WHEN_DIRTY).**
-  The GLSurfaceView produces RGB buffers that the HWC scans out at the panel rate. A direct MediaCodec NV12 SurfaceView
-  overlay was measured latching only 60-90 fps on this HyperOS/Adreno tablet even at 120 Hz panel mode (SF `--latency`
-  median 16.6 ms); the GPU RGB path latches at median 8.33 ms (~118-119 fps) while preserving full 2560x1600 output.
+- **Output path: MediaCodec → SurfaceTexture (external OES) → `VideoGlView` (GLSurfaceView, one textured quad,
+  `RENDERMODE_CONTINUOUSLY` + lockstep one-frame-per-vsync release).**
+  `VideoDecoder` keeps decoded output buffers in a FIFO queue (`MAX_IN_FLIGHT=2`, `QUEUE_CAP=2`) and the renderer calls
+  `AppState.releaseNextDecoded` once per draw, so exactly one decoded frame is released to the SurfaceTexture per panel
+  vsync while the GL thread swaps a buffer every vsync. This produced a verified SurfaceFlinger `--latency` cadence of
+  mean 8.33 ms / 120.0 fps, max <9 ms, 0 intervals >12 ms over 500 samples. A direct MediaCodec NV12 SurfaceView overlay
+  latched only 60-90 fps; TextureView was tested and rejected (92 fps); async SurfaceTexture without lockstep dropped
+  ~18% of frames; single-buffer SurfaceTexture is rejected by the OMX decoder. GL rendering is paused while the activity
+  is not resumed or in native modes (Six Eyes / Deck / Hybrid).
 - Display refresh is selected only with `window.attributes.preferredDisplayModeId` (mode 1 = 120 Hz, mode 2 = 60 Hz);
   `Surface.setFrameRate()` hints are intentionally not used (HyperOS treats them as producer caps on this device).
   `FLAG_KEEP_SCREEN_ON` is set.
@@ -89,9 +100,9 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 
 ## 7. Input, cursor, Island
 
-- Cursor: host sends `CursorState{x,y,visible}` on control at ~60 Hz in VDD-local px + `CursorShape` on change while
-  connected in **every mode**; Android draws it natively above the active mode content → no encoded cursor, lowest
-  latency. The pointer is visible only while the host cursor is inside the VDD monitor bounds; the stream HUD pill is
+- Cursor: host polls `GetCursorPos` every 4 ms (high-res waitable timer, ~250 Hz) and sends `CursorState{x,y,visible}`
+  on change in VDD-local px + `CursorShape` on change while connected in **every mode**; Android draws it natively
+  above the active mode content at the UI thread cadence (~115-120 fps measured) → no encoded cursor, lowest latency. The pointer is visible only while the host cursor is inside the VDD monitor bounds; the stream HUD pill is
   drawn only in Secondary Display; Island hover/click handling remains Secondary Display only. Clicks on native-mode
   UI still require touch (full pointer bridge remains future work).
 - Touch/pen: Android `MotionEvent` → `InputEvent` (normalized 0..65535) → host `InjectSyntheticPointerInput`

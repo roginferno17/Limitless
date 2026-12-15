@@ -14,10 +14,13 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 /**
- * RGB video output path. MediaCodec renders into a SurfaceTexture; this GLSurfaceView draws it as a
- * single textured quad and swaps through the GPU. Unlike a NV12 SurfaceView video overlay (which the
- * Qualcomm HWC latched at only 60-90 fps on this panel), the RGB GPU surface follows the app window
- * frame rate and can present at 120 Hz.
+ * RGB video output path with lockstep vsync presentation.
+ *
+ * MediaCodec renders into a SurfaceTexture; VideoDecoder holds decoded output buffers and releases
+ * exactly one frame per display vsync (AppState.releaseNextDecoded). This GLSurfaceView runs in
+ * continuous mode so it swaps a buffer on every panel vsync (120 Hz) — SurfaceFlinger never misses a
+ * video-layer composition — while the external texture is refreshed in order, one decoded frame per
+ * vsync, without the async SurfaceTexture drops/reordering that cause judder.
  */
 class VideoGlView(context: Context) : GLSurfaceView(context) {
     private val renderer = VideoRenderer()
@@ -26,10 +29,10 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         setEGLContextClientVersion(2)
         preserveEGLContextOnPause = true
         setRenderer(renderer)
-        renderMode = RENDERMODE_WHEN_DIRTY
+        renderMode = RENDERMODE_CONTINUOUSLY
     }
 
-    private inner class VideoRenderer : Renderer, SurfaceTexture.OnFrameAvailableListener {
+    private inner class VideoRenderer : Renderer {
         private var textureId = 0
         private var surfaceTexture: SurfaceTexture? = null
         private var outputSurface: Surface? = null
@@ -41,6 +44,7 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         private val stMatrix = FloatArray(16)
         private var bufferWidth = 1920
         private var bufferHeight = 1200
+        private var hasFrame = false
 
         private val quad: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
             .order(ByteOrder.nativeOrder())
@@ -56,11 +60,14 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             }
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {
+            }
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             textureId = createExternalTexture()
             val st = SurfaceTexture(textureId)
             st.setDefaultBufferSize(bufferWidth, bufferHeight)
-            st.setOnFrameAvailableListener(this)
             surfaceTexture = st
             outputSurface = Surface(st)
             program = buildProgram()
@@ -77,9 +84,17 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
 
         override fun onDrawFrame(gl: GL10?) {
             val st = surfaceTexture ?: return
-            st.updateTexImage()
-            st.getTransformMatrix(stMatrix)
+            try {
+                st.updateTexImage()
+                st.getTransformMatrix(stMatrix)
+                hasFrame = true
+            } catch (_: Throwable) {
+            }
+            // Queue exactly one decoded frame for the next vsync as early as possible (ordered,
+            // no SurfaceTexture drops), keeping the current frame intact for this draw.
+            AppState.releaseNextDecoded?.invoke()
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            if (!hasFrame) return
             GLES20.glUseProgram(program)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
@@ -94,10 +109,6 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             GLES20.glDisableVertexAttribArray(aPosition)
             GLES20.glDisableVertexAttribArray(aTexCoord)
-        }
-
-        override fun onFrameAvailable(st: SurfaceTexture?) {
-            requestRender()
         }
 
         fun currentSurface(): Surface? = outputSurface
@@ -183,5 +194,4 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         queueEvent { renderer.release() }
         super.onDetachedFromWindow()
     }
-
 }

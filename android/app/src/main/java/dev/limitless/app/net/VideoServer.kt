@@ -51,6 +51,8 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
                 }
                 Thread({
                     try {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                        try { sock.tcpNoDelay = true } catch (_: Throwable) {}
                         sock.soTimeout = 3000
                         if (!Net.serverHandshake(sock, Proto.CH_VIDEO, token)) {
                             sock.close()
@@ -94,6 +96,7 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
         val dec = VideoDecoder(surface, AppState.stats, onNeedIdr)
         val prev = decoder
         decoder = dec
+        AppState.releaseNextDecoded = { dec.releaseNextFrame() }
         try {
             prev?.stop()
         } catch (_: Throwable) {
@@ -143,6 +146,7 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
         }
         if (decoder === dec) {
             decoder = null
+            AppState.releaseNextDecoded = null
             AppState.stats.fpsPresented = 0f
             AppState.stats.fpsDecoded = 0f
             AppState.stats.queueDepth = 0
@@ -163,6 +167,7 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
             decoder?.stop()
         } catch (_: Throwable) {
         }
+        AppState.releaseNextDecoded = null
     }
 
     companion object {

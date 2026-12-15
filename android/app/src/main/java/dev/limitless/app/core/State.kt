@@ -34,6 +34,9 @@ object AppState {
     val stats = StreamStats()
 
     @Volatile var surface: Surface? = null
+    /** Lockstep presentation hook: the video renderer calls this once per display vsync to release
+     *  the next decoded frame into the SurfaceTexture (ordered, one frame per vsync, no drops). */
+    @Volatile var releaseNextDecoded: (() -> Boolean)? = null
     /** hostUs = devUs + clockOffsetUs */
     @Volatile var clockOffsetUs: Long = 0
     @Volatile var clockValid: Boolean = false

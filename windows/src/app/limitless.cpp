@@ -1029,6 +1029,15 @@ struct Capture {
     ComPtr<ID3D11VideoProcessor> vproc;
     ComPtr<ID3D11VideoProcessorOutputView> vpOut;
     ComPtr<ID3D11Texture2D> nv12Tex;
+    // Small capture jitter buffer: DWM/VDD frame delivery is slightly lumpy at 120 Hz; captured
+    // frames are copied into a ring of BGRA textures and converted to NV12 one per 8.33 ms send slot
+    // so every encoded frame is a fresh desktop frame (no duplicate-timeout/skip bursts at the encoder).
+    static constexpr int kCapRing = 4;
+    ComPtr<ID3D11Texture2D> ringBgra[kCapRing];
+    ComPtr<ID3D11VideoProcessorInputView> ringIn[kCapRing];
+    uint64_t ringCapUs[kCapRing]{};
+    int ringWrite = 0, ringRead = 0, ringCount = 0, ringDropped = 0;
+    bool everGpu = false;
 
     bool init() {
         dupl.Reset();
@@ -1040,6 +1049,9 @@ struct Capture {
         hasFrame = false;
         gpuPath = false;
         nv12Tex.Reset();
+        for (int i = 0; i < kCapRing; i++) { ringBgra[i].Reset(); ringIn[i].Reset(); ringCapUs[i] = 0; }
+        ringWrite = ringRead = ringCount = ringDropped = 0;
+        everGpu = false;
         vpOut.Reset();
         vproc.Reset();
         vpenum.Reset();
@@ -1177,11 +1189,39 @@ struct Capture {
                     od.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
                     od.Texture2D.MipSlice = 0;
                     HRESULT hr3 = vdev->CreateVideoProcessorOutputView(nv12Tex.Get(), vpenum.Get(), &od, &vpOut);
-                    if (SUCCEEDED(hr3)) {
+                    bool ringOk = SUCCEEDED(hr3);
+                    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+                    ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                    ivd.Texture2D.MipSlice = 0;
+                    ivd.Texture2D.ArraySlice = 0;
+                    for (int i = 0; i < kCapRing && ringOk; i++) {
+                        D3D11_TEXTURE2D_DESC rd{};
+                        rd.Width = (UINT)kStreamW;
+                        rd.Height = (UINT)kStreamH;
+                        rd.MipLevels = 1;
+                        rd.ArraySize = 1;
+                        rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        rd.SampleDesc.Count = 1;
+                        rd.Usage = D3D11_USAGE_DEFAULT;
+                        rd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                        HRESULT rr1 = dev->CreateTexture2D(&rd, nullptr, &ringBgra[i]);
+                        if (FAILED(rr1)) {
+                            rd.BindFlags = D3D11_BIND_RENDER_TARGET;
+                            rr1 = dev->CreateTexture2D(&rd, nullptr, &ringBgra[i]);
+                        }
+                        if (FAILED(rr1)) {
+                            rd.BindFlags = 0;
+                            rr1 = dev->CreateTexture2D(&rd, nullptr, &ringBgra[i]);
+                        }
+                        if (FAILED(rr1)) { ringOk = false; break; }
+                        HRESULT rr2 = vdev->CreateVideoProcessorInputView(ringBgra[i].Get(), vpenum.Get(), &ivd, &ringIn[i]);
+                        if (FAILED(rr2)) { ringOk = false; break; }
+                    }
+                    if (ringOk) {
                         gpuPath = true;
-                        llog("capture: GPU NV12 path enabled (D3D11 VideoProcessor + NVENC DIRECTX input)");
+                        llog("capture: GPU NV12 path enabled (D3D11 VideoProcessor + NVENC DIRECTX input, 4-slot BGRA capture jitter buffer)");
                     } else {
-                        llog("capture: CreateVideoProcessorOutputView failed " + std::to_string((int)hr3));
+                        llog("capture: capture ring allocation failed");
                     }
                 } else {
                     llog("capture: NV12 output texture failed " + std::to_string((int)hr2));
@@ -1208,47 +1248,65 @@ struct Capture {
         return true;
     }
 
-    /** GPU grab: on a fresh frame, run VideoProcessorBlt (BGRA -> NV12). On WAIT_TIMEOUT, nv12Tex still
-     *  holds the previous frame and is re-encoded as-is. */
-    bool grabGpu(bool& fresh) {
-        fresh = false;
+    /** Non-blocking poll: if a new desktop frame is pending, convert BGRA -> NV12 into the next ring
+     *  slot. Safe to call frequently during the pacing idle window so DWM/VDD lumpiness is absorbed. */
+    bool pumpGpu() {
         if (!gpuPath || !dupl) return false;
         DXGI_OUTDUPL_FRAME_INFO fi{};
         ComPtr<IDXGIResource> res;
         HRESULT hr = dupl->AcquireNextFrame(0, &fi, &res);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return hasFrame;
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return true;
         if (FAILED(hr)) {
             if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) init();
             return false;
         }
         ComPtr<ID3D11Texture2D> tex;
         bool ok = false;
+        int slot = ringWrite;
         if (SUCCEEDED(res.As(&tex))) {
-            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id{};
-            id.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-            id.Texture2D.MipSlice = 0;
-            id.Texture2D.ArraySlice = 0;
-            ComPtr<ID3D11VideoProcessorInputView> inView;
-            hr = vdev->CreateVideoProcessorInputView(tex.Get(), vpenum.Get(), &id, &inView);
-            if (SUCCEEDED(hr)) {
-                D3D11_VIDEO_PROCESSOR_STREAM st{};
-                st.Enable = TRUE;
-                st.OutputIndex = 0;
-                st.InputFrameOrField = 0;
-                st.pInputSurface = inView.Get();
-                hr = vctx->VideoProcessorBlt(vproc.Get(), vpOut.Get(), 0, 1, &st);
-                if (SUCCEEDED(hr)) ok = true;
+            // Cheap GPU copy into the queued BGRA slot; conversion to NV12 happens once per send tick
+            // in takeGpu() using the pre-created input view.
+            // Keep at most two newest frames buffered (~8-14 ms) so delivery jitter is absorbed
+            // without piling up input latency.
+            if (ringCount >= 2) {
+                ringRead = (ringRead + 1) % kCapRing;
+                ringCount--;
+                ringDropped++;
             }
+            ctx->CopyResource(ringBgra[slot].Get(), tex.Get());
+            ok = true;
         }
         dupl->ReleaseFrame();
-        if (!ok) {
+        tex.Reset();
+        res.Reset();
+        if (!ok) return true;
+        ringCapUs[slot] = nowUs();
+        ringWrite = (slot + 1) % kCapRing;
+        ringCount++;
+        everGpu = true;
+        hasFrame = true;
+        return true;
+    }
+
+    /** Dequeue the oldest captured BGRA frame, convert to NV12 into nv12Tex (registered with NVENC). */
+    bool takeGpu(uint64_t& capUs) {
+        if (ringCount <= 0) return false;
+        int slot = ringRead;
+        ringRead = (ringRead + 1) % kCapRing;
+        ringCount--;
+        D3D11_VIDEO_PROCESSOR_STREAM st{};
+        st.Enable = TRUE;
+        st.OutputIndex = 0;
+        st.InputFrameOrField = 0;
+        st.pInputSurface = ringIn[slot].Get();
+        HRESULT hr = vctx->VideoProcessorBlt(vproc.Get(), vpOut.Get(), 0, 1, &st);
+        ctx->Flush();
+        if (FAILED(hr)) {
             static bool loggedOnce = false;
             if (!loggedOnce) { loggedOnce = true; llog("capture: VideoProcessorBlt failed " + std::to_string((int)hr)); }
-            return hasFrame;
+            return false;
         }
-        fresh = true;
-        hasFrame = true;
-        ctx->Flush();
+        capUs = ringCapUs[slot];
         return true;
     }
 
@@ -1644,17 +1702,16 @@ static uint64_t g_dbgGrabUs = 0, g_dbgConvUs = 0, g_dbgEncUs = 0, g_dbgSendUs = 
 static uint32_t g_dbgFrames = 0;
 static std::atomic<int> g_lastCursorX{-1}, g_lastCursorY{-1}, g_lastCursorVis{0};
 static void cursorSenderThread() {
-    // Sends cursor position to tablet at ~60 Hz while connected. The tablet draws the pointer overlay in
-    // every mode (Secondary Display, Six Eyes, Control Deck, Hybrid); only the mapping bounds are taken
-    // from the VDD capture geometry, which is kept after the video worker stops.
+    // Stream cursor coordinates at up to ~250 Hz (polled every 4 ms) while connected, so the tablet
+    // can draw the pointer at the freshest position on every 120 Hz vsync (the old 16 ms loop capped
+    // pointer motion at ~60 Hz and felt jittery). Only changed coordinates are transmitted.
+    HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     while (g_app.running.load()) {
         if (g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET) {
             POINT pt;
             if (GetCursorPos(&pt)) {
                 int sx, sy;
                 screenToStream(pt.x, pt.y, sx, sy);
-                // Keep the cursor visible over the expanded Island: the tablet draws the pointer above
-                // the panel (CursorView above IslandView) so the user can see and click the controls.
                 bool visible = pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();
                 if (sx != g_lastCursorX.load() || sy != g_lastCursorY.load() || (int)visible != g_lastCursorVis.load()) {
                     uint8_t p[8] = {};
@@ -1669,8 +1726,16 @@ static void cursorSenderThread() {
                 }
             }
         }
-        Sleep(16);
+        if (hTimer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -4000; // 4 ms
+            if (SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(hTimer, 20);
+            else Sleep(4);
+        } else {
+            Sleep(4);
+        }
     }
+    if (hTimer) CloseHandle(hTimer);
 }
 
 static const int kBitrateLadder[] = {25, 40, 60, 80, 120};
@@ -1688,6 +1753,7 @@ static void resetStreamStats();
 
 static void streamWorkerThread() {
     g_app.workerRunning.store(true);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); // steady 120 Hz pacing: minimize scheduler preemption
     setStatus("Streaming capture -> NVENC HEVC -> tablet");
     Capture cap;
     if (!cap.init()) {
@@ -1744,7 +1810,7 @@ static void streamWorkerThread() {
     uint32_t capInSec = 0, encInSec = 0, sendInSec = 0;
     uint32_t skipsInSec = 0;
     bool resetStats = true;
-    int64_t kCreditCap = 6; // max frames sent but not yet rendered on the tablet (env LIMITLESS_CREDIT overrides for tuning)
+    int64_t kCreditCap = 5; // max frames sent but not yet rendered on the tablet (env LIMITLESS_CREDIT overrides for tuning)
     {
         wchar_t cb[16];
         if (GetEnvironmentVariableW(L"LIMITLESS_CREDIT", cb, 16) > 0) {
@@ -1787,11 +1853,52 @@ static void streamWorkerThread() {
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
     HANDLE hPace = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    llog(std::string("stream worker pace timer=") + (hPace ? "highres" : "fallback"));
     auto paceWait = [&]() {
+        if (cap.gpuPath) {
+            // Pump Desktop Duplication during the idle window so lumpy DWM/VDD frame delivery is
+            // queued into the capture jitter buffer instead of surfacing as duplicates on the tablet.
+            while (true) {
+                int64_t rem = (int64_t)nextDeadline - (int64_t)nowUs();
+                if (rem <= 0) return;
+                if (rem > 1300) {
+                    // Only pump while enough slack remains; never let a capture pump overrun the deadline.
+                    cap.pumpGpu();
+                    rem = (int64_t)nextDeadline - (int64_t)nowUs();
+                    if (rem <= 0) return;
+                    if (rem > 1300) {
+                        if (hPace) {
+                            LARGE_INTEGER due;
+                            due.QuadPart = -5000; // 0.5 ms slices, then poll capture again
+                            if (SetWaitableTimer(hPace, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(hPace, 20);
+                            else SwitchToThread();
+                        } else {
+                            Sleep(0);
+                        }
+                        continue;
+                    }
+                }
+                if (hPace) {
+                    int64_t waitUs = rem - 300;
+                    if (waitUs > 0) {
+                        LARGE_INTEGER due;
+                        due.QuadPart = -(LONGLONG)(waitUs * 10);
+                        if (SetWaitableTimer(hPace, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(hPace, 120);
+                    }
+                    while ((int64_t)nextDeadline - (int64_t)nowUs() > 0) YieldProcessor();
+                    return;
+                } else {
+                    if (rem > 1800) Sleep((DWORD)((rem - 900) / 1000));
+                    else if (rem > 250) Sleep(0);
+                    else YieldProcessor();
+                    continue;
+                }
+            }
+        }
         int64_t rem = (int64_t)nextDeadline - (int64_t)nowUs();
         if (rem <= 0) return;
         if (hPace) {
-            int64_t waitUs = rem - 50;
+            int64_t waitUs = rem - 300;
             if (waitUs > 0) {
                 LARGE_INTEGER due;
                 due.QuadPart = -(LONGLONG)(waitUs * 10);
@@ -1811,16 +1918,31 @@ static void streamWorkerThread() {
         }
     };
 
+    if (cap.gpuPath) {
+        // Prefill the jitter buffer with two frames (one extra frame held back) so a slightly late
+        // DWM/VDD frame never turns into a duplicated frame on the tablet.
+        uint64_t tPre = nowUs();
+        while (nowUs() - tPre < 80000 && cap.ringCount < 2) {
+            cap.pumpGpu();
+            SwitchToThread();
+        }
+        llog("capture prefill frames=" + std::to_string(cap.ringCount) + " took=" + std::to_string((nowUs() - tPre) / 1000) + "ms");
+        nextDeadline = nowUs();
+    }
     while (!g_app.stopWorker.load() && g_app.running.load()) {
+        uint64_t schedDeadline = nextDeadline;
         uint64_t now = nowUs();
         if (now < nextDeadline) {
             paceWait();
             now = nowUs();
         } else if (now > nextDeadline + frameDurUs * 2) {
+            schedDeadline = now;
             nextDeadline = now;
         } else {
             now = nowUs();
         }
+        uint64_t loopStartUs = now;
+        bool loopLate = loopStartUs > schedDeadline + 900;
 
         // capture re-init (VDD refresh/topology change) invalidates GPU D3D11 device/textures -> rebind encoder
         if (cap.generation != capGen) {
@@ -1873,35 +1995,41 @@ static void streamWorkerThread() {
             llog("stream fps " + std::to_string(oldFps) + "->" + std::to_string(curFps) + (reconf ? " (reconfigure ok)" : " (encoder reinit)"));
         }
 
-        // credit limiter (v1.1): keep in-flight frames bounded. If the device is momentarily behind,
-        // wait up to 4 ms for a credit (smooth pacing, no dropped frame) before skipping this slot.
+        // credit limiter: keep in-flight frames bounded. Never block/burst the pacing loop; if the
+        // device is truly behind the (generous) cap, skip this slot cleanly and keep the 120 Hz grid.
         {
             uint32_t nextSeq = seq.load();
             int64_t r = g_app.renderedSeq.load();
             int64_t outstanding = (r >= 0 && r < (int64_t)nextSeq) ? ((int64_t)nextSeq - 1 - r) : -1;
             if (outstanding >= kCreditCap) {
-                uint64_t ws = nowUs();
-                while (outstanding >= kCreditCap && (int64_t)(nowUs() - ws) < 4000) {
-                    r = g_app.renderedSeq.load();
-                    outstanding = (r >= 0 && r < (int64_t)nextSeq) ? ((int64_t)nextSeq - 1 - r) : -1;
-                    if (outstanding < kCreditCap) break;
-                    Sleep(0);
-                }
-                if (outstanding >= kCreditCap) {
-                    skipsInSec++;
-                    g_app.creditSkips.fetch_add(1);
-                    g_app.inFlight.store((uint32_t)outstanding);
-                    nextDeadline += frameDurUs;
-                    continue;
-                }
+                skipsInSec++;
+                g_app.creditSkips.fetch_add(1);
+                g_app.inFlight.store((uint32_t)outstanding);
+                nextDeadline += frameDurUs;
+                if (loopLate) nextDeadline = loopStartUs + frameDurUs;
+                continue;
             }
             now = nowUs();
         }
 
-        // grab latest desktop frame (GPU path: VideoProcessor -> NV12 texture; CPU fallback: AVX2 convert)
+        // take the next desktop frame (GPU ring jitter buffer; CPU fallback: AVX2 convert)
         uint64_t tG0 = nowUs();
         bool fresh = false;
-        bool grabbed = cap.gpuPath ? cap.grabGpu(fresh) : cap.grab(fresh);
+        bool grabbed = false;
+        uint64_t captureUs = now;
+        if (cap.gpuPath) {
+            cap.pumpGpu();
+            if (cap.everGpu) {
+                grabbed = true;
+                uint64_t qCapUs = 0;
+                if (cap.takeGpu(qCapUs)) {
+                    fresh = true;
+                    captureUs = qCapUs;
+                }
+            }
+        } else {
+            grabbed = cap.grab(fresh);
+        }
         if (!grabbed) {
             nextDeadline = now;
             uint64_t failT = nowUs();
@@ -1927,7 +2055,6 @@ static void streamWorkerThread() {
         bool got = fresh;
         if (fresh) capInSec++;
 
-        uint64_t captureUs = now;
         if (!cap.gpuPath) {
             int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
             convertBgraToNv12(cap.mapped, cap.mappedPitch, cap.w, cap.h, nv12.data(), kStreamW, kStreamH, activeH, barTop);
@@ -2028,8 +2155,9 @@ static void streamWorkerThread() {
                 strcat(lp, "limitless_host_stats.log");
                 lf = fopen(lp, "a");
                 if (lf) {
-                    fprintf(lf, "t=%.1f frames=%d grab=%.2fms conv=%.2fms enc=%.2fms send=%.2fms sentFps=%.1f mbps=%.1f tgt=%d devFps=%.1f e2e=%.1fms drops=%u inflight=%u skip=%d\n",
-                            now / 1e6, g_dbgFrames, g_dbgGrabUs / 1000.0 / g_dbgFrames, g_dbgConvUs / 1000.0 / g_dbgFrames,
+                    fprintf(lf, "t=%.1f frames=%d capFps=%.1f q=%d grab=%.2fms conv=%.2fms enc=%.2fms send=%.2fms sentFps=%.1f mbps=%.1f tgt=%d devFps=%.1f e2e=%.1fms drops=%u inflight=%u skip=%d\n",
+                            now / 1e6, g_dbgFrames, g_app.captureFpsX100.load() / 100.0, cap.ringCount,
+                            g_dbgGrabUs / 1000.0 / g_dbgFrames, g_dbgConvUs / 1000.0 / g_dbgFrames,
                             g_dbgEncUs / 1000.0 / g_dbgFrames, g_dbgSendUs / 1000.0 / g_dbgFrames,
                             g_app.sendFpsX100.load() / 100.0, g_app.mbpsX100.load() / 100.0, curBitrate,
                             g_app.devFpsX100.load() / 100.0, g_app.devE2eAvgUs.load() / 1000.0, g_app.devDropped.load(),
@@ -2045,7 +2173,7 @@ static void streamWorkerThread() {
             skipWin[skipWinIdx] = secSkips;
             skipWinSum += secSkips;
             skipWinIdx = (skipWinIdx + 1) % 3;
-            bool stressed = (skipWinSum >= 15); // >=15 credit skips over the last 3 seconds
+            bool stressed = (skipWinSum >= 24); // >=24 credit skips over the last 3 seconds (real overload; normal latency-cap skips are ~2-4/s)
             if (holdSecs > 0) {
                 holdSecs--;
                 skipWin[0] = skipWin[1] = skipWin[2] = 0; skipWinSum = 0;
@@ -2083,6 +2211,10 @@ static void streamWorkerThread() {
             }
         }
         nextDeadline += frameDurUs;
+        // If this frame started late (scheduler/encode/IO stall), do not compress the next interval
+        // to catch up: restart the 8.33 ms cadence from the actual send time. Prevents bursty catch-up
+        // transmits that surface as decoder/render jitter on the tablet.
+        if (loopLate) nextDeadline = loopStartUs + frameDurUs;
         (void)caps; (void)encs; (void)sends; (void)sentFrames; (void)resetStats;
     }
     cap.unmap();
