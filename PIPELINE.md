@@ -58,6 +58,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 
 ## Phase 7 — Control Deck `[~]`
 - [x] 18-tile native deck + whitelisted RPC executor: task_manager, screenshot (WIC PNG verified), open_folder, open_url, launch_app, volume, mute, media, display_lock, move_window, power_profile, sleep/restart/shutdown (confirm dialog), stream_stop; deck result echo
+- [x] Display-aware screenshots (session 26): Deck/Hybrid `Screenshot` (`screenshot {}`) captures only the display containing the host cursor (Laptop 1920x1080 or Tablet/VDD 1920x1200, WIC PNG); Island quick action `COMBINED SHOT` (`screenshot_combined {}`) captures the full virtual desktop (all displays combined, 3840x1200) into `Limitless_combined_*.png`; Island widened to 54% for 8 actions (verified 2026-12-15)
 - [ ] mic_mute, OBS recording integration, hotkeys, macros (order/delay/cancel), custom button/layout editor, saved profiles, ASUS profile (N/A)
 
 ## Phase 8 — Hybrid Mode `[~]`

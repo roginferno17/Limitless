@@ -640,3 +640,28 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 ### Verified
 - **Windows**: `limitless.ico` sizes confirmed `(16,20,24,32,40,48,64,128,256)`, 256 px corner `(0,0,0,0)`; extracted 32 px icon from rebuilt exe shows enlarged ring + infinity; host running/streaming ~120 fps, 0 drops.
 - **Android**: foreground 432x432 alpha bbox `78,82-354,349` (280 px art; ring ~277 px vs previous 171 px, ~1.62x); legacy 192 px icon circular badge with ring/infinity filling frame; APK entries updated (foreground 88,934 B; xxxhdpi 39,184 B) and install succeeded.
+
+## 2026-12-15 - Session 26 (Display-aware screenshots + Island COMBINED SHOT quick action)
+
+### Request
+- Performing a screenshot should capture only the display the cursor is on.
+- Combined screenshot (all displays) available from the dynamic Island.
+
+### Fix
+- **Host (`windows/src/app/limitless.cpp`)**:
+  - Generalized `savePrimaryScreenshot` (fixed primary 1920x1080 capture) into `saveScreenshotRegion(region, fileTag, ...)`: rectangular BitBlt + `CAPTUREBLT` (fallback `SRCCOPY`) from screen DC at the monitor/virtual-desktop rect, WIC PNG encode, mutex-serialized with collision-safe timestamps. Same `Pictures\Limitless` folder; `Limitless_<timestamp>.png` for single display, `Limitless_combined_<timestamp>.png` for combined.
+  - `screenshot {}` now calls `saveCursorDisplayScreenshot`: `GetCursorPos` -> `resolveDisplayAtPoint` -> captures that monitor's exact rect (`Laptop`/`Tablet`/`Display`), result `saved <label> screenshot: <path>`.
+  - New whitelisted Deck RPC `screenshot_combined {}`: captures `SM_XVIRTUALSCREEN/SM_YVIRTUALSCREEN/SM_CXVIRTUALSCREEN/SM_CYVIRTUALSCREEN` full virtual desktop (all displays in arranged layout, e.g. 3840x1200) via `saveCombinedScreenshot`, result `saved combined screenshot: <path>`.
+- **Android**:
+  - `Icons.kt`: new `COMBINED_SHOT = 21` icon (two overlapping displays).
+  - `IslandView.kt`: added 8th quick action `COMBINED SHOT` (`screenshot_combined`); widened expanded panel 46% -> 54% of view width so all 8 quick action labels fit without collision.
+  - `MainActivity.onIslandQuick`: `"screenshot_combined"` -> `sendDeck("Combined screenshot", "screenshot_combined", "{}")`.
+  - `DashboardView`: Deck and Hybrid Screenshot tile subtitles updated to `CURSOR DISPLAY PNG`.
+- **Docs**: `protocol/protocol.md` whitelist + op descriptions, `ARCHITECTURE.md` sections 7/9, `PIPELINE.md`, `BENCHMARKS.md`.
+
+### Verified
+- **Laptop**: cursor at `1000,500`, Deck Screenshot tap -> `deck result: screenshot ok=1 saved Laptop screenshot: ...\Limitless_20261215_193545.png`, 1920x1080.
+- **Tablet/VDD**: cursor at `2880,600`, Deck Screenshot tap -> `saved Tablet screenshot: ...\Limitless_20261215_193547.png`, 1920x1200.
+- **Combined via Island**: hover top-center (Island opens), tap `COMBINED SHOT` -> `deck result: screenshot_combined ok=1 saved combined screenshot: ...\Limitless_combined_20261215_193437.png`, 3840x1200 (laptop + tablet arranged).
+- **Island layout**: 8 quick actions fit cleanly after widening panel to 54%; overflow over labels resolved (verified screenshot).
+- **Final state**: tablet back in Secondary Display streaming ~120 fps, 0 drops; host running rebuilt build, APK installed on `dd5697a0`.

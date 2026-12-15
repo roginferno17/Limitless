@@ -165,7 +165,9 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   stopped — swallowing clicks in rect and forwarding as Island pointer events; never steals focus; unhooks on
   collapse/dismiss/disconnect/host exit; releases held buttons. **Pointer stays visible above the expanded panel**
   (host never hides the cursor over the Island; `CursorView` is raised above `IslandView` on the tablet) and the
-  panel draws hover highlights on mode tabs / quick actions from real-time cursor coordinates.
+  panel draws hover highlights on mode tabs / quick actions from real-time cursor coordinates. The expanded Island is
+  widened to 54% of view width to fit 8 quick actions (VOL-, VOL+, MIC MUTE, DISPLAY LOCK, TABLET AUDIO, COMBINED SHOT,
+  BENCH, DISCONNECT); `COMBINED SHOT` sends `screenshot_combined {}`.
 - Pointer Bridge (video suspended): host raw-input relative motion → Android-rendered cursor → synthetic touch on native UI.
 
 ## 8. Telemetry (Six Eyes)
@@ -179,7 +181,8 @@ thermal zones, stream decode/present stats. All rendered natively on Android; un
 
 - RPC over control channel: `{id, op, args}` → `{id, ok, error}`; whitelist ops only.
 - Ops: launch app, open URL/folder, master/app volume (Core Audio COM), mic mute, audio output switch,
-  media keys, screenshot (WIC PNG), recording via OBS WebSocket (optional), Task Manager, display lock,
+  media keys, screenshot (WIC PNG of the display containing the host cursor; combined all-displays virtual-desktop
+  capture via Island `COMBINED SHOT` -> `screenshot_combined`), recording via OBS WebSocket (optional), Task Manager, display lock,
   move window to display, display mode switch, brightness (WMI, laptop panel), power profile (powercfg),
   ASUS profile, sleep/restart/shutdown (confirmed), hotkey combo (SendInput).
 - Macros: ordered steps + optional delay, cancel token, per-step error report. Destructive ops require confirm.

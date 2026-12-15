@@ -75,6 +75,7 @@ class IslandView(context: Context) : View(context) {
         Quick("MIC MUTE", Icons.MUTE, "mic_mute"),
         Quick("DISPLAY LOCK", Icons.CURSOR_LOCK, "display_lock"),
         Quick("TABLET AUDIO", Icons.TABLET_AUDIO, "audio_to_tablet"),
+        Quick("COMBINED SHOT", Icons.COMBINED_SHOT, "screenshot_combined"),
         Quick("BENCH", Icons.GAUGE, "bench_toggle"),
         Quick("DISCONNECT", Icons.CLOSE, "disconnect", true)
     )
@@ -86,7 +87,7 @@ class IslandView(context: Context) : View(context) {
 
     fun panelFinal(): RectF {
         val w = width.toFloat()
-        val pw = w * 0.46f
+        val pw = w * 0.54f // room for 8 quick actions without label collisions
         val ph = 316f
         val left = (w - pw) / 2f
         return RectF(left, 22f, left + pw, 22f + ph)

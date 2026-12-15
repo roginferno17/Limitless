@@ -51,7 +51,7 @@ class DashboardView(context: Context) : View(context) {
 
     private val launchItems = listOf(
         DeckItem("Task Manager", "ACTIVE PROCESSES", "task_manager", "{}", Icons.TASK),
-        DeckItem("Screenshot", "SAVE PNG TO PICTURES", "screenshot", "{}", Icons.SHOT),
+        DeckItem("Screenshot", "CURSOR DISPLAY PNG", "screenshot", "{}", Icons.SHOT),
         DeckItem("Explorer", "OPEN HOME FOLDER", "open_folder", "{\"path\":\"%USERPROFILE%\"}", Icons.FOLDER),
         DeckItem("YouTube", "OPEN IN BROWSER", "open_url", "{\"url\":\"https://www.youtube.com\"}", Icons.YOUTUBE),
         DeckItem("Spotify", "OPEN WEB PLAYER", "open_url", "{\"url\":\"https://open.spotify.com\"}", Icons.SPOTIFY),
@@ -74,7 +74,7 @@ class DashboardView(context: Context) : View(context) {
         DeckItem("Shutdown", "CONFIRM REQUIRED", "shutdown", "{}", Icons.POWER, true)
     )
     private val hybridPrimary = listOf(
-        DeckItem("Screenshot", "SAVE PNG TO PICTURES", "screenshot", "{}", Icons.SHOT),
+        DeckItem("Screenshot", "CURSOR DISPLAY PNG", "screenshot", "{}", Icons.SHOT),
         DeckItem("Task Manager", "ACTIVE PROCESSES", "task_manager", "{}", Icons.TASK),
         DeckItem("Explorer", "OPEN HOME FOLDER", "open_folder", "{\"path\":\"%USERPROFILE%\"}", Icons.FOLDER),
         DeckItem("Display Lock", "LOCK CURSOR TO TABLET", "display_lock", "{}", Icons.CURSOR_LOCK)

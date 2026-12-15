@@ -319,6 +319,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             "mic_mute" -> sendDeck("Mic Mute", "mic_mute", "{}")
             "display_lock" -> sendDeck("Display Lock", "display_lock", "{}")
             "audio_to_tablet" -> sendDeck("Tablet audio", "audio_to_tablet", "{}")
+            "screenshot_combined" -> sendDeck("Combined screenshot", "screenshot_combined", "{}")
             "bench_toggle" -> toggleBench()
             "disconnect" -> sendDeck("Disconnect stream", "stream_stop", "{}")
         }

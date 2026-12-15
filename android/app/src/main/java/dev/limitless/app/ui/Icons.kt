@@ -27,6 +27,7 @@ object Icons {
     const val MUTE = 18
     const val CLOSE = 19
     const val TABLET_AUDIO = 20
+    const val COMBINED_SHOT = 21
 
     private val st = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -178,6 +179,13 @@ object Icons {
                 val w2 = Path()
                 w2.moveTo(19.2f, 7.2f); w2.cubicTo(22.0f, 9.5f, 22.0f, 14.5f, 19.2f, 16.8f)
                 c.drawPath(w2, st)
+            }
+            COMBINED_SHOT -> {
+                // two displays combined into one capture
+                c.drawRoundRect(RectF(2.4f, 4.8f, 13.8f, 14.8f), 1.8f, 1.8f, st)
+                c.drawRoundRect(RectF(9.6f, 9.2f, 21.0f, 19.2f), 1.8f, 1.8f, st)
+                c.drawLine(5.2f, 17.4f, 7.6f, 17.4f, st)
+                c.drawCircle(11.7f, 11.8f, 0.9f, fl)
             }
         }
         c.restore()

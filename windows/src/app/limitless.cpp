@@ -2028,11 +2028,14 @@ static bool setPrivilege(const char* name) {
     return ok && GetLastError() == ERROR_SUCCESS;
 }
 
-static bool savePrimaryScreenshot(std::string& outPath, std::string& err) {
+static bool saveScreenshotRegion(const RECT& region, const std::string& fileTag, std::string& outPath, std::string& err) {
     static std::mutex shotMu;
     std::lock_guard<std::mutex> shotLk(shotMu);
-    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    int x = region.left, y = region.top;
+    int w = region.right - region.left, h = region.bottom - region.top;
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) { err = "invalid capture region"; return false; }
     HDC screen = GetDC(nullptr);
+    if (!screen) { err = "GetDC failed"; return false; }
     HDC mem = CreateCompatibleDC(screen);
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -2045,10 +2048,16 @@ static bool savePrimaryScreenshot(std::string& outPath, std::string& err) {
     HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!bmp || !bits) { err = "CreateDIBSection failed"; DeleteDC(mem); ReleaseDC(nullptr, screen); return false; }
     HGDIOBJ old = SelectObject(mem, bmp);
-    BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT);
+    BOOL blt = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
+    if (!blt) blt = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY);
     SelectObject(mem, old);
     DeleteDC(mem);
     ReleaseDC(nullptr, screen);
+    if (!blt) {
+        DeleteObject(bmp);
+        err = "BitBlt failed";
+        return false;
+    }
 
     PWSTR pics = nullptr;
     SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pics);
@@ -2056,17 +2065,22 @@ static bool savePrimaryScreenshot(std::string& outPath, std::string& err) {
     CoTaskMemFree(pics);
     dir += L"\\Limitless";
     CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring stem = L"Limitless";
+    if (!fileTag.empty()) {
+        std::wstring tag(fileTag.begin(), fileTag.end());
+        stem += L"_" + tag;
+    }
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wchar_t fn[96];
-    swprintf(fn, 96, L"Limitless_%04d%02d%02d_%02d%02d%02d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    std::wstring full = dir + L"\\" + fn;
+    wchar_t stamp[64];
+    swprintf(stamp, 64, L"%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::wstring full = dir + L"\\" + stem + L"_" + stamp + L".png";
     if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        swprintf(fn, 96, L"Limitless_%04d%02d%02d_%02d%02d%02d_%03d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-        full = dir + L"\\" + fn;
+        swprintf(stamp, 64, L"%04d%02d%02d_%02d%02d%02d_%03d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        full = dir + L"\\" + stem + L"_" + stamp + L".png";
         for (int n = 2; n < 1000 && GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES; n++) {
-            swprintf(fn, 96, L"Limitless_%04d%02d%02d_%02d%02d%02d_%03d_%d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, n);
-            full = dir + L"\\" + fn;
+            swprintf(stamp, 64, L"%04d%02d%02d_%02d%02d%02d_%03d_%d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, n);
+            full = dir + L"\\" + stem + L"_" + stamp + L".png";
         }
     }
 
@@ -2096,6 +2110,27 @@ static bool savePrimaryScreenshot(std::string& outPath, std::string& err) {
         err = "PNG encode failed";
     }
     return ok;
+}
+
+// Deck "Screenshot" op: capture only the Windows display currently containing the cursor
+// (Laptop/primary or Tablet/VDD, including its current orientation/rect).
+static bool saveCursorDisplayScreenshot(std::string& outPath, std::string& label, std::string& err) {
+    POINT pt{};
+    if (!GetCursorPos(&pt)) { err = "cursor position unavailable"; return false; }
+    DisplayTarget t;
+    if (!resolveDisplayAtPoint(pt, t)) { err = "no display under cursor"; return false; }
+    label = t.label.empty() ? "Display" : t.label;
+    return saveScreenshotRegion(t.rect, "", outPath, err);
+}
+
+// Island "COMBINED SHOT": capture the entire virtual desktop (all displays in their arranged layout)
+// into one PNG.
+static bool saveCombinedScreenshot(std::string& outPath, std::string& err) {
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) { err = "no displays found"; return false; }
+    RECT all{vx, vy, vx + vw, vy + vh};
+    return saveScreenshotRegion(all, "combined", outPath, err);
 }
 
 static void executeDeck(uint32_t reqId, const std::string& op, const std::string& args) {
@@ -2204,9 +2239,16 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
     } else if (op == "screenshot") {
         if (!noArgs()) msg = "screenshot blocked: invalid args";
         else {
+            std::string path, err, label;
+            ok = saveCursorDisplayScreenshot(path, label, err);
+            msg = ok ? ("saved " + label + " screenshot: " + path) : err;
+        }
+    } else if (op == "screenshot_combined") {
+        if (!noArgs()) msg = "screenshot_combined blocked: invalid args";
+        else {
             std::string path, err;
-            ok = savePrimaryScreenshot(path, err);
-            msg = ok ? ("saved " + path) : err;
+            ok = saveCombinedScreenshot(path, err);
+            msg = ok ? ("saved combined screenshot: " + path) : err;
         }
     } else if (op == "display_lock") {
         if (!noArgs()) msg = "display_lock blocked: invalid args";
