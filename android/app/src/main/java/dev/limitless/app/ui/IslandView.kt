@@ -307,7 +307,9 @@ class IslandView(context: Context) : View(context) {
         } else {
             quicks.getOrNull(h.value.toInt())?.let { listener?.onIslandQuick(it.action) }
         }
-        collapseNow()
+        // Do not force-collapse after a button press. In cursor mode the panel stays open while the
+        // cursor remains on it and collapses via the normal dismiss timer once the cursor leaves; in
+        // touch mode it stays open until the outside tap / 9 s idle auto-collapse path.
     }
 
     // ------------------------------------------------------------------ rendering

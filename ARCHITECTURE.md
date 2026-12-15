@@ -165,7 +165,10 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   stopped — swallowing clicks in rect and forwarding as Island pointer events; never steals focus; unhooks on
   collapse/dismiss/disconnect/host exit; releases held buttons. **Pointer stays visible above the expanded panel**
   (host never hides the cursor over the Island; `CursorView` is raised above `IslandView` on the tablet) and the
-  panel draws hover highlights on mode tabs / quick actions from real-time cursor coordinates. The expanded Island is
+  panel draws hover highlights on mode tabs / quick actions from real-time cursor coordinates. Pressing a mode tab or
+  quick action does **not** force-collapse the panel: while the cursor remains over the expanded Island it stays open
+  (allowing consecutive actions/mode switches); it collapses via the normal dismiss timer after the cursor leaves, via
+  an outside tap in touch mode, or after the 9 s touch idle timeout. The expanded Island is
   widened to 54% of view width to fit 8 quick actions (VOL-, VOL+, MIC MUTE, DISPLAY LOCK, TABLET AUDIO, COMBINED SHOT,
   BENCH, DISCONNECT); `COMBINED SHOT` sends `screenshot_combined {}`.
 - Pointer Bridge (video suspended): host raw-input relative motion → Android-rendered cursor → synthetic touch on native UI.
@@ -235,9 +238,9 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
 ## 13. Tablet audio route (TABLET AUDIO)
 
 - **Island action**: the expanded Island's quick-action row includes `TABLET AUDIO` (icon + active ring highlight);
-  tapping sends Deck RPC `audio_to_tablet {}` and collapses the Island. Tapping it again toggles the route off and
-  restores the previous PC output. Host sends `AudioState` (control type 12) on connect/toggle so the active state
-  highlights immediately; state clears on control disconnect.
+  tapping sends Deck RPC `audio_to_tablet {}` while the Island stays expanded as long as the cursor remains over it.
+  Tapping it again toggles the route off and restores the previous PC output. Host sends `AudioState` (control type 12)
+  on connect/toggle so the active state highlights immediately; state clears on control disconnect.
 - **Host capture (`windows/src/app/limitless.cpp`)**: a dedicated audio thread initializes WASAPI (MTA), connects
   loopback audio channel 44004 (handshake channel 4, token), gets the current default `eRender/eConsole` endpoint,
   opens `IAudioClient` in shared loopback mode (30 ms buffer, polling `IAudioCaptureClient` every 4 ms), converts the

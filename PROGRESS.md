@@ -665,3 +665,20 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Combined via Island**: hover top-center (Island opens), tap `COMBINED SHOT` -> `deck result: screenshot_combined ok=1 saved combined screenshot: ...\Limitless_combined_20261215_193437.png`, 3840x1200 (laptop + tablet arranged).
 - **Island layout**: 8 quick actions fit cleanly after widening panel to 54%; overflow over labels resolved (verified screenshot).
 - **Final state**: tablet back in Secondary Display streaming ~120 fps, 0 drops; host running rebuilt build, APK installed on `dd5697a0`.
+
+## 2026-12-15 - Session 27 (Island stays expanded after button presses while cursor remains on it)
+
+### Request
+- Pressing any button on the Limitless Island made the panel disappear immediately; it should not collapse as long as the cursor is still on the expanded Island.
+
+### Fix
+- **Android (`IslandView.kt`, `activate`)**: removed the unconditional `collapseNow()` call after mode-tab / quick-action activation. The hover path already tracks whether the cursor coordinates are inside the expanded panel (`onHostCursor` EXPANDED -> `over = zoneRect || inPanel`) and starts the normal `dismissMs` (400 ms) dismiss timer only when the cursor leaves; with no forced collapse the panel now stays open while the cursor remains on it, allowing consecutive quick actions or mode switches without reopening.
+- Collapse behavior preserved for the other paths: cursor leaving the panel (dismiss timer), tapping outside the panel in touch mode (`pointerDown` outside panel -> `collapseNow()`), 9 s touch idle auto-collapse, control disconnect, and host exit.
+- **Docs**: updated `ARCHITECTURE.md` sections 7/13, `PIPELINE.md` Phase 9, `BENCHMARKS.md`.
+
+### Verified
+- Hover-opened Island on Secondary Display, clicked `COMBINED SHOT`: RPC succeeded (`Limitless_combined_20261215_194050.png`) and screenshot right after showed Island still expanded with hover highlight on the button.
+- Clicked `DECK` tab while Island remained open: `island mode -> 2`; screenshot showed Control Deck behind the still-expanded panel with DECK selected and result strip showing the combined screenshot result.
+- Clicked `DISPLAY` tab while Island remained open: `island mode -> 0`; screenshot showed streaming Display with Island still expanded; stream resumed ~119.6 fps, 0 drops.
+- Moved cursor out of the panel to screen `2200,800`: after 0.9 s screenshot confirmed Island collapsed normally.
+- Final state: tablet in Secondary Display streaming ~120.5 fps, 0 drops; APK rebuilt and installed on `dd5697a0`, host restarted with updated APK.

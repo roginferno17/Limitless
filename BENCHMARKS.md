@@ -350,3 +350,10 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Deck `screenshot {}` with cursor on Tablet/VDD (`2880,600`)**: log `deck result: screenshot ok=1 saved Tablet screenshot: ...\Limitless_20261215_193547.png`; PNG dimensions **1920x1200** (Tablet/VDD display only), non-empty (mean 16.2, std 45.8).
 - **Island `COMBINED SHOT` (`screenshot_combined {}`)**: `deck result: screenshot_combined ok=1 saved combined screenshot: ...\Limitless_combined_20261215_193437.png`; PNG dimensions **3840x1200** (Laptop 1920x1080 + Tablet 1920x1200 arranged in virtual desktop), non-empty (mean 37.4, std 75.8).
 - **Island layout**: 8 quick actions fit cleanly in widened 54% panel (screenshot verified labels `DISPLAY LOCK`, `TABLET AUDIO`, `COMBINED SHOT`, `BENCH`, `DISCONNECT` no overlap); mode switching via Island still works and stream resumed at 120 fps, 0 drops after returning to Display.
+
+### Session 27 Island stay-open-on-button-press verification (2026-12-15)
+- **Quick action without collapse**: hover-opened Island on Secondary Display -> clicked `COMBINED SHOT` -> RPC completed (`saved combined screenshot ...Limitless_combined_20261215_194050.png`) and tablet screenshot immediately after showed the Island still expanded with cursor over the button (no collapse).
+- **Mode tab without collapse**: while Island open clicked `DECK` tab -> Android log `island mode -> 2`; screenshot showed Control Deck dashboard behind the still-expanded Island with `03 DECK` selected and result strip displaying the saved combined screenshot.
+- **Second mode tab without reopening**: clicked `DISPLAY` tab -> `island mode -> 0`; screenshot showed streaming Display with Island still expanded; host stream resumed ~119.6 fps, 0 drops.
+- **Collapse on cursor leave**: moved cursor outside panel to screen `2200,800`; after 0.9 s screenshot showed Island fully collapsed (panel gone) and desktop/stream visible.
+- **Final state**: Secondary Display streaming ~120.5 fps, 0 drops; host running, updated APK installed on `dd5697a0`.
