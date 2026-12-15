@@ -33,7 +33,8 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
 8. **Approvals**: installing the VDD driver, APK, optional telemetry helper/OBS integration are user-approved
    (see AGENTS.md). Any additional permanent change requires fresh approval.
 9. **Failsafes**: Display Lock clip is released on unlock hotkey, host app exit, or if the locked display is removed
-   (persists across stream/mode/disconnect by design); mouse hooks are released on island collapse/mode change/disconnect;
+   (persists across stream/mode/disconnect by design); mouse hooks are released on island collapse/disconnect/host exit
+   (the Island works in every mode, including native modes with the video stream stopped);
    injected buttons are released when capture ends or a held button is detected.
 10. **Least privilege**: normal operation without admin. Admin is requested only for the one-time VDD
     install/uninstall and optional ASUS ACPI / PresentMon helper features (clearly signaled).

@@ -1865,7 +1865,9 @@ static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
 }
 static void updateIslandHookOnUi() {
-    bool want = g_app.streaming.load() && g_app.mode.load() == 0 && g_app.islandExpanded.load();
+    // Island is available in every tablet mode (video may be stopped in native modes), so keep the
+    // click-swallow hook installed whenever a session is connected and the Island panel is expanded.
+    bool want = g_app.connected.load() && g_app.islandExpanded.load();
     if (want && !g_mouseHook) {
         g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, g_inst, 0);
     } else if (!want && g_mouseHook) {

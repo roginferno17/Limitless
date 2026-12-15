@@ -73,7 +73,7 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 | 3 | `Cursor` | `i16 x; i16 y; u8 visible; u8 shape; u16 reserved` |
 | 4 | `Touch` | `u8 action; u8 pointerId; u8 tool; u8 buttons; i16 x; i16 y; u16 pressure; i16 tiltX; i16 tiltY; u32 reserved` |
 | 5 | `Key` | `u16 vk; u8 down; u8 modifiers` |
-| 6 | `IslandConfig` | 16 bytes sent: `u16 zoneXCenterPermille; u16 zoneWidthPermille; u16 zoneHeightPx; u16 hoverMs; u16 dismissMs; u16 animMs; u32 reserved`. Device currently applies hover/dismiss/anim only (zone rect is fixed 34% x 150 px). |
+| 6 | `IslandConfig` | 16 bytes sent: `u16 zoneXCenterPermille; u16 zoneWidthPermille; u16 zoneHeightPx; u16 hoverMs; u16 dismissMs; u16 animMs; u32 reserved`. Device applies all six values (zone center/width in permille of view width, zone height in stream-height px, hover/dismiss/anim in ms). |
 | 7 | `IslandSuppress` | `u8 suppress` |
 | 8 | `DeckResult` | `u32 reqId; u8 ok; u8 reserved; u16 msgLen; char msg[]` |
 | 9 | `Hotkey` | `u16 id; u16 mods` |
@@ -81,6 +81,8 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 | 11 | `RequestStats` | empty |
 | 12 | `AudioState` | 1 byte: `u8 active` (1 = PC system audio is being routed to tablet speakers). Sent on control connect and whenever `audio_to_tablet` toggles. |
 | 12+ | reserved | input/cursor/deck details finalized in Phases 5-9 |
+
+Host -> device `Touch` (type 4) carries host-forwarded Island pointer events (`action` 0=down, 2=up, coordinates in stream space) while the Island is expanded; the host installs its `WH_MOUSE_LL` click-swallow hook for the expanded Island in every mode, including native modes where the video stream is stopped.
 
 ### Device -> host
 | type | name | payload |

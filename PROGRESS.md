@@ -584,3 +584,19 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 ### Verified
 - **Detection**: foreground test window on VDD (`\\.\DISPLAY9`) called `ShowCursor(FALSE)` loop + `SetCursor(NULL)` + `ClipCursor`, matching GLFW's disabled-cursor mode used by Minecraft. External `GetCursorInfo` returned `flags=0 h=0` while hidden and `flags=1 h=65539` after restore. Host logged hidden/visible transitions accordingly (9 s hidden interval persisted until test restore).
 - **Tablet rendering**: tablet screenshot during hidden state showed the full-screen test window with **no** cursor arrow overlay; after restore the overlay arrow rendered normally on the desktop. Stream metrics during test: ~119.7-120 fps, 0 drops.
+
+## 2026-12-15 - Session 23 (Limitless Island available with cursor in every mode, including Six Eyes)
+
+### Request
+- Limitless Island should be viewable by moving the cursor up to the top activation zone in any tablet mode, including Six Eyes (not only Secondary Display).
+
+### Fix
+- **Android (`MainActivity.kt`)**: removed the `AppState.mode == Proto.MODE_SECONDARY` gate in `applyCursor`; host cursor coordinates now feed `island.onHostCursor(vx, vy, visible)` in every mode, so hover-arming/expansion, panel hover highlights and auto-collapse work over Secondary Display, Six Eyes, Control Deck and Hybrid dashboards too.
+- **Host (`windows/src/app/limitless.cpp`, `updateIslandHookOnUi`)**: the `WH_MOUSE_LL` Island click-swallow/forward hook was gated to `streaming && mode == 0 && islandExpanded`; now it installs whenever `connected && islandExpanded`, so mouse clicks on the expanded panel are swallowed from the desktop and forwarded to Android as Island pointer events in native modes as well (video stream is stopped there). Hook still uninstalls on collapse/disconnect/host exit and stays scoped to the Island rect.
+- **Docs**: updated `ARCHITECTURE.md` section 7, `SECURITY.md`, `protocol/protocol.md` (`Touch` Island-forwarding note + `IslandConfig` applies all values), `PIPELINE.md` Phase 9, `BENCHMARKS.md`.
+
+### Verified
+- **Secondary -> Six Eyes**: cursor moved to top-center Island zone (host screen 2880,30 on DISPLAY9) expanded Island after 250 ms; host-forwarded click on `SIX EYES` tab produced Android log `island mode -> 1`, stream stopped, Six Eyes dashboard displayed.
+- **Six Eyes hover + click**: cursor to top-center zone over Six Eyes expanded Island panel over the native dashboard (screenshot showed `LINKED 100% CHG`, SIX EYES selected, pointer visible above panel); click on `DISPLAY` tab logged `island mode -> 0`, stream restarted first frame +732 ms, steady ~120 fps, 0 drops, skip 0.
+- **Deck & Hybrid**: same hover-open + click flow logged `island mode -> 2`, `-> 0`, `-> 3`, `-> 0`; stream resumed ~119.8-120.0 sent fps, `devFps` 120.0, drops 0, skip 0. A test-harness `ClipCursor` temporarily held the pointer against unrelated physical mouse movement during automated steps and was released after each step.
+- **Final state**: tablet in Secondary Display landscape streaming ~120 fps, 0 drops; host running updated build.

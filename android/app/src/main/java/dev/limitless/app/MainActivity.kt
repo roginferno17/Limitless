@@ -246,8 +246,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val vx = x * vw / sw
         val vy = y * vh / sh
         cursorView.updateCursor(vx, vy, visible)
-        // Island hover/pointer handling belongs to Secondary Display only.
-        if (AppState.mode == Proto.MODE_SECONDARY) island.onHostCursor(vx, vy, visible)
+        // Island hover/pointer handling works in every mode (Secondary Display, Six Eyes, Deck, Hybrid).
+        island.onHostCursor(vx, vy, visible)
     }
 
     override fun onHostTouch(action: Int, x: Int, y: Int) {

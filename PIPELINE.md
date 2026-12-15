@@ -64,6 +64,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 
 ## Phase 9 — Limitless Island `[~]`
 - [x] Invisible overlay; cursor-hover activation zone (250 ms) + touch tap activation; glass pill morph animation; 4 mode tabs + 5 quick actions; status line; reports bounds; host `WH_MOUSE_LL` click suppression + forwarded clicks; auto-collapse after cursor leaves / 9 s touch idle
+- [x] Island available in every mode (session 23): cursor hover to top-center zone + host click interception/forwarding works over Secondary Display, Six Eyes, Control Deck and Hybrid (`MainActivity` feeds host cursor to `IslandView` in all modes; host hook installed whenever connected + expanded, including native modes with video stopped); verified hover-open and mode-tab clicks from Six Eyes/Deck/Hybrid -> Display (2026-12-15)
 - [ ] Pin, hotkey activation, configurable zone geometry UI, accidental-activation protection during games, full hotkey set
 
 ## Phase 10 — Full optimization `[~]`
