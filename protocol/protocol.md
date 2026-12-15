@@ -43,6 +43,7 @@ offset size field
 Rules:
 - A CONFIG packet is sent before the first keyframe and before every keyframe (the host caches VPS/SPS/PPS from the encoder's `repeatSPSPPS` output and re-sends them). The device queues it as a `BUFFER_FLAG_CODEC_CONFIG` input buffer.
 - Keyframe packets contain an IDR/CRA. While the device is waiting for its first keyframe after init/recovery it discards non-key frames (counted in `dropped`) until a keyframe arrives.
+- Encoded picture dimensions are dynamic: 1920x1200 in landscape and 1200x1920 in portrait (10:16 either way). On tablet orientation change the host reconnects the video socket with a new session/config/keyframe at the new dimensions; the device's `width`/`height` header fields match the new stream.
 - The device reader thread applies **blocking backpressure** when its pending queue is full (cap 3): the TCP window closes and the host's send blocks. The host must never send a P-frame that depends on a frame skipped on the device.
 - Static desktop: the host keeps the 120 Hz frame cadence (re-encoding the most recent captured frame if the desktop does not change) so the tablet never idles at a lower rate.
 - Device -> host feedback (`VStats`, `RequestIdr`) travels on the control channel, never on the video socket.
@@ -64,7 +65,7 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 | 7 | `IslandSuppress` | `u8 suppress` |
 | 8 | `DeckResult` | `u32 reqId; u8 ok; u8 reserved; u16 msgLen; char msg[]` |
 | 9 | `Hotkey` | `u16 id; u16 mods` |
-| 10 | `DisplayInfo` | 12 bytes: `u16 width; u16 height; u16 refreshHz (60/120); u16 reserved; u32 flags` — sent on control connect and whenever Adaptive Power Sync changes the target frame rate (device applies `Surface.setFrameRate` + tablet panel mode) |
+| 10 | `DisplayInfo` | 12 bytes: `u16 width; u16 height; u16 refreshHz (60/120); u16 reserved; u32 flags` — sent on control connect, on orientation switch (width/height change between 1920x1200 and 1200x1920) and whenever Adaptive Power Sync changes the target frame rate; device updates stream mapping + SurfaceTexture buffer size and applies the tablet panel refresh |
 | 11 | `RequestStats` | empty |
 | 12+ | reserved | input/cursor/deck details finalized in Phases 5-9 |
 
@@ -79,6 +80,7 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 | 106 | `DeckExec` | `u32 reqId; u16 opLen; u16 argLen; char op[]; char argsJson[]` |
 | 107 | `ModeChanged` | `u8 mode; u8 ok; u16 reserved` |
 | 108 | `Ack` | `u16 ackedType; u16 status` |
+| 109 | `Orientation` | 8 bytes: `u16 width; u16 height; u16 rotation (Surface ROTATION_0/90/180/270); u16 reserved`. Sent on control connect and whenever the tablet display orientation changes (width < height = portrait). Host rotates the VDD output between landscape 1920x1200 and portrait 1200x1920 at the current refresh, updates stream dimensions/geometry and reconnects video if streaming. |
 
 Counters are cumulative per video session; the device resets them when a new video connection starts.
 

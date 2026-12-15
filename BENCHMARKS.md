@@ -280,3 +280,20 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 
 - **Limitation**: elevated windows (e.g., Task Manager) cannot be repositioned by the non-elevated host under Windows UIPI; they remain OS-placed and the failure is logged. Normal user apps (Notepad, Calculator/UWP, File Explorer, browsers, games) route correctly.
 - **Streaming**: unaffected; 119.8-120.2 fps sent, tablet devFps 120.0, E2E 46-48 ms, drops 0, credit skips 0 while placement thread runs.
+
+
+### Session 18 portrait/landscape orientation sync verification (2026-12-15)
+- **Environment**: Windows 11, primary `\\.\DISPLAY1` 1920x1080@144 at (0,0), signed VDD `\\.\DISPLAY9` 1920x1200@120 at (1920,0) rotated to 1200x1920@120 portrait; tablet 2560x1600@120 (`wm user-rotation lock 0` portrait / `lock 1` landscape).
+
+| Check | Result |
+|---|---|
+| VDD rotation path | `ChangeDisplaySettingsExA` with `DM_DISPLAYORIENTATION` + swapped `dmPelsWidth/Height` + position -> `rc=0`; monitor switches `1920x1200` <-> `1200x1920` at `(1920,0)`, orientation 0 <-> 1; rotated mode list exposes `1200x1920@120/60`, `1600x2560@120/60`, `1000x1600@120/60`. No VDD XML edit/driver restart needed. |
+| Portrait DXGI duplication | `DXGI_OUTPUT_DESC.Rotation = DXGI_MODE_ROTATION_ROTATE90(2)` with logical `1200x1920`, but `AcquireNextFrame` texture is raw `1920x1200`; `ID3D11VideoContext1::VideoProcessorSetStreamRotation(..., ROTATION_90)` rotates into NV12 `1200x1920` (first attempt produced black stream because ring/duplicate size mismatch; fixed with source-sized ring + VP rotation). CPU fallback `rotateBgraCpu` verified upright. |
+| Landscape baseline | capture `1920x1200 rotation=1`, host 120.0 fps, tablet 119.7-120.2 fps, E2E 44-47 ms, drops 0, skip 0. |
+| Portrait streaming | capture `1200x1920 rotation=2`, decoder `OMX.qcom.video.decoder.hevc 1200x1920`, host ~120.0 fps, tablet 119.9-120.3 fps, E2E 47-52 ms, drops 0, skip 0, 16-19 Mbps; tablet HUD `119.9 FPS / 51.4 ms / 0 DROP`. |
+| Touch mapping portrait | tablet tap (1200,2000) -> stream (900,1500) -> host screen (2820,1500); cursor at `2820,1500` (exact). |
+| Switch transitions | Portrait->landscape and landscape->portrait each stop worker, VDD change `rc=0`, reconnect and first frame in ~200-310 ms (`display orientation: restarted video stream=true`), steady 120 fps / 0 skips after; one transitional stats window during switch shows ~9-11 credit skips (<24/3s adaptive threshold; target stayed 40). |
+| Native mode rotation | Deck mode: landscape switch logged `wasStreaming=0`, VDD rotated, no stream started; returning Secondary started `1920x1200 rotation=1`, first frame +288 ms, 120 fps, drops 0. |
+| Power Sync in portrait | 60 FPS: `VDD 1200x1920 -> 60Hz rc=0`, stream 60.0 fps, devFps 59.8-60.3, E2E 26 ms, drops 0. AUTO/120: `VDD 1200x1920 -> 120Hz rc=0`, stream 120.0 fps, E2E 36-37 ms, drops 0. Orientation stays portrait through both. |
+| Startup reconciliation | VDD left portrait from prior run: host launched, tablet reported landscape -> switched VDD to landscape `rc=0`, streamed ~120 fps 0 drops. |
+| CPU fallback (`LIMITLESS_GPU=0`) | Upright portrait output via `rotateBgraCpu` + `convertBgraToNv12`; software rate ~87 fps (expected explicit fallback, logged `CPU staging path active`). |

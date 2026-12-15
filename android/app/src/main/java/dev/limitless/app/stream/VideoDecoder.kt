@@ -102,8 +102,10 @@ class VideoDecoder(
             try {
                 val w = format.getInteger(MediaFormat.KEY_WIDTH)
                 val h = format.getInteger(MediaFormat.KEY_HEIGHT)
-                if (stats.width == 0) stats.width = w
-                if (stats.height == 0) stats.height = h
+                if (w > 0 && h > 0) {
+                    stats.width = w
+                    stats.height = h
+                }
             } catch (_: Throwable) {
             }
         }

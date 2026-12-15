@@ -32,6 +32,12 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         renderMode = RENDERMODE_CONTINUOUSLY
     }
 
+    /** Updates the SurfaceTexture buffer size when the host switches stream orientation. */
+    fun setVideoSize(w: Int, h: Int) {
+        if (w < 100 || h < 100) return
+        queueEvent { renderer.setBufferSize(w, h) }
+    }
+
     private inner class VideoRenderer : Renderer {
         private var textureId = 0
         private var surfaceTexture: SurfaceTexture? = null
@@ -42,9 +48,20 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         private var uSTMatrix = 0
         private var uTexture = 0
         private val stMatrix = FloatArray(16)
-        private var bufferWidth = 1920
-        private var bufferHeight = 1200
+        private var bufferWidth = AppState.streamWidth.coerceAtLeast(100)
+        private var bufferHeight = AppState.streamHeight.coerceAtLeast(100)
         private var hasFrame = false
+
+        fun setBufferSize(w: Int, h: Int) {
+            if (w < 100 || h < 100) return
+            if (bufferWidth == w && bufferHeight == h) return
+            bufferWidth = w
+            bufferHeight = h
+            try {
+                surfaceTexture?.setDefaultBufferSize(w, h)
+            } catch (_: Throwable) {
+            }
+        }
 
         private val quad: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
             .order(ByteOrder.nativeOrder())
@@ -64,6 +81,8 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
             } catch (_: Throwable) {
             }
+            bufferWidth = AppState.streamWidth.coerceAtLeast(100)
+            bufferHeight = AppState.streamHeight.coerceAtLeast(100)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             textureId = createExternalTexture()
             val st = SurfaceTexture(textureId)
@@ -84,6 +103,16 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
 
         override fun onDrawFrame(gl: GL10?) {
             val st = surfaceTexture ?: return
+            val wantW = AppState.streamWidth
+            val wantH = AppState.streamHeight
+            if (wantW > 100 && wantH > 100 && (wantW != bufferWidth || wantH != bufferHeight)) {
+                bufferWidth = wantW
+                bufferHeight = wantH
+                try {
+                    st.setDefaultBufferSize(wantW, wantH)
+                } catch (_: Throwable) {
+                }
+            }
             try {
                 st.updateTexImage()
                 st.getTransformMatrix(stMatrix)

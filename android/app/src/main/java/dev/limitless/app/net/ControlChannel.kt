@@ -368,6 +368,17 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         d.putShort(0)
         d.putInt(0)
         send(Proto.T_DISPLAY_INFO, d.array())
+        sendOrientation(AppState.orientationWidth, AppState.orientationHeight, AppState.orientationRotation)
+    }
+
+    fun sendOrientation(width: Int, height: Int, rotation: Int) {
+        if (width <= 0 || height <= 0) return
+        val bb = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putShort(width.toShort())
+        bb.putShort(height.toShort())
+        bb.putShort(rotation.toShort())
+        bb.putShort(0)
+        send(Proto.T_ORIENTATION, bb.array())
     }
 
     fun send(type: Int, payload: ByteArray) {

@@ -16,7 +16,7 @@ Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `
 
 ## Status
 
-Feature MVP is live on a genuine extended display: the signed Virtual Display Driver is installed (1920×1200@120 extended to the right of the laptop panel), `Limitless.exe` captures the VDD output natively without letterbox (~119–120 fps presented, 0 drops), with Six Eyes telemetry, Control Deck RPCs, Hybrid mode, Limitless Island, live dual-screen benchmark board, native cursor overlay, and per-display app placement (apps launched from either screen open on that screen). See `PIPELINE.md` / `PROGRESS.md`.
+Feature MVP is live on a genuine extended display: the signed Virtual Display Driver is installed (1920×1200@120 extended to the right of the laptop panel), `Limitless.exe` captures the VDD output natively without letterbox (~119–120 fps presented, 0 drops), with Six Eyes telemetry, Control Deck RPCs, Hybrid mode, Limitless Island, live dual-screen benchmark board, native cursor overlay, per-display app placement (apps launched from either screen open on that screen), and tablet orientation sync (rotating the tablet portrait/landscape rotates the extended VDD display to match, 1920x1200 <-> 1200x1920@120). See `PIPELINE.md` / `PROGRESS.md`.
 
 ## Quick build
 

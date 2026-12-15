@@ -9,6 +9,7 @@
 #include <windowsx.h>
 #include <knownfolders.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -66,7 +67,7 @@ using Microsoft::WRL::ComPtr;
 // ============================================================================ globals
 static const char* kSerial = "dd5697a0";
 static const int kPortVideo = 44001, kPortControl = 44002, kPortTelemetry = 44003;
-static const int kStreamW = 1920, kStreamH = 1200, kStreamFps = 120;
+static const int kStreamFps = 120;
 static HWND g_hwnd = nullptr;
 static HINSTANCE g_inst = nullptr;
 static std::mutex g_dispMu;
@@ -130,7 +131,10 @@ static std::thread g_ctrlThread, g_telThread, g_streamThread;
 struct Geometry {
     std::atomic<int> capW{1920}, capH{1080}, activeH{1080}, barTop{60};
     std::atomic<int> capL{0}, capT{0}, capR{1920}, capB{1080};
+    std::atomic<int> streamW{1920}, streamH{1200};
 } g_geo;
+static std::atomic<bool> g_tabletPortrait{false};
+static std::atomic<bool> g_orientDirty{false};
 
 static uint64_t nowUs() {
     using namespace std::chrono;
@@ -292,8 +296,11 @@ static void detectVddDisplay() {
 
 static void sendDisplayInfo() {
     uint8_t p[12] = {};
-    putU16(p + 0, (uint16_t)kStreamW);
-    putU16(p + 2, (uint16_t)kStreamH);
+    int sw = g_geo.streamW.load(), sh = g_geo.streamH.load();
+    if (sw <= 0) sw = 1920;
+    if (sh <= 0) sh = 1200;
+    putU16(p + 0, (uint16_t)sw);
+    putU16(p + 2, (uint16_t)sh);
     putU16(p + 4, (uint16_t)g_app.targetFps.load());
     putU16(p + 6, 0);
     putU32(p + 8, 0);
@@ -318,7 +325,8 @@ static bool vddSetRefresh(int hz) {
         DEVMODEA d{};
         d.dmSize = sizeof(d);
         if (!EnumDisplaySettingsA(dev.c_str(), i, &d)) break;
-        if (d.dmPelsWidth == cur.dmPelsWidth && d.dmPelsHeight == cur.dmPelsHeight && d.dmDisplayFrequency == (DWORD)hz && d.dmBitsPerPel == cur.dmBitsPerPel) {
+        if (d.dmPelsWidth == cur.dmPelsWidth && d.dmPelsHeight == cur.dmPelsHeight && d.dmDisplayFrequency == (DWORD)hz &&
+            d.dmBitsPerPel == cur.dmBitsPerPel && d.dmDisplayOrientation == cur.dmDisplayOrientation) {
             target = d;
             found = true;
             break;
@@ -329,7 +337,8 @@ static bool vddSetRefresh(int hz) {
         return false;
     }
     target.dmPosition = cur.dmPosition;
-    target.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    target.dmDisplayOrientation = cur.dmDisplayOrientation;
+    target.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
     LONG rc = ChangeDisplaySettingsExA(dev.c_str(), &target, nullptr, CDS_UPDATEREGISTRY, nullptr);
     llog("power: VDD " + dev + " " + std::to_string(cur.dmPelsWidth) + "x" + std::to_string(cur.dmPelsHeight) + " -> " + std::to_string(hz) + "Hz rc=" + std::to_string((int)rc));
     return rc == DISP_CHANGE_SUCCESSFUL;
@@ -626,6 +635,88 @@ static bool resolveTabletDisplay(DisplayTarget& out) {
         return true;
     }
     return false;
+}
+
+static bool vddCurrentPortrait() {
+    std::string dev;
+    {
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        dev = g_vddDisplay;
+    }
+    if (dev.empty()) {
+        detectVddDisplay();
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        dev = g_vddDisplay;
+    }
+    if (dev.empty()) return false;
+    DEVMODEA dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) return false;
+    return dm.dmDisplayOrientation == DMDO_90 || dm.dmDisplayOrientation == DMDO_270 || dm.dmPelsWidth < dm.dmPelsHeight;
+}
+
+// Rotates the VDD output between landscape and portrait (swapping logical width/height) at the
+// current refresh rate. Uses the Windows display-orientation path validated on the signed VDD.
+static bool vddSetOrientation(bool portrait, bool& changed) {
+    changed = false;
+    std::lock_guard<std::mutex> changeLk(g_dispChangeMu);
+    std::string dev;
+    {
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        dev = g_vddDisplay;
+    }
+    if (dev.empty()) {
+        detectVddDisplay();
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        dev = g_vddDisplay;
+    }
+    if (dev.empty()) return false;
+    DEVMODEA cur{};
+    cur.dmSize = sizeof(cur);
+    if (!EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &cur)) return false;
+    bool curPortrait = cur.dmDisplayOrientation == DMDO_90 || cur.dmDisplayOrientation == DMDO_270 || cur.dmPelsWidth < cur.dmPelsHeight;
+    if (curPortrait == portrait) return true;
+    int baseW = curPortrait ? (int)cur.dmPelsHeight : (int)cur.dmPelsWidth;
+    int baseH = curPortrait ? (int)cur.dmPelsWidth : (int)cur.dmPelsHeight;
+    if (baseW < baseH) std::swap(baseW, baseH);
+    int newW = portrait ? baseH : baseW;
+    int newH = portrait ? baseW : baseH;
+    DEVMODEA target = cur;
+    target.dmPelsWidth = (DWORD)newW;
+    target.dmPelsHeight = (DWORD)newH;
+    target.dmDisplayOrientation = portrait ? DMDO_90 : DMDO_DEFAULT;
+    target.dmFields = cur.dmFields | DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
+    LONG rc = ChangeDisplaySettingsExA(dev.c_str(), &target, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    llog("display orientation: VDD " + dev + " " + std::to_string(cur.dmPelsWidth) + "x" + std::to_string(cur.dmPelsHeight) +
+         " -> " + (portrait ? "portrait " : "landscape ") + std::to_string(newW) + "x" + std::to_string(newH) + " rc=" + std::to_string((int)rc));
+    if (rc != DISP_CHANGE_SUCCESSFUL) return false;
+    changed = true;
+    return true;
+}
+
+// Keep stream/geometry dimensions in sync with the current VDD orientation (landscape 1920x1200,
+// portrait 1200x1920). Capture rect is refreshed immediately so cursor/touch mapping stays correct
+// during the short stream reconnect.
+static void syncGeometryFromVdd() {
+    bool portrait = vddCurrentPortrait();
+    int sw = portrait ? 1200 : 1920;
+    int sh = portrait ? 1920 : 1200;
+    g_geo.streamW.store(sw);
+    g_geo.streamH.store(sh);
+    DisplayTarget t;
+    if (!resolveTabletDisplay(t)) return;
+    int cw = t.rect.right - t.rect.left, ch = t.rect.bottom - t.rect.top;
+    if (cw <= 0 || ch <= 0) return;
+    g_geo.capL.store(t.rect.left);
+    g_geo.capT.store(t.rect.top);
+    g_geo.capR.store(t.rect.right);
+    g_geo.capB.store(t.rect.bottom);
+    g_geo.capW.store(cw);
+    g_geo.capH.store(ch);
+    int activeH = (int)((float)sw * ch / cw + 0.5f);
+    if (activeH > sh) activeH = sh;
+    g_geo.activeH.store(activeH);
+    g_geo.barTop.store((sh - activeH) / 2);
 }
 
 static bool displayLockActive() {
@@ -1304,18 +1395,24 @@ static bool ensureForwards() {
 static void screenToStream(int sx, int sy, int& ox, int& oy) {
     int capW = g_geo.capW.load(), capH = g_geo.capH.load();
     int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
+    int streamW = g_geo.streamW.load(), streamH = g_geo.streamH.load();
+    if (streamW <= 0) streamW = 1920;
+    if (streamH <= 0) streamH = 1200;
     int lx = sx - g_geo.capL.load();
     int ly = sy - g_geo.capT.load();
-    ox = lx * kStreamW / (capW > 0 ? capW : 1);
+    ox = lx * streamW / (capW > 0 ? capW : 1);
     int ay = (ly * activeH / (capH > 0 ? capH : 1));
     oy = barTop + ay;
 }
 static bool streamToScreen(int x, int y, int& sx, int& sy) {
     int capW = g_geo.capW.load(), capH = g_geo.capH.load();
     int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
+    int streamW = g_geo.streamW.load(), streamH = g_geo.streamH.load();
+    if (streamW <= 0) streamW = 1920;
+    if (streamH <= 0) streamH = 1200;
     int ay = y - barTop;
     if (ay < 0 || ay >= activeH) return false;
-    int lx = x * capW / kStreamW;
+    int lx = x * capW / streamW;
     int ly = ay * capH / activeH;
     sx = lx + g_geo.capL.load();
     sy = ly + g_geo.capT.load();
@@ -1785,6 +1882,16 @@ static void controlReaderThread() {
                 std::string args((const char*)payload.data() + 8 + opLen, argLen);
                 std::thread([reqId, op, args]() { executeDeck(reqId, op, args); }).detach();
             }
+        } else if (type == 109 && len >= 4) {
+            int ow = getU16(payload.data());
+            int oh = getU16(payload.data() + 2);
+            int rot = len >= 6 ? getU16(payload.data() + 4) : 0;
+            bool portrait = (ow > 0 && oh > 0) ? (ow < oh) : (rot == 1 || rot == 3);
+            g_tabletPortrait.store(portrait);
+            g_orientDirty.store(true);
+            llog("tablet orientation: " + std::to_string(ow) + "x" + std::to_string(oh) + " rotation=" + std::to_string(rot) +
+                 " -> " + (portrait ? "portrait" : "landscape"));
+            PostMessageW(g_hwnd, WM_APP + 23, 0, 0);
         } else if (type == 4 && len >= 8) {
             int action = payload[0];
             int x = (int16_t)getU16(payload.data() + 4);
@@ -1813,7 +1920,10 @@ struct Capture {
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGIOutputDuplication> dupl;
     ComPtr<ID3D11Texture2D> staging;
-    int w = 0, h = 0;
+    int w = 0, h = 0; // logical desktop size (monitor rect)
+    int srcW = 0, srcH = 0; // raw duplicated surface size (unrotated physical mode)
+    int rotDeg = 0; // clockwise rotation needed from duplicated surface to logical desktop
+    int streamW = 1920, streamH = 1200;
     RECT rect{};
     const uint8_t* mapped = nullptr;
     int mappedPitch = 0;
@@ -1926,6 +2036,20 @@ struct Capture {
         rect = c.od.DesktopCoordinates;
         w = c.od.DesktopCoordinates.right - c.od.DesktopCoordinates.left;
         h = c.od.DesktopCoordinates.bottom - c.od.DesktopCoordinates.top;
+        srcW = w;
+        srcH = h;
+        rotDeg = 0;
+        if (c.od.Rotation == DXGI_MODE_ROTATION_ROTATE90) {
+            rotDeg = 90;
+            srcW = h;
+            srcH = w;
+        } else if (c.od.Rotation == DXGI_MODE_ROTATION_ROTATE270) {
+            rotDeg = 270;
+            srcW = h;
+            srcH = w;
+        } else if (c.od.Rotation == DXGI_MODE_ROTATION_ROTATE180) {
+            rotDeg = 180;
+        }
         D3D_FEATURE_LEVEL fl;
         HRESULT hr = D3D11CreateDevice(c.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
         if (FAILED(hr)) { llog("capture: D3D11CreateDevice failed " + std::to_string((int)hr)); return false; }
@@ -1933,7 +2057,8 @@ struct Capture {
         if (FAILED(c.output.As(&output1))) { llog("capture: IDXGIOutput1 QI failed"); return false; }
         hr = output1->DuplicateOutput(dev.Get(), &dupl);
         if (FAILED(hr)) { llog("capture: DuplicateOutput failed " + std::to_string((int)hr) + " on " + c.devName); return false; }
-        llog("capture: selected " + c.devName + " " + std::to_string(w) + "x" + std::to_string(h) + (c.primary ? " primary" : " secondary") + (c.vdd ? " vdd" : "") + " adapter=" + c.adapterName);
+        llog("capture: selected " + c.devName + " " + std::to_string(w) + "x" + std::to_string(h) + (c.primary ? " primary" : " secondary") + (c.vdd ? " vdd" : "") +
+             " rotation=" + std::to_string((int)c.od.Rotation) + " adapter=" + c.adapterName);
         if (c.vdd && !c.primary) {
             if (c.devName != vddName) {
                 std::lock_guard<std::mutex> lk(g_dispMu);
@@ -1950,16 +2075,29 @@ struct Capture {
             wchar_t gb[8];
             if (GetEnvironmentVariableW(L"LIMITLESS_GPU", gb, 8) > 0 && gb[0] == L'0') allowGpu = false;
         }
-        if (allowGpu && w == kStreamW && h == kStreamH && SUCCEEDED(dev.As(&vdev)) && SUCCEEDED(ctx.As(&vctx))) {
+        if (allowGpu && w == streamW && h == streamH && SUCCEEDED(dev.As(&vdev)) && SUCCEEDED(ctx.As(&vctx))) {
             D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
             cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-            cd.InputWidth = (UINT)w;
-            cd.InputHeight = (UINT)h;
-            cd.OutputWidth = (UINT)kStreamW;
-            cd.OutputHeight = (UINT)kStreamH;
+            cd.InputWidth = (UINT)srcW;
+            cd.InputHeight = (UINT)srcH;
+            cd.OutputWidth = (UINT)streamW;
+            cd.OutputHeight = (UINT)streamH;
             cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
             HRESULT hr1 = vdev->CreateVideoProcessorEnumerator(&cd, &vpenum);
             if (SUCCEEDED(hr1)) hr1 = vdev->CreateVideoProcessor(vpenum.Get(), 0, &vproc);
+            if (SUCCEEDED(hr1) && rotDeg != 0) {
+                ComPtr<ID3D11VideoContext1> vctx1;
+                if (SUCCEEDED(vctx.As(&vctx1))) {
+                    D3D11_VIDEO_PROCESSOR_ROTATION vpr = D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY;
+                    if (rotDeg == 90) vpr = D3D11_VIDEO_PROCESSOR_ROTATION_90;
+                    else if (rotDeg == 180) vpr = D3D11_VIDEO_PROCESSOR_ROTATION_180;
+                    else if (rotDeg == 270) vpr = D3D11_VIDEO_PROCESSOR_ROTATION_270;
+                    vctx1->VideoProcessorSetStreamRotation(vproc.Get(), 0, TRUE, vpr);
+                } else {
+                    llog("capture: ID3D11VideoContext1 unavailable; cannot rotate " + std::to_string(rotDeg) + "deg on GPU");
+                    hr1 = E_FAIL;
+                }
+            }
             if (SUCCEEDED(hr1)) {
                 D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
                 inCs.Usage = 0;       // playback
@@ -1972,8 +2110,8 @@ struct Capture {
                 outCs.Nominal_Range = 1;  // 16-235 studio range
                 vctx->VideoProcessorSetOutputColorSpace(vproc.Get(), &outCs);
                 D3D11_TEXTURE2D_DESC td{};
-                td.Width = kStreamW;
-                td.Height = kStreamH;
+                td.Width = (UINT)streamW;
+                td.Height = (UINT)streamH;
                 td.MipLevels = 1;
                 td.ArraySize = 1;
                 td.Format = DXGI_FORMAT_NV12;
@@ -1994,8 +2132,8 @@ struct Capture {
                     ivd.Texture2D.ArraySlice = 0;
                     for (int i = 0; i < kCapRing && ringOk; i++) {
                         D3D11_TEXTURE2D_DESC rd{};
-                        rd.Width = (UINT)kStreamW;
-                        rd.Height = (UINT)kStreamH;
+                        rd.Width = (UINT)srcW;
+                        rd.Height = (UINT)srcH;
                         rd.MipLevels = 1;
                         rd.ArraySize = 1;
                         rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -2031,8 +2169,8 @@ struct Capture {
         if (!gpuPath) {
             nv12Tex.Reset(); vpOut.Reset(); vproc.Reset(); vpenum.Reset(); vctx.Reset(); vdev.Reset();
             D3D11_TEXTURE2D_DESC sd{};
-            sd.Width = w;
-            sd.Height = h;
+            sd.Width = srcW;
+            sd.Height = srcH;
             sd.MipLevels = 1;
             sd.ArraySize = 1;
             sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -2149,6 +2287,22 @@ struct Capture {
 
 // NV12 conversion lives in nv12conv.cpp (AVX2 fast path, compiled with /arch:AVX2).
 void convertBgraToNv12(const uint8_t* bgra, int srcPitch, int sw, int sh, uint8_t* nv12, int dw, int dh, int activeH, int barTop);
+
+// CPU-path helper for rotated outputs: rotate BGRA bytes clockwise by rotDeg (90/180/270).
+static void rotateBgraCpu(const uint8_t* src, int pitch, int sw, int sh, uint8_t* dst, int rotDeg) {
+    const int dw = (rotDeg == 90 || rotDeg == 270) ? sh : sw;
+    const int dh = (rotDeg == 90 || rotDeg == 270) ? sw : sh;
+    for (int yd = 0; yd < dh; yd++) {
+        uint8_t* drow = dst + (size_t)yd * dw * 4;
+        for (int xd = 0; xd < dw; xd++) {
+            int xs, ys;
+            if (rotDeg == 90) { xs = yd; ys = sh - 1 - xd; }
+            else if (rotDeg == 270) { xs = sw - 1 - yd; ys = xd; }
+            else { xs = sw - 1 - xd; ys = sh - 1 - yd; }
+            memcpy(drow + (size_t)xd * 4, src + (size_t)ys * pitch + (size_t)xs * 4, 4);
+        }
+    }
+}
 
 // ============================================================================ NVENC (CUDA input via nvcuda.dll, proven in Phase 1)
 typedef int CUresult;
@@ -2557,7 +2711,11 @@ static void streamWorkerThread() {
     g_app.workerRunning.store(true);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); // steady 120 Hz pacing: minimize scheduler preemption
     setStatus("Streaming capture -> NVENC HEVC -> tablet");
+    int streamW = g_geo.streamW.load(), streamH = g_geo.streamH.load();
+    if (streamW < 100 || streamH < 100) { streamW = 1920; streamH = 1200; }
     Capture cap;
+    cap.streamW = streamW;
+    cap.streamH = streamH;
     if (!cap.init()) {
         setStatus("DXGI Desktop Duplication init failed", "Check GPU driver / display state");
         g_app.streaming.store(false);
@@ -2567,12 +2725,14 @@ static void streamWorkerThread() {
         PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
         return;
     }
+    g_geo.streamW.store(streamW);
+    g_geo.streamH.store(streamH);
     g_geo.capW.store(cap.w);
     g_geo.capH.store(cap.h);
     {
-        int activeH = (int)((float)kStreamW * cap.h / cap.w + 0.5f);
-        if (activeH > kStreamH) activeH = kStreamH;
-        int barTop = (kStreamH - activeH) / 2;
+        int activeH = (int)((float)streamW * cap.h / cap.w + 0.5f);
+        if (activeH > streamH) activeH = streamH;
+        int barTop = (streamH - activeH) / 2;
         g_geo.activeH.store(activeH);
         g_geo.barTop.store(barTop);
         g_geo.capL.store(cap.rect.left);
@@ -2584,7 +2744,7 @@ static void streamWorkerThread() {
     int curBitrate = g_app.bitrateMbps.load();
     int curFps = g_app.targetFps.load();
     if (curFps != 60 && curFps != 120) curFps = kStreamFps;
-    if (!enc.init(kStreamW, kStreamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
+    if (!enc.init(streamW, streamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
         setStatus("NVENC init failed", enc.err);
         g_app.streaming.store(false);
         resetStreamStats();
@@ -2593,7 +2753,8 @@ static void streamWorkerThread() {
         PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
         return;
     }
-    std::vector<uint8_t> nv12((size_t)kStreamW * kStreamH * 3 / 2);
+    std::vector<uint8_t> nv12((size_t)streamW * streamH * 3 / 2);
+    std::vector<uint8_t> rotBgra;
     std::vector<uint8_t> bs;
     std::vector<uint8_t> pkt;
     pkt.reserve(2 << 20);
@@ -2642,7 +2803,7 @@ static void streamWorkerThread() {
         llog("bitrate " + std::to_string(curBitrate) + "->" + std::to_string(newTarget) + " (" + why + ") " + (reconf ? "reconfigure ok " : "reconfigure FAIL, full reinit ") + std::to_string((rb1 - rb0) / 1000) + "ms");
         if (!reconf) {
             enc.shutdown();
-            if (!enc.init(kStreamW, kStreamH, curFps, (double)newTarget, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
+            if (!enc.init(streamW, streamH, curFps, (double)newTarget, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
                 setStatus("NVENC re-init failed", enc.err);
                 return false;
             }
@@ -2765,7 +2926,7 @@ static void streamWorkerThread() {
             capGen = cap.generation;
             if (cap.gpuPath || enc.d3dMode) {
                 enc.shutdown();
-                if (!enc.init(kStreamW, kStreamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
+                if (!enc.init(streamW, streamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
                     setStatus("NVENC re-init after capture reset failed", enc.err);
                     break;
                 }
@@ -2798,7 +2959,7 @@ static void streamWorkerThread() {
             bool okFps = reconf;
             if (!okFps) {
                 enc.shutdown();
-                okFps = enc.init(kStreamW, kStreamH, wantFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr);
+                okFps = enc.init(streamW, streamH, wantFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr);
             }
             if (!okFps) { setStatus("NVENC fps re-init failed", enc.err); break; }
             curFps = wantFps;
@@ -2878,7 +3039,15 @@ static void streamWorkerThread() {
 
         if (!cap.gpuPath) {
             int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
-            convertBgraToNv12(cap.mapped, cap.mappedPitch, cap.w, cap.h, nv12.data(), kStreamW, kStreamH, activeH, barTop);
+            if (cap.rotDeg == 0) {
+                convertBgraToNv12(cap.mapped, cap.mappedPitch, cap.w, cap.h, nv12.data(), streamW, streamH, activeH, barTop);
+            } else {
+                int dw = (cap.rotDeg == 90 || cap.rotDeg == 270) ? cap.srcH : cap.srcW;
+                int dh = (cap.rotDeg == 90 || cap.rotDeg == 270) ? cap.srcW : cap.srcH;
+                rotBgra.resize((size_t)dw * dh * 4);
+                rotateBgraCpu(cap.mapped, cap.mappedPitch, cap.srcW, cap.srcH, rotBgra.data(), cap.rotDeg);
+                convertBgraToNv12(rotBgra.data(), dw * 4, dw, dh, nv12.data(), streamW, streamH, activeH, barTop);
+            }
             cap.unmap();
         }
         uint64_t tC1 = nowUs();
@@ -2893,7 +3062,7 @@ static void streamWorkerThread() {
             if (encErrStreak >= 5) {
                 llog("encoder failed repeatedly; re-initializing");
                 enc.shutdown();
-                if (!enc.init(kStreamW, kStreamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
+                if (!enc.init(streamW, streamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
                     setStatus("NVENC re-init failed", enc.err);
                     break;
                 }
@@ -2924,8 +3093,8 @@ static void streamWorkerThread() {
             putU64(h + 24, sndTs);
             putU32(h + 32, flags);
             h[36] = 1; // HEVC
-            putU16(h + 38, (uint16_t)kStreamW);
-            putU16(h + 40, (uint16_t)kStreamH);
+            putU16(h + 38, (uint16_t)streamW);
+            putU16(h + 40, (uint16_t)streamH);
             putU32(h + 44, (uint32_t)frameDurUs);
             putU32(h + 48, payloadSize);
         };
@@ -3318,6 +3487,37 @@ static bool startVideoStream() {
     }
     g_streamThread = std::thread(streamWorkerThread);
     return true;
+}
+
+// UI thread: rotate the VDD display to match the tablet's reported orientation, then reconnect
+// the video stream with the new dimensions. Called via WM_APP+23 / deferred WM_APP+12.
+static void applyTabletOrientation(bool wantPortrait) {
+    bool curPortrait = vddCurrentPortrait();
+    if (curPortrait == wantPortrait) {
+        syncGeometryFromVdd();
+        if (g_app.connected.load()) sendDisplayInfo();
+        return;
+    }
+    bool wasStreaming = g_app.streaming.load() || g_streamThread.joinable();
+    llog(std::string("display orientation: tablet -> ") + (wantPortrait ? "portrait" : "landscape") +
+         " (wasStreaming=" + std::to_string(wasStreaming ? 1 : 0) + ")");
+    if (g_app.streaming.load() || g_streamThread.joinable() || g_videoSock.load() != INVALID_SOCKET) {
+        stopStreaming(true);
+    }
+    bool changed = false;
+    bool ok = vddSetOrientation(wantPortrait, changed);
+    if (!ok) {
+        llog("display orientation: failed to switch VDD; keeping current display mode");
+        setStatus("Display orientation switch failed", "VDD did not accept the rotated mode");
+    }
+    syncGeometryFromVdd();
+    if (g_app.connected.load()) sendDisplayInfo();
+    if (ok && changed) Sleep(120); // let DWM/Desktop Duplication settle on the new output geometry
+    if (wasStreaming && g_app.connected.load() && g_app.mode.load() == 0 && g_wantStreaming.load()) {
+        bool vs = startVideoStream();
+        llog(std::string("display orientation: restarted video stream=") + (vs ? "true" : "false"));
+    }
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 
@@ -4113,8 +4313,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_APP + 12: // streaming state changed / mode reconciliation requested
+            if (!g_app.launchBusy.load() && g_orientDirty.load()) {
+                if (g_orientDirty.exchange(false)) applyTabletOrientation(g_tabletPortrait.load());
+            }
             reconcileStream();
             InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_APP + 23: // tablet orientation changed (control thread)
+            if (!g_app.launchBusy.load() && g_orientDirty.exchange(false)) {
+                applyTabletOrientation(g_tabletPortrait.load());
+            }
             return 0;
         case WM_APP + 13: // device requested streaming resume (mode 0) / stream_start RPC
             if (g_app.connected.load() && g_app.mode.load() == 0) {
@@ -4198,6 +4406,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     g_acNotify = RegisterPowerSettingNotification(g_hwnd, &kGuidAcdcPowerSource, DEVICE_NOTIFY_WINDOW_HANDLE);
     detectVddDisplay();
+    syncGeometryFromVdd();
     applyPowerSync("startup", true);
     registerDisplayLockHotkey(g_hwnd);
     ShowWindow(g_hwnd, show);

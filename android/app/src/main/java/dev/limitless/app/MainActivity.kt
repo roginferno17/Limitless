@@ -2,12 +2,14 @@ package dev.limitless.app
 
 import android.app.Activity
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -77,6 +79,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         root.addView(confirmOverlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         hideSystemBars()
+        updateOrientationState(false)
         startChannels(token)
         applyMode(AppState.mode)
     }
@@ -156,8 +159,10 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     private fun streamSize(): Pair<Float, Float> {
-        val w = AppState.stats.width.takeIf { it > 100 } ?: 1920
-        val h = AppState.stats.height.takeIf { it > 100 } ?: 1200
+        val w = AppState.streamWidth.takeIf { it > 100 }
+            ?: AppState.stats.width.takeIf { it > 100 } ?: 1920
+        val h = AppState.streamHeight.takeIf { it > 100 }
+            ?: AppState.stats.height.takeIf { it > 100 } ?: 1200
         return w.toFloat() to h.toFloat()
     }
 
@@ -276,7 +281,15 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     override fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {
-        runOnUiThread { applyRefresh(refreshHz) }
+        runOnUiThread {
+            if (width > 100 && height > 100) {
+                AppState.streamWidth = width
+                AppState.streamHeight = height
+                surfaceView.setVideoSize(width, height)
+                Log.i(TAG, "host display info ${width}x${height}@${refreshHz}Hz")
+            }
+            applyRefresh(refreshHz)
+        }
     }
 
     // ------------------------------------------------------------ IslandView.Listener
@@ -344,6 +357,37 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     // ------------------------------------------------------------ lifecycle / window
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hideSystemBars()
+        root.post { updateOrientationState(true) }
+    }
+
+    /** Reports current physical orientation (pixels + Surface rotation) so the host can rotate the VDD display. */
+    private fun updateOrientationState(notifyHost: Boolean) {
+        try {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val dm = resources.displayMetrics
+            val w = if (bounds.width() > 0) bounds.width() else dm.widthPixels
+            val h = if (bounds.height() > 0) bounds.height() else dm.heightPixels
+            val rot = try {
+                @Suppress("DEPRECATION")
+                (display ?: windowManager.defaultDisplay).rotation
+            } catch (_: Throwable) {
+                Surface.ROTATION_0
+            }
+            val portrait = if (w > 0 && h > 0) w < h else (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270)
+            AppState.orientationWidth = w
+            AppState.orientationHeight = h
+            AppState.orientationRotation = rot
+            AppState.orientationPortrait = portrait
+            Log.i(TAG, "orientation ${w}x${h} rotation=$rot portrait=$portrait notify=$notifyHost")
+            if (notifyHost) control?.sendOrientation(w, h, rot)
+        } catch (t: Throwable) {
+            Log.w(TAG, "orientation report failed: $t")
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

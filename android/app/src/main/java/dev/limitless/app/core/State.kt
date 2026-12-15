@@ -47,6 +47,14 @@ object AppState {
     @Volatile var hostRefreshHz: Int = 120
     @Volatile var panelWidth: Int = 2560
     @Volatile var panelHeight: Int = 1600
+    /** Current stream pixel dimensions from host DisplayInfo (portrait: 1200x1920, landscape: 1920x1200). */
+    @Volatile var streamWidth: Int = 1920
+    @Volatile var streamHeight: Int = 1200
+    /** Current physical display orientation snapshot reported to the host. */
+    @Volatile var orientationWidth: Int = 0
+    @Volatile var orientationHeight: Int = 0
+    @Volatile var orientationRotation: Int = 0
+    @Volatile var orientationPortrait: Boolean = false
     @Volatile var lastPcTelemetry: String = ""
     @Volatile var hudVisible: Boolean = true
     /** Live dual-screen benchmark board overlay (Secondary Display mode). */

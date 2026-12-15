@@ -455,3 +455,32 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Existing-window taskbar activation**: primary taskbar File Explorer icon click moved existing maximized File Explorer from DISPLAY9 to `\\.\DISPLAY1` rect `-9,-9-1929,1029` (`moved existing ... -> Laptop (taskbar/shell click)`), then VDD taskbar icon click moved it back to DISPLAY9 maximized (`-> Tablet (taskbar/shell click)`).
 - **Control Deck launches**: tablet Deck Explorer tile -> `open_folder` result ok, new File Explorer `Vishu - File Explorer` on Tablet; log `-> Tablet (tablet deck)`. Task Manager tile launched `Task Manager` but it is elevated; host logged `existing 'Task Manager' ... -> Tablet move failed (elevated window?)` and the window remained at its OS position on DISPLAY1 (Windows UIPI limitation, documented).
 - **Streaming/regression**: host stream continued 120 fps (119.8-120.2 sent, devFps 120.0, E2E 46-48 ms, drops 0, skip 0) with placement thread running; Display Lock/Power Sync/security unchanged.
+
+
+## 2026-12-15 - Session 18 (tablet orientation sync: portrait/landscape extended display)
+
+### Request
+- When the tablet screen is rotated to portrait through its orientation, the Windows extended display (screen 2 / VDD) should follow it like a real secondary monitor in portrait mode, and return to landscape when rotated back.
+
+### Fix
+- **Android**:
+  - `AndroidManifest.xml`: `screenOrientation` changed from `sensorLandscape` to `user` so the activity follows system auto-rotate / user rotation lock in all four orientations with existing `configChanges` (no activity recreation).
+  - `Proto.kt`: added device->host `T_ORIENTATION = 109`; `ControlChannel.sendOrientation(width,height,rotation)` sent on control connect and whenever orientation changes.
+  - `MainActivity`: `onConfigurationChanged` keeps immersive fullscreen and reports `currentWindowMetrics` pixels + `Surface` rotation to the host; `onDisplayInfo(width,height,refreshHz)` now applies host stream dimensions to `AppState.streamWidth/Height` and `VideoGlView` (SurfaceTexture buffer size) as well as refresh; touch/cursor/Island mapping uses the dynamic stream dimensions. `State.kt` tracks orientation + stream dimensions; `VideoDecoder` updates stats width/height on format changes.
+  - `VideoGlView`: `setVideoSize()` updates SurfaceTexture default buffer size on the GL thread; `onSurfaceCreated`/`onDrawFrame` also reconcile to current `AppState.streamWidth/Height` (covers rotations while GL is paused in native modes).
+- **Host (`windows/src/app/limitless.cpp`)**:
+  - `Geometry` now carries dynamic `streamW/streamH`; all capture/encoder/NV12/VFrame header/cursor/touch geometry uses runtime stream dimensions instead of compile-time 1920x1200. `sendDisplayInfo()` sends current dimensions.
+  - `Orientation` message 109 parsed on the control thread (`g_tabletPortrait`, `WM_APP+23`, deferred via `WM_APP+12` during launch). `applyTabletOrientation()` stops the video worker, rotates the VDD via `ChangeDisplaySettingsEx` (`DM_DISPLAYORIENTATION` + swapped `dmPelsWidth/Height`, same position/refresh; 1920x1200@120/60 <-> 1200x1920@120/60 at (1920,0)), updates stream/capture geometry, sends `DisplayInfo`, and restarts the video socket/worker at the new dimensions if it was streaming; native modes rotate the VDD without starting a stream. Startup syncs geometry from the persisted VDD orientation.
+  - `vddSetRefresh()` matches/keeps `dmDisplayOrientation` so Power Sync 120<->60 works in portrait too.
+  - **Rotated capture**: DXGI Desktop Duplication on the portrait VDD reports logical desktop `1200x1920` with `DXGI_MODE_ROTATION_ROTATE90`, but returns the raw unrotated `1920x1200` surface. `Capture` detects rotation, sizes the capture ring/staging textures to the raw surface dimensions, and GPU path rotates via `ID3D11VideoContext1::VideoProcessorSetStreamRotation` (input 1920x1200 -> output NV12 1200x1920); CPU fallback rotates BGRA with `rotateBgraCpu` before `convertBgraToNv12`. Capture logs include `rotation=N`.
+- **Docs**: README/ARCHITECTURE/PIPELINE/BENCHMARKS/protocol.
+
+### Verified (Windows 11, DISPLAY1 1920x1080 + DISPLAY9 VDD; tablet 2560x1600@120, rotation forced via `wm user-rotation lock 0/1`)
+- **Landscape baseline**: capture `DISPLAY9 1920x1200 rotation=1`; host sent ~120.0 fps, tablet 119.7-120.2 fps, E2E 44-47 ms, drops 0, skip 0; screenshot upright 2560x1600 with HUD 119.4 FPS / 47 ms / 0 DROP.
+- **Rotate to portrait while streaming**: host log `tablet orientation: 1600x2560 rotation=0 -> portrait`, `display orientation: tablet -> portrait`, `VDD \\.\DISPLAY9 1920x1200 -> portrait 1200x1920 rc=0`, stream restarted; capture `DISPLAY9 1200x1920 rotation=2`, decoder `OMX.qcom.video.decoder.hevc 1200x1920`; desktop screenshot upright portrait 1200x1920 with taskbar at bottom; tablet screenshot upright portrait desktop with HUD **119.9-120.0 FPS / 51 ms / 0 DROP**; steady stats 120.0 fps, E2E 47-52 ms, drops 0, skips 0, bitrate 16-19 Mbps.
+- **Portrait touch/cursor mapping**: `adb -s dd5697a0 shell input tap 1200 2000` -> host control stream (900,1500) -> screen (2820,1500) on VDD portrait; cursor moved to exactly `2820,1500`.
+- **Rotate back to landscape while streaming**: log `tablet orientation: 2560x1600 rotation=1 -> landscape`, VDD `1200x1920 -> landscape 1920x1200 rc=0`, stream restarted at `1920x1200 rotation=1`, steady 120 fps / drops 0 / skip 0; screenshot upright landscape.
+- **Native-mode rotation**: Deck mode (stream stopped) -> rotate landscape: `display orientation: tablet -> landscape (wasStreaming=0)`, VDD switched, no stream restart; returning Secondary captured `1920x1200 rotation=1`, first frame +288 ms, 120 fps / drops 0.
+- **Power Sync in portrait**: 60 FPS -> VDD `1200x1920 -> 60Hz rc=0` (orientation preserved), stream 60.0 fps, devFps 59.8-60.3, E2E 26 ms, drops 0; AUTO/120 -> VDD `1200x1920 -> 120Hz rc=0`, stream 120.0 fps, E2E 36-37 ms, drops 0.
+- **CPU fallback (`LIMITLESS_GPU=0`)**: rotated software path produces upright portrait image (~87 fps software rate; logged `CPU staging path active`, explicit fallback not silent).
+- **Startup reconciliation**: host started with VDD persisted portrait while tablet was landscape; tablet orientation message switched VDD to landscape and streaming settled to ~120 fps, drops 0. Tablet logcat 0 fatal/codec errors.

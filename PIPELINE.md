@@ -29,6 +29,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Extend topology: laptop panel 1920×1080@144 primary + VDD 1920×1200@120 extended right at (1920,0); saved via SetDisplayConfig (SDC_SAVE_TO_DATABASE)
 - [x] Host captures the VDD/secondary DXGI output (adapter+output enumeration, primary fallback); native 1920×1200@120, no letterbox; verified with a window placed on the extended display showing only on the tablet (120 fps, 0 drops, E2E p50 20.7 / p95 31.6 ms at 40 Mbps preset)
 - [x] Adaptive bitrate ladder (step-down on sustained credit-limiter pressure >=24 skips/3s; 3-consecutive-second hysteresis; `AUTO xx` surfaced in host UI/telemetry/logs; preset re-click resets) — verified 120→60→40 and 5-min soak at 40; threshold raised to 24 in session 14 to avoid false steps from normal non-blocking latency-cap skips
+- [x] Tablet orientation → VDD portrait/landscape sync (session 18): manifest `user` orientation, control `Orientation` msg 109, VDD rotates 1920x1200 ↔ 1200x1920@120/60 via `ChangeDisplaySettingsEx` at current refresh, dynamic stream dimensions (1200x1920 portrait / 1920x1200 landscape), GPU VideoProcessor rotation + CPU fallback rotation, stream reconnect on switch, portrait touch/cursor mapping; verified 120 fps 0 drops both orientations and Power Sync 60 in portrait (BENCHMARKS Session 18)
 - [ ] Reboot persistence check; S23/tethering unaffected sanity; 2560×1600@120 extended mode re-test with v1.1 credit limiter
 
 ## Phase 4 — Instant launch, connectivity, Adaptive Power Sync `[~]`

@@ -68,6 +68,16 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 5. **Pace/backpressure**: bounded frame ring; device sends `VStats` every 5 ms (~200 Hz) with consumed seq / renderedSeq
    / decode-present queue; before the first rendered frame the host primes at most 6 frames, then caps outstanding at 12
    and skips *new capture* non-blockingly when full (never compressed refs). Decoder overflow ⇒ `REQUEST_IDR`.
+6. **Orientation / portrait capture**: stream dimensions are dynamic — `1920x1200` landscape or `1200x1920` portrait.
+   The tablet reports orientation (`Orientation` control message 109); the host rotates the VDD with
+   `ChangeDisplaySettingsEx` (`DM_DISPLAYORIENTATION` + swapped width/height, position and refresh preserved),
+   updates stream/geometry dimensions and reconnects the video socket with the new size if streaming. DXGI Desktop
+   Duplication on a rotated output still returns the raw unrotated physical surface (`1920x1200`, `DXGI_MODE_ROTATION_ROTATE90`
+   while the desktop is `1200x1920`): the GPU zero-copy path rotates into portrait NV12 via
+   `ID3D11VideoContext1::VideoProcessorSetStreamRotation`, while the explicit CPU fallback rotates pixels with
+   `rotateBgraCpu` before `convertBgraToNv12`. The capture ring/staging textures use the raw duplicated surface size;
+   NVENC and the `VFrame` header use the logical portrait/landscape stream size. `vddSetRefresh` preserves orientation
+   when Adaptive Power Sync switches 120 <-> 60 Hz.
 
 ## 5. Android decode
 
@@ -82,6 +92,11 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   latched only 60-90 fps; TextureView was tested and rejected (92 fps); async SurfaceTexture without lockstep dropped
   ~18% of frames; single-buffer SurfaceTexture is rejected by the OMX decoder. GL rendering is paused while the activity
   is not resumed or in native modes (Six Eyes / Deck / Hybrid).
+- **Orientation**: manifest uses `screenOrientation="user"` (follows system auto-rotate/rotation lock) with
+  `configChanges` handling; `onConfigurationChanged` reports current display pixels/rotation (`Orientation` 109) and
+  keeps immersive mode. Host `DisplayInfo` updates `AppState.streamWidth/Height` and `VideoGlView` resizes the
+  SurfaceTexture buffer; the video stream reconnects at `1200x1920` portrait or `1920x1200` landscape with matching
+  touch/cursor normalization.
 - Display refresh is selected only with `window.attributes.preferredDisplayModeId` (mode 1 = 120 Hz, mode 2 = 60 Hz);
   `Surface.setFrameRate()` hints are intentionally not used (HyperOS treats them as producer caps on this device).
   `FLAG_KEEP_SCREEN_ON` is set.
@@ -98,6 +113,12 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (same resolution, change Hz) — atomic, keeps arrangement.
 - Adaptive Power Sync: `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST`;
   AC lost → 60 Hz VDD mode + 60 fps encode + tablet DisplayInfo(60) → panel mode 60; AC restored → 120. Events, no polling.
+- **Tablet orientation sync**: `Orientation` message 109 drives `applyTabletOrientation()` on the host UI thread:
+  stops the video worker, switches the VDD between landscape (`1920x1200@120/60` at `1920,0`) and portrait
+  (`1200x1920@120/60` at `1920,0`) via `ChangeDisplaySettingsEx` (no VDD config edit or driver restart needed),
+  updates geometry/DisplayInfo and reconnects the stream with the matching dimensions. In native modes the VDD rotates
+  without starting a stream and the next Secondary mode launch captures the new orientation. Switching 120 <-> 60 Hz
+  in either orientation keeps the display orientation (rotated modes are enumerated as 1200x1920@120/60 etc.).
 - **Per-display app placement**: a host polling thread (~35 ms, no hooks/injection) routes newly opened top-level app
   windows to the display they were opened from. Launch source: Control Deck launch intent → Tablet/VDD display;
   otherwise the recent left-click recorded by the 4 ms cursor thread (`GetAsyncKeyState` + shell/taskbar/Start/desktop

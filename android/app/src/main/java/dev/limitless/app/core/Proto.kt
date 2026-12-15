@@ -42,6 +42,7 @@ object Proto {
     const val T_DECK_EXEC = 106
     const val T_MODE_CHANGED = 107
     const val T_ACK = 108
+    const val T_ORIENTATION = 109
 
     // telemetry envelope types
     const val T_PC_TELEMETRY = 1
