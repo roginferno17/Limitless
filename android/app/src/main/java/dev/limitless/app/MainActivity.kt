@@ -39,6 +39,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
     private var telemetry: TelemetryChannel? = null
     private var video: VideoServer? = null
     private val reqSeq = AtomicInteger(1000)
+    private var pausedStream = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -281,12 +282,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         super.onNewIntent(intent)
         setIntent(intent)
         val token = intent.getIntExtra("token", 0)
-        if (token != AppState.token) {
+        // Launcher/recents intents carry no token extra: never overwrite a live session token with 0
+        if (token != 0 && token != AppState.token) {
             AppState.token = token
             control?.token = token
             telemetry?.token = token
             video?.token = token
             Log.i(TAG, "session token updated")
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // The SurfaceView surface is destroyed when the app leaves the foreground; stop the host stream
+        // cleanly instead of letting the decoder hit a dead surface and wedge the video socket.
+        if (AppState.mode == Proto.MODE_SECONDARY && AppState.controlConnected && AppState.stats.fpsPresented > 0.5f) {
+            pausedStream = true
+            control?.sendDeckExec(reqSeq.incrementAndGet(), "stream_stop", "{}")
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (pausedStream) {
+            pausedStream = false
+            if (AppState.controlConnected && AppState.mode == Proto.MODE_SECONDARY) {
+                control?.sendDeckExec(reqSeq.incrementAndGet(), "stream_start", "{}")
+            }
         }
     }
 

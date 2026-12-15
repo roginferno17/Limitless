@@ -207,4 +207,12 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - Reconnect after `am force-stop dev.limitless.app`: control loss detected at once, single LAUNCH click -> `first frame sent +1277 ms after launch` (cold app), then 120 fps / 0 drops / E2E 13-14 ms.
 - Cursor/touch accuracy: screen (2880,600) -> tablet cursor (1277,797) vs expected (1280,800) (+3,+7 cursor-art origin); tablet tap (1280,800) -> host mouse down/up at screen (2880,600); tap (1400,760) -> (2970,570).
 
+### Session 11 bug-fix regression checks
+- Home/Back pause -> return: host `stream_stop` -> `stream_start`, first frame +410-445 ms after return, 120 fps, 0 drops, session token preserved.
+- Island hover retention: 1.1 s hover over panel + click works; Cursor Lock clip toggled 0-3840 <-> 1920-3840.
+- Double-click CTA: STOP x2 stays stopped, LAUNCH x2 launches once.
+- Double screenshot taps: 2 distinct PNGs (`Limitless_20261215_093005.png`, `Limitless_20261215_093005_270.png`).
+- Held-touch + host STOP: injected LMB released immediately (GetAsyncKeyState up).
+- 60 FPS Power Sync in native mode: VDD 1920x1200@60, tablet panel mode 2; Six Eyes shows TARGET 60 FPS; AUTO restores 120 Hz / 120 fps / 0 drops.
+
 ## 6. Phase 10 — game FPS impact matrix (to fill)

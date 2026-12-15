@@ -216,3 +216,44 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - PresentMon game FPS: not implemented (N/A; panel says PRESENTMON OFFLINE). CPU temp / fan RPM / ASUS ACPI profile: N/A. Mic mute: N/A in this build.
 - Dynamic 2560x1600@120 stream mode: not implemented (stream is 1920x1200 native VDD).
 - Untested: real AC unplug event (manual 60/120 settings exercise the same target/display/tablet path), USB unplug / sleep-resume / reboot recovery + VDD persistence across reboot, external camera glass-to-glass latency, 30-60 min continuous soak, actual Sleep/Shutdown/Restart execution (only confirm/cancel sheet verified), Task Manager / YouTube / Spotify / Discord / media keys / Mute (not exercised to avoid UAC/browser/playback side effects; same whitelisted `executeDeck` + `keyTap` paths as verified Screenshot/Explorer/Volume), Island VOL+ (same `volume +2` RPC as verified Deck Volume+).
+
+
+## 2026-12-15 - Session 11 (deep bug hunt: static analysis + hit-and-trial)
+
+### Fixed and re-verified
+- **Island hover collapsed 400 ms after leaving the top strip** (host hides the cursor while over the panel, sending `visible=false`; `IslandView` required `visible` for panel/zone hover). Hover/panel detection now uses cursor coordinates; verified hovering over CURSOR LOCK for 1.1 s then clicking locks the cursor, and second hover unlocks.
+- **Backgrounding the app wedged the stream** (Home/Back on Android 12+ stops the activity and destroys the SurfaceView; decoder failed with `surface has been released`, host worker blocked in `sendAll` and stayed "LIVE" forever; returning via launcher showed a black screen and overwrote the live session token with 0 because the launcher intent has no token extra). Added: `onStop` sends `stream_stop`, `onStart` sends new whitelisted `stream_start` (host `g_resumePending` handles rapid stop/start races), `onNewIntent` ignores token 0, host video/control/telemetry sockets get SO_SNDTIMEO/SO_RCVTIMEO, host closes stale video socket on restart. Verified Home and Back: stream stops cleanly, returning resumes with first frame +410-445 ms, 120 fps, 0 drops, no token log.
+- **Stale HUD/telemetry after PC link loss**: HUD kept last FPS/E2E and Six Eyes showed stale GPU/CPU/stream values with only LINK STANDBY. `ControlChannel` now clears `PcTelemetryStore`, resets stats, and `VideoServer` zeroes fps on disconnect -> HUD "WAITING FOR STREAM", Six Eyes all N/A, LINK STANDBY.
+- **Double-click primary CTA**: two quick clicks on STOP relaunched the session; two on LAUNCH stopped it. Added completion-based 600 ms debounce; verified both cases.
+- **Stuck left mouse button**: stopping the stream while a tablet touch was held left Windows LMB down (flag reset without MOUSEEVENTF_LEFTUP, and UP in letterbox region returned early). Added `releaseInjectedTouch()` in all teardown paths; verified LButton up after STOP during held touch.
+- **Concurrent Screenshot requests collided** on the same second-resolution filename. Serialized with a mutex + unique `_mmm` suffix; two rapid taps produced `Limitless_20261215_093005.png` and `Limitless_20261215_093005_270.png`.
+- **Stale island state across reconnect** hid the cursor over the invisible island region. `islandExpanded`/rect reset on disconnect/control loss/launch; verified cursor visible in old island area after force-stop + Launch.
+- **Cursor Lock could stay active on control loss** when the worker had already been joined (host UI mode switch): global ClipCursor/cursorLocked release moved out of the worker-only branch in WM_APP+11.
+- **Tablet Six Eyes showed hardcoded `TARGET 120 FPS`** in the pipeline header and hero even under 60 FPS Power Sync; pipeline bar normalized to 120. Now uses live/telemetry target (`TARGET 60 FPS` verified in Six Eyes at 60 FPS).
+- **Fake/placeholder telemetry**: ping failure was sent as 0 ms and CPU util as -1%; GPU name was hardcoded "NVIDIA RTX 4060 Laptop GPU" despite loading `nvmlDeviceGetName`. Now JSON `null` for unavailable CPU/ping/battery (tablet shows N/A) and GPU name comes from NVML (verified "NVIDIA GeForce RTX 4060 Laptop GPU").
+- **Control Deck argument validation** (spec: schema-validated RPCs): `launch_app` restricted to notepad/calc/mspaint, `open_url` to the 3 exact UI URLs, `open_folder` to `%USERPROFILE%`; verified Explorer still opens and screenshots work. Destructive ops still rely on client-side confirm (see open items).
+- **Socket robustness**: host handshake bounded with SO_RCVTIMEO 1.5 s; per-channel SO_SNDTIMEO (video 2.5 s, control 0.4 s, telemetry 1 s); tablet no longer performs the handshake inline on the accept thread (3 s timeout per connection) -> a stalled local client can no longer block new connections. Worker now has a capture watchdog (3 s, 2 re-init attempts) and encoder error re-init instead of infinite silent loops; early init failures clean up stats/cursor/touch and notify the UI.
+- **Device guard** now also checks `ro.product.model == 21051182G`; `findAdb` no longer hardcodes `C:\Users\Vishu\...` (uses LOCALAPPDATA/USERPROFILE candidates, UTF-8 path conversion fixed).
+- **Adaptive bitrate full re-init** used hardcoded 120 fps instead of `curFps` (wrong VBV/fps after a 60 fps Power Sync change); fixed.
+- **VDD identification**: `capture` never matched "Virtual Display" (friendly name is "Generic PnP Monitor") and overwrote `g_vddDisplay` with any non-primary display, switching that display's refresh. Now uses `detectVddDisplay()` name matching and only switches the real VDD (log shows `secondary vdd`).
+- Host UI gates the `AUTO xx` label on streaming (no stale label when idle).
+
+### Open bugs / limitations found (not fixed in this pass)
+- No single-instance mutex: two `Limitless.exe` windows/processes coexist; the second with `--autolaunch` steals the session; both share logs/registry/power notifications.
+- Destructive RPCs (`sleep`/`restart`/`shutdown`) still execute on the host without host-side confirmation (only the tablet confirm sheet guards them); token 0 disables handshake auth (documented dev mode).
+- `media` unknown key defaults to play/pause; `power_profile` unknown profile defaults to Balanced; JSON arg parsing is naive (no schema/type/length enforcement beyond op checks).
+- RPCs report success without checking API results (`move_window` ignores SetWindowPos, `cursor_lock` ignores ClipCursor, `keyTap` ignores SendInput) -> false success over elevated windows / UIPI.
+- Concurrency/UB: `g_geo.capRect` written under mutex but read unlocked (screenToStream/cursor thread); SOCKET globals are non-atomic across threads; `g_lastCursor` vector race.
+- `doLaunch`/`verifyTablet`/`ensureForwards` run adb + connects synchronously on the UI thread (~1.2-1.5 s freeze); bounded handshake can still block up to 1.5 s.
+- VDD refresh-switch failure is not surfaced (targetFps/tablet/encoder still switch); `vddSetRefresh` can be called concurrently from worker capture re-init and UI power sync.
+- Sleep/resume: no PBT_APMSUSPEND handling; after system sleep the session requires manual Launch.
+- Screenshot captures primary monitor only via BitBlt without CAPTUREBLT (layered windows may be missing).
+- Island: hover-expanded panel never auto-collapses if the host stops sending cursor packets; repeated taps during the collapse animation are swallowed (COLLAPSING state ignores zone taps); host's zoneX/zoneWidth/zoneHeight config is ignored by the tablet (hardcoded zone).
+- Tablet Bench overlay has no touch handler: taps on the board fall through to the PC desktop; it sits above CursorView (cursor hidden beneath it).
+- Multi-touch unsupported (pointer 0 only, second finger jumps); touch mapping uses stale stream size if geometry ever changes.
+- VideoDecoder holds a fixed Surface; codec error releases codec from the callback thread; decoder errors are only logged/RequestIdr (never surfaced in UI). Backgrounding is now handled by stream_stop/start, but other surface loss (e.g. screen off/multi-window) can still wedge until reconnect.
+- Telemetry/Control accept loops allow multiple connections; `current`/`out` replacement races can duplicate/mix packets from an old txLoop/writer; no connection cap.
+- Malformed telemetry JSON is silently ignored (stale values); DashboardView stream/game history deques are not cleared on disconnect (old chart samples mix after reconnect); CursorView/Dashboard/Bench tickers keep running while views are GONE; `hudVisible` is dead code.
+- Host telemetry loop period is 1 s + work (ICMP timeout up to 800 ms) -> 1-1.8 s.
+- Protocol/docs mismatches: app version 0.1.0 vs host handshake 0.2.0; T_ISLAND_CONFIG 16 bytes sent vs 12/13 documented; sample JSON fixed in protocol.md; ping interval corrected to ~500 ms.
+- `driver/install_vdd.ps1` is not idempotent (rerunning registers another root device instance / re-imports the driver) and does not check pnputil/SetDisplayConfig exit codes.

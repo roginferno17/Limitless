@@ -363,7 +363,7 @@ class DashboardView(context: Context) : View(context) {
         val lineY = top + 316f * u
         Art.hr(c, x, right, lineY, Palette.LINE_SOFT, 1.2f * u)
         val cells: List<Pair<String, String>> = if (isGame) listOf(
-            "TARGET" to "120 FPS",
+            "TARGET" to "$targetFps FPS",
             "AVERAGE" to (pc?.avgFps?.let { String.format(Locale.US, "%.1f", it) } ?: "N/A"),
             "1% LOW" to (pc?.low1Fps?.let { String.format(Locale.US, "%.1f", it) } ?: "N/A")
         ) else listOf(
@@ -382,7 +382,7 @@ class DashboardView(context: Context) : View(context) {
         val chart = RectF(x, lineY + 112f * u, right, r.bottom - 44f * u)
         if (isGame || streamFps != null) {
             val hist = if (isGame) gameHist else streamHist
-            drawChart(c, chart, hist, u, target = if (isGame && showTargetLine) 120.0 else null)
+            drawChart(c, chart, hist, u, target = if (isGame && showTargetLine) targetFps.toDouble() else null)
         } else {
             drawChart(c, chart, ArrayDeque(), u)
         }
@@ -543,7 +543,8 @@ class DashboardView(context: Context) : View(context) {
         val right = r.right - 44f * u
         val top = r.top + 44f * u
         Art.text(c, "PIPELINE", x, top + 16f * u, 17f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.16f)
-        Art.text(c, String.format(Locale.US, "IN-FLIGHT %s  /  TARGET %d FPS", pc?.inFlight?.toString() ?: "-", 120), right, top + 16f * u, 14f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.08f)
+        val targetFps = (pc?.targetFps ?: AppState.hostRefreshHz).coerceAtLeast(1)
+        Art.text(c, String.format(Locale.US, "IN-FLIGHT %s  /  TARGET %d FPS", pc?.inFlight?.toString() ?: "-", targetFps), right, top + 16f * u, 14f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.08f)
         val present = if (pc?.streamLive == true) AppState.stats.fpsPresented.toDouble().takeIf { it > 0.5 } else null
         val stages = listOf(
             "CAPTURE" to pc?.captureFps,
@@ -566,7 +567,7 @@ class DashboardView(context: Context) : View(context) {
             Art.fill.alpha = 255
             c.drawRoundRect(RectF(cx, by, bx1, by + 3f * u), 1.5f * u, 1.5f * u, Art.fill)
             if (v != null) {
-                val f = (v / 120.0).toFloat().coerceIn(0f, 1f)
+                val f = (v / targetFps.toDouble()).toFloat().coerceIn(0f, 1f)
                 val wbar = (bx1 - cx) * f
                 if (wbar > 3f * u) {
                     Art.fill.color = Palette.ACCENT

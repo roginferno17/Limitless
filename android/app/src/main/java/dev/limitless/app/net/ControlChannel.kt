@@ -4,6 +4,7 @@ import android.os.Build
 import android.util.Log
 import dev.limitless.app.core.AppState
 import dev.limitless.app.core.Net
+import dev.limitless.app.core.PcTelemetryStore
 import dev.limitless.app.core.Proto
 import java.io.BufferedInputStream
 import java.io.OutputStream
@@ -77,19 +78,23 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                 } catch (t: Throwable) {
                     break
                 }
-                try {
-                    if (!Net.serverHandshake(sock, Proto.CH_CONTROL, token)) {
-                        sock.close()
-                        continue
-                    }
-                } catch (t: Throwable) {
+                Thread({
                     try {
-                        sock.close()
-                    } catch (_: Throwable) {
+                        sock.soTimeout = 3000
+                        if (!Net.serverHandshake(sock, Proto.CH_CONTROL, token)) {
+                            sock.close()
+                            return@Thread
+                        }
+                        sock.soTimeout = 0
+                    } catch (t: Throwable) {
+                        try {
+                            sock.close()
+                        } catch (_: Throwable) {
+                        }
+                        return@Thread
                     }
-                    continue
-                }
-                Thread({ handle(sock) }, "LimitlessControlConn").apply {
+                    handle(sock)
+                }, "LimitlessControlConn").apply {
                     isDaemon = true
                     start()
                 }
@@ -166,6 +171,8 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
             out = null
             sendQueue.clear()
             AppState.controlConnected = false
+            PcTelemetryStore.clear()
+            AppState.resetStats()
         }
         try {
             s.close()

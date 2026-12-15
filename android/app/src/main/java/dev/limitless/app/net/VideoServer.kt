@@ -49,7 +49,23 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
                 } catch (t: Throwable) {
                     break
                 }
-                Thread({ handleConn(sock) }, "LimitlessVideoConn").apply {
+                Thread({
+                    try {
+                        sock.soTimeout = 3000
+                        if (!Net.serverHandshake(sock, Proto.CH_VIDEO, token)) {
+                            sock.close()
+                            return@Thread
+                        }
+                        sock.soTimeout = 0
+                    } catch (t: Throwable) {
+                        try {
+                            sock.close()
+                        } catch (_: Throwable) {
+                        }
+                        return@Thread
+                    }
+                    handleConn(sock)
+                }, "LimitlessVideoConn").apply {
                     isDaemon = true
                     start()
                 }
@@ -60,18 +76,6 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
     }
 
     private fun handleConn(sock: Socket) {
-        try {
-            if (!Net.serverHandshake(sock, Proto.CH_VIDEO, token)) {
-                sock.close()
-                return
-            }
-        } catch (t: Throwable) {
-            try {
-                sock.close()
-            } catch (_: Throwable) {
-            }
-            return
-        }
         var waited = 0
         while (AppState.surface == null && waited < 10000) {
             Thread.sleep(20)
@@ -137,7 +141,12 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
             dec.stop()
         } catch (_: Throwable) {
         }
-        if (decoder === dec) decoder = null
+        if (decoder === dec) {
+            decoder = null
+            AppState.stats.fpsPresented = 0f
+            AppState.stats.fpsDecoded = 0f
+            AppState.stats.queueDepth = 0
+        }
         try {
             sock.close()
         } catch (_: Throwable) {

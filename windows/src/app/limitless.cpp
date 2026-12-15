@@ -26,6 +26,7 @@
 #include <ffnvcodec/nvEncodeAPI.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -116,6 +117,7 @@ static SOCKET g_ctrlSock = INVALID_SOCKET;
 static SOCKET g_videoSock = INVALID_SOCKET;
 static std::atomic<bool> g_ctrlStop{false};
 static std::atomic<bool> g_telStop{false};
+static std::atomic<bool> g_resumePending{false};
 static std::thread g_ctrlThread, g_telThread, g_streamThread;
 
 // capture geometry (written by worker, read by control/telemetry/hook)
@@ -185,6 +187,9 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
         if (connect(s, (sockaddr*)&a, sizeof(a)) == 0) {
             int one = 1;
             setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+            // bounded handshake: a stalled peer must never freeze the UI thread
+            DWORD rto = 1500;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rto, sizeof(rto));
             uint8_t hs[28] = {};
             putU32(hs, 0x4C544D4Cu);
             putU16(hs + 4, 1);
@@ -192,7 +197,14 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU32(hs + 8, token);
             memcpy(hs + 12, "0.2.0", 5);
             uint8_t ack[12] = {};
-            if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) return s;
+            if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
+                DWORD rto0 = 0;
+                setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rto0, sizeof(rto0));
+                // bounded sends: a wedged tablet must not block the worker or UI/hook threads forever
+                DWORD sto = (channel == 1) ? 2500 : ((channel == 2) ? 400 : 1000);
+                setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&sto, sizeof(sto));
+                return s;
+            }
             closesocket(s);
         } else {
             closesocket(s);
@@ -373,15 +385,34 @@ static void findAdb() {
         g_app.adbPath = a;
         return;
     }
-    const char* fallback = "C:\\Users\\Vishu\\platform-tools\\adb.exe";
-    if (GetFileAttributesA(fallback) != INVALID_FILE_ATTRIBUTES) g_app.adbPath = fallback;
+    wchar_t base[MAX_PATH];
+    const wchar_t* rels[] = {L"\\Android\\Sdk\\platform-tools\\adb.exe", L"\\platform-tools\\adb.exe"};
+    const wchar_t* envs[] = {L"LOCALAPPDATA", L"USERPROFILE"};
+    for (auto e : envs) {
+        if (GetEnvironmentVariableW(e, base, MAX_PATH) == 0) continue;
+        for (auto rel : rels) {
+            std::wstring p = std::wstring(base) + rel;
+            if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            char a[MAX_PATH * 2];
+            if (WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, a, sizeof(a), nullptr, nullptr) > 0) {
+                g_app.adbPath = a;
+                return;
+            }
+        }
+    }
 }
 
 static bool adb(const std::string& args, std::string& out, DWORD* code = nullptr) {
     if (g_app.adbPath.empty()) findAdb();
     if (g_app.adbPath.empty()) { out = "adb.exe not found"; return false; }
-    std::wstring wadb(g_app.adbPath.begin(), g_app.adbPath.end());
-    std::wstring wargs(args.begin(), args.end());
+    auto toWide = [](const std::string& s) {
+        std::wstring w;
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        if (n > 0) { w.resize(n - 1); MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n); }
+        return w;
+    };
+    std::wstring wadb = toWide(g_app.adbPath);
+    std::wstring wargs = toWide(args);
     std::wstring cmd = L"\"" + wadb + L"\" " + wargs;
     DWORD c = 0;
     bool ok = runProcessCapture(cmd, out, c);
@@ -406,6 +437,10 @@ static bool verifyTablet(std::string& err) {
     }
     if (!adbTablet("shell getprop ro.product.device", out) || trim(out) != "nabu") {
         err = "Device guard mismatch (expected nabu, got '" + trim(out) + "')";
+        return false;
+    }
+    if (!adbTablet("shell getprop ro.product.model", out) || trim(out) != "21051182G") {
+        err = "Device guard mismatch (expected model 21051182G, got '" + trim(out) + "')";
         return false;
     }
     return true;
@@ -454,20 +489,26 @@ static void keyTap(WORD vk) {
 }
 
 static std::atomic<bool> g_touchDown{false};
-static void injectTouch(int action, int x, int y) {
-    int sx = 0, sy = 0;
-    if (!streamToScreen(x, y, sx, sy)) return;
-    SetCursorPos(sx, sy);
-    if (action == 0 && !g_touchDown.exchange(true)) {
-        INPUT in{};
-        in.type = INPUT_MOUSE;
-        in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-        SendInput(1, &in, sizeof(INPUT));
-    } else if ((action == 2 || action == 3) && g_touchDown.exchange(false)) {
+static void releaseInjectedTouch() {
+    if (g_touchDown.exchange(false)) {
         INPUT in{};
         in.type = INPUT_MOUSE;
         in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
         SendInput(1, &in, sizeof(INPUT));
+    }
+}
+static void injectTouch(int action, int x, int y) {
+    int sx = 0, sy = 0;
+    bool pos = streamToScreen(x, y, sx, sy);
+    if (pos) SetCursorPos(sx, sy);
+    if (action == 0 && pos && !g_touchDown.exchange(true)) {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        SendInput(1, &in, sizeof(INPUT));
+    } else if (action == 2 || action == 3) {
+        // release even if the UP/CANCEL lands outside the active area (letterbox) so the button never sticks
+        releaseInjectedTouch();
     }
 }
 
@@ -541,6 +582,8 @@ static bool setPrivilege(const char* name) {
 }
 
 static bool savePrimaryScreenshot(std::string& outPath, std::string& err) {
+    static std::mutex shotMu;
+    std::lock_guard<std::mutex> shotLk(shotMu);
     int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
     HDC screen = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(screen);
@@ -568,9 +611,17 @@ static bool savePrimaryScreenshot(std::string& outPath, std::string& err) {
     CreateDirectoryW(dir.c_str(), nullptr);
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wchar_t fn[64];
-    swprintf(fn, 64, L"Limitless_%04d%02d%02d_%02d%02d%02d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    wchar_t fn[96];
+    swprintf(fn, 96, L"Limitless_%04d%02d%02d_%02d%02d%02d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::wstring full = dir + L"\\" + fn;
+    if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        swprintf(fn, 96, L"Limitless_%04d%02d%02d_%02d%02d%02d_%03d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        full = dir + L"\\" + fn;
+        for (int n = 2; n < 1000 && GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES; n++) {
+            swprintf(fn, 96, L"Limitless_%04d%02d%02d_%02d%02d%02d_%03d_%d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, n);
+            full = dir + L"\\" + fn;
+        }
+    }
 
     bool ok = false;
     {
@@ -616,19 +667,35 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
     };
     if (op == "launch_app") {
         std::string path = expandEnv(jsonString(args, "path"));
-        HINSTANCE r = ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        ok = ((INT_PTR)r > 32);
-        msg = ok ? ("launched " + path) : ("launch failed: " + path);
+        std::string low = path;
+        for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
+        if (low != "notepad.exe" && low != "calc.exe" && low != "mspaint.exe") {
+            msg = "launch_app blocked: app not in whitelist";
+        } else {
+            HINSTANCE r = ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            ok = ((INT_PTR)r > 32);
+            msg = ok ? ("launched " + path) : ("launch failed: " + path);
+        }
     } else if (op == "open_url") {
         std::string url = jsonString(args, "url");
-        HINSTANCE r = ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        ok = ((INT_PTR)r > 32);
-        msg = ok ? ("opened " + url) : "open_url failed";
+        if (url != "https://www.youtube.com" && url != "https://open.spotify.com" && url != "https://discord.com/app") {
+            msg = "open_url blocked: URL not in whitelist";
+        } else {
+            HINSTANCE r = ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            ok = ((INT_PTR)r > 32);
+            msg = ok ? ("opened " + url) : "open_url failed";
+        }
     } else if (op == "open_folder") {
         std::string path = expandEnv(jsonString(args, "path"));
-        HINSTANCE r = ShellExecuteA(nullptr, "open", "explorer.exe", path.c_str(), nullptr, SW_SHOWNORMAL);
-        ok = ((INT_PTR)r > 32);
-        msg = ok ? ("opened " + path) : "open_folder failed";
+        char prof[MAX_PATH] = {};
+        DWORD plen = GetEnvironmentVariableA("USERPROFILE", prof, MAX_PATH);
+        if (plen == 0 || path.empty() || _stricmp(path.c_str(), prof) != 0) {
+            msg = "open_folder blocked: path not in whitelist";
+        } else {
+            HINSTANCE r = ShellExecuteA(nullptr, "open", "explorer.exe", path.c_str(), nullptr, SW_SHOWNORMAL);
+            ok = ((INT_PTR)r > 32);
+            msg = ok ? ("opened " + path) : "open_folder failed";
+        }
     } else if (op == "volume") {
         int d = (int)jsonNumber(args, "delta", 0);
         WORD vk = d >= 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN;
@@ -733,6 +800,14 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
         setStatus("Stream stopped from tablet. Press Launch to resume.");
         ok = true;
         msg = "stream stop requested";
+    } else if (op == "stream_start") {
+        if (!g_app.connected.load()) { msg = "PC not connected"; }
+        else if (g_app.mode.load() != 0) { msg = "tablet not in display mode"; }
+        else {
+            PostMessageW(g_hwnd, WM_APP + 13, 0, 0);
+            ok = true;
+            msg = "stream start requested";
+        }
     } else if (op == "asus_profile") {
         msg = "N/A (ASUS ACPI not enabled yet)";
     } else {
@@ -862,6 +937,12 @@ struct Capture {
 
         // Enumerate every attached output on hardware adapters. When a secondary/extended display exists
         // (the Limitless Virtual Display Driver), capture that output; otherwise fall back to the primary display.
+        detectVddDisplay();
+        std::string vddName;
+        {
+            std::lock_guard<std::mutex> lk(g_dispMu);
+            vddName = g_vddDisplay;
+        }
         ComPtr<IDXGIFactory1> factory;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) { llog("capture: CreateDXGIFactory1 failed"); return false; }
         struct Cand {
@@ -904,8 +985,8 @@ struct Capture {
                         char fn[128] = {};
                         WideCharToMultiByte(CP_UTF8, 0, dd.DeviceString, -1, fn, sizeof(fn), nullptr, nullptr);
                         c.friendly = fn;
-                        if (c.friendly.find("Virtual Display") != std::string::npos) c.vdd = true;
                     }
+                    c.vdd = (!vddName.empty() && c.devName == vddName) || c.friendly.find("Virtual Display") != std::string::npos;
                     int cw = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
                     int ch = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
                     llog("capture cand: " + c.devName + " " + std::to_string(cw) + "x" + std::to_string(ch) +
@@ -932,8 +1013,8 @@ struct Capture {
         hr = output1->DuplicateOutput(dev.Get(), &dupl);
         if (FAILED(hr)) { llog("capture: DuplicateOutput failed " + std::to_string((int)hr) + " on " + c.devName); return false; }
         llog("capture: selected " + c.devName + " " + std::to_string(w) + "x" + std::to_string(h) + (c.primary ? " primary" : " secondary") + (c.vdd ? " vdd" : "") + " adapter=" + c.adapterName);
-        if (!c.primary) {
-            {
+        if (c.vdd && !c.primary) {
+            if (c.devName != vddName) {
                 std::lock_guard<std::mutex> lk(g_dispMu);
                 g_vddDisplay = c.devName;
             }
@@ -1504,7 +1585,12 @@ static void streamWorkerThread() {
     if (!cap.init()) {
         setStatus("DXGI Desktop Duplication init failed", "Check GPU driver / display state");
         g_app.streaming.store(false);
+        resetStreamStats();
+        ClipCursor(nullptr);
+        g_app.cursorLocked.store(false);
+        releaseInjectedTouch();
         g_app.workerRunning.store(false);
+        PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
         return;
     }
     g_geo.capW.store(cap.w);
@@ -1525,7 +1611,12 @@ static void streamWorkerThread() {
     if (!enc.init(kStreamW, kStreamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
         setStatus("NVENC init failed", enc.err);
         g_app.streaming.store(false);
+        resetStreamStats();
+        ClipCursor(nullptr);
+        g_app.cursorLocked.store(false);
+        releaseInjectedTouch();
         g_app.workerRunning.store(false);
+        PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
         return;
     }
     std::vector<uint8_t> nv12((size_t)kStreamW * kStreamH * 3 / 2);
@@ -1560,6 +1651,9 @@ static void streamWorkerThread() {
     int holdSecs = 4, calmSecs = 0, calmNeed = 30, observeUpSecs = 0, upFailures = 0;
     int skipWin[3] = {0, 0, 0}, skipWinIdx = 0, skipWinSum = 0;
     bool autoUp = true; // 4 s startup grace
+    uint64_t lastGrabOkUs = nowUs();
+    int grabReinitTries = 0;
+    int encErrStreak = 0;
     auto applyTarget = [&](int newTarget, const std::string& why) -> bool {
         if (newTarget == curBitrate) { g_app.effectiveBitrateMbps.store(curBitrate); return true; }
         uint64_t rb0 = nowUs();
@@ -1568,7 +1662,7 @@ static void streamWorkerThread() {
         llog("bitrate " + std::to_string(curBitrate) + "->" + std::to_string(newTarget) + " (" + why + ") " + (reconf ? "reconfigure ok " : "reconfigure FAIL, full reinit ") + std::to_string((rb1 - rb0) / 1000) + "ms");
         if (!reconf) {
             enc.shutdown();
-            if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)newTarget, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
+            if (!enc.init(kStreamW, kStreamH, curFps, (double)newTarget, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
                 setStatus("NVENC re-init failed", enc.err);
                 return false;
             }
@@ -1699,11 +1793,26 @@ static void streamWorkerThread() {
         bool fresh = false;
         bool grabbed = cap.gpuPath ? cap.grabGpu(fresh) : cap.grab(fresh);
         if (!grabbed) {
-            // wait for first frame
             nextDeadline = now;
+            uint64_t failT = nowUs();
+            if (failT - lastGrabOkUs > 3000000ULL) {
+                if (grabReinitTries < 2) {
+                    grabReinitTries++;
+                    llog("capture stalled; re-init attempt " + std::to_string(grabReinitTries));
+                    if (cap.init()) {
+                        lastGrabOkUs = failT;
+                        // generation changed -> next loop rebinds the encoder (gpu) and resumes frames
+                    } else if (grabReinitTries >= 2) {
+                        setStatus("Capture lost", "Display capture unavailable");
+                        break;
+                    }
+                }
+            }
             Sleep(1);
             continue;
         }
+        lastGrabOkUs = nowUs();
+        grabReinitTries = 0;
         uint64_t tG1 = nowUs();
         bool got = fresh;
         if (fresh) capInSec++;
@@ -1722,9 +1831,21 @@ static void streamWorkerThread() {
             static int encErrLogs = 0;
             if (encErrLogs < 3) { encErrLogs++; llog("encode error: " + enc.err); }
             setStatus("encode error", enc.err);
+            encErrStreak++;
+            if (encErrStreak >= 5) {
+                llog("encoder failed repeatedly; re-initializing");
+                enc.shutdown();
+                if (!enc.init(kStreamW, kStreamH, curFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
+                    setStatus("NVENC re-init failed", enc.err);
+                    break;
+                }
+                forceIdr = true;
+                encErrStreak = 0;
+            }
             Sleep(50);
             continue;
         }
+        encErrStreak = 0;
         bool key = nal.key || forceIdr;
         forceIdr = false;
         encInSec++;
@@ -1862,7 +1983,7 @@ static void streamWorkerThread() {
     g_app.workerRunning.store(false);
     ClipCursor(nullptr);
     g_app.cursorLocked.store(false);
-    g_touchDown.store(false);
+    releaseInjectedTouch();
     PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
 }
 
@@ -1999,8 +2120,10 @@ static void telemetryThread() {
             bool hasM = g_nvml.getMem(g_nvml.dev, &mem) == 0;
             bool hasF = g_nvml.getFan && g_nvml.getFan(g_nvml.dev, &fan) == 0;
 
+            char gname[96] = {};
+            bool hasN = g_nvml.getName && g_nvml.getName(g_nvml.dev, gname, sizeof(gname)) == 0 && gname[0] != 0;
             std::string gj = "[{";
-            gj += "\"name\":\"NVIDIA RTX 4060 Laptop GPU\"";
+            gj += "\"name\":\"" + jsonEscape(hasN ? std::string(gname) : std::string("NVIDIA GPU")) + "\"";
             if (hasU) gj += ",\"util\":" + std::to_string(util.gpu);
             if (hasT) gj += ",\"tempC\":" + std::to_string(tempC);
             if (hasC) gj += ",\"clockMhz\":" + std::to_string(clockMhz);
@@ -2021,17 +2144,21 @@ static void telemetryThread() {
         uint32_t sDrop = live ? g_app.devDropped.load() : 0;
         double sLat = live ? g_app.devE2eAvgUs.load() / 1000.0 : 0.0;
         uint32_t sInFlight = live ? g_app.inFlight.load() : 0;
+        char cpuBuf[32], pingBuf[32], battBuf[32];
+        if (std::isnan(cpu)) strcpy(cpuBuf, "null"); else snprintf(cpuBuf, sizeof(cpuBuf), "%.1f", cpu);
+        if (std::isnan(pingMs)) strcpy(pingBuf, "null"); else snprintf(pingBuf, sizeof(pingBuf), "%.0f", pingMs);
+        if (battPct < 0) strcpy(battBuf, "null"); else snprintf(battBuf, sizeof(battBuf), "%d", battPct);
         snprintf(buf, sizeof(buf),
             "{\"ts\":%llu,\"fps\":{\"game\":null,\"avg\":null,\"low1\":null},"
-            "\"cpu\":{\"util\":%.1f},\"gpu\":%s,"
+            "\"cpu\":{\"util\":%s},\"gpu\":%s,"
             "\"ram\":{\"usedMb\":%d,\"totalMb\":%d},"
-            "\"battery\":{\"percent\":%d,\"ac\":%s},"
-            "\"ping\":{\"host\":\"1.1.1.1\",\"ms\":%.0f},"
+            "\"battery\":{\"percent\":%s,\"ac\":%s},"
+            "\"ping\":{\"host\":\"1.1.1.1\",\"ms\":%s},"
             "\"stream\":{\"live\":%s,\"bitrateMbps\":%.2f,\"targetMbps\":%d,\"presetMbps\":%d,\"captureFps\":%.2f,\"encodeFps\":%.2f,\"sendFps\":%.2f,\"dropped\":%u,\"latencyMs\":%.2f,\"inFlight\":%u,\"encoder\":\"%s\"},"
             "\"power\":{\"syncMode\":\"%s\",\"ac\":%s,\"targetFps\":%d},"
             "\"activeApp\":\"%s\"}",
-            (unsigned long long)nowUs(), std::isnan(cpu) ? -1.0 : cpu, gpuJson.c_str(), ramUsedMb, ramTotalMb,
-            battPct, ac ? "true" : "false", std::isnan(pingMs) ? 0.0 : pingMs,
+            (unsigned long long)nowUs(), cpuBuf, gpuJson.c_str(), ramUsedMb, ramTotalMb,
+            battBuf, ac ? "true" : "false", pingBuf,
             live ? "true" : "false", sMbps, g_app.effectiveBitrateMbps.load(), g_app.bitrateMbps.load(),
             sCap, sEnc, sSend, sDrop, sLat, sInFlight,
             live ? "NVENC HEVC" : "idle",
@@ -2055,7 +2182,9 @@ static void stopStreaming(bool closeSockets) {
     g_app.streaming.store(false);
     ClipCursor(nullptr);
     g_app.cursorLocked.store(false);
-    g_touchDown.store(false);
+    releaseInjectedTouch();
+    g_app.islandExpanded.store(false);
+    for (int i = 0; i < 4; i++) g_app.islandRect[i].store(0);
     updateIslandHookOnUi();
 }
 
@@ -2077,8 +2206,12 @@ static void disconnectAll() {
     g_app.connected.store(false);
     g_app.streaming.store(false);
     g_app.mode.store(0);
+    g_resumePending.store(false);
     ClipCursor(nullptr);
     g_app.cursorLocked.store(false);
+    releaseInjectedTouch();
+    g_app.islandExpanded.store(false);
+    for (int i = 0; i < 4; i++) g_app.islandRect[i].store(0);
     updateIslandHookOnUi();
 }
 
@@ -2092,6 +2225,7 @@ static void resetStreamStats() {
 static bool startVideoStream() {
     if (g_app.streaming.load()) return true;
     if (g_streamThread.joinable()) g_streamThread.join();
+    if (g_videoSock != INVALID_SOCKET) { shutdown(g_videoSock, SD_BOTH); closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
     g_videoSock = connectChannel(kPortVideo, 1, g_app.token.load(), 25);
     if (g_videoSock == INVALID_SOCKET) {
         setStatus("Tablet app not reachable", "Video forward failed. Press Launch again.");
@@ -2575,7 +2709,7 @@ static void uiRender() {
     {
         int effBr = g_app.effectiveBitrateMbps.load();
         int preBr = g_app.bitrateMbps.load();
-        if (effBr != preBr) {
+        if (streaming && effBr != preBr) {
             wchar_t ab[32];
             swprintf(ab, 32, L"AUTO %d", effBr);
             drawText(ab, D2D1::RectF(m + 28 + bpW + 120, 584, w - 40 - 26 - 456 - 70, 632), g_fmtMonoRight.Get(), bAccent.Get());
@@ -2699,11 +2833,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (b.enabled && x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom) {
                     int id = b.id;
                     if (id == 1) {
-                        if (g_app.streaming.load()) {
-                            disconnectAll();
-                            setStatus("Stopped. Press Launch to reconnect.");
-                        } else {
-                            doLaunch();
+                        static ULONGLONG lastPrimaryClick = 0;
+                        ULONGLONG nowTick = GetTickCount64();
+                        if (nowTick - lastPrimaryClick >= 600) {
+                            if (g_app.streaming.load()) {
+                                disconnectAll();
+                                setStatus("Stopped. Press Launch to reconnect.");
+                            } else {
+                                doLaunch();
+                            }
+                            // measure from completion so a double-click queued during a slow doLaunch() is still swallowed
+                            lastPrimaryClick = GetTickCount64();
                         }
                     } else if (id >= 20 && id <= 23) {
                         int mode = id - 20;
@@ -2723,6 +2863,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                     resetStreamStats();
                                     ClipCursor(nullptr);
                                     g_app.cursorLocked.store(false);
+                                    releaseInjectedTouch();
                                     updateIslandHookOnUi();
                                 } else {
                                     g_app.mode.store(0);
@@ -2778,20 +2919,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
                     g_app.streaming.store(false);
                     resetStreamStats();
-                    ClipCursor(nullptr);
-                    g_app.cursorLocked.store(false);
-                    updateIslandHookOnUi();
                 }
+                // always release global input state, even if no worker was running (e.g. Deck cursor lock after a host-UI mode switch)
+                ClipCursor(nullptr);
+                g_app.cursorLocked.store(false);
+                releaseInjectedTouch();
+                g_resumePending.store(false);
+                g_app.islandExpanded.store(false);
+                for (int i = 0; i < 4; i++) g_app.islandRect[i].store(0);
+                updateIslandHookOnUi();
                 setStatus("Disconnected from tablet app. Press Launch to reconnect.");
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_APP + 12: // streaming state changed
+            if (g_resumePending.exchange(false) && g_app.connected.load() && g_app.mode.load() == 0 && !g_app.streaming.load()) {
+                startVideoStream();
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_APP + 13: // device requested streaming resume (mode 0)
-            if (!g_app.streaming.load() && g_app.connected.load()) {
-                startVideoStream();
+            if (g_app.connected.load() && g_app.mode.load() == 0) {
+                if (!g_app.streaming.load()) startVideoStream();
+                else if (g_app.stopWorker.load()) g_resumePending.store(true); // stream_start raced with stream_stop: resume after cleanup
             }
             return 0;
         case WM_TIMER: {

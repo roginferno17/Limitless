@@ -193,7 +193,9 @@ class IslandView(context: Context) : View(context) {
                 handler.removeCallbacks(hoverRunnable)
             }
             St.EXPANDED -> {
-                val over = inZone || (visible && panelFinal().contains(x, y))
+                // The host hides the native cursor while it is over the expanded island (visible=false),
+                // so hover/panel state must be derived from the cursor coordinates, not from 'visible'.
+                val over = zoneRect().contains(x, y) || panelFinal().contains(x, y)
                 if (over) {
                     dismissPending = false
                     handler.removeCallbacks(dismissRunnable)

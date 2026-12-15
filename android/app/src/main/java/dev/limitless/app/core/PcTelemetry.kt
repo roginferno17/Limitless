@@ -49,6 +49,11 @@ object PcTelemetryStore {
     @Volatile var lastUpdateMs: Long = 0
         private set
 
+    /** Drops stale telemetry when the PC link goes away so the UI shows N/A instead of old values. */
+    fun clear() {
+        latest = null
+    }
+
     private fun JSONObject.num(key: String): Double? {
         if (!has(key) || isNull(key)) return null
         val v = optDouble(key, Double.NaN)

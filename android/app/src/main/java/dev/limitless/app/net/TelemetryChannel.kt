@@ -44,19 +44,23 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
                 } catch (t: Throwable) {
                     break
                 }
-                try {
-                    if (!Net.serverHandshake(sock, Proto.CH_TELEMETRY, token)) {
-                        sock.close()
-                        continue
-                    }
-                } catch (t: Throwable) {
+                Thread({
                     try {
-                        sock.close()
-                    } catch (_: Throwable) {
+                        sock.soTimeout = 3000
+                        if (!Net.serverHandshake(sock, Proto.CH_TELEMETRY, token)) {
+                            sock.close()
+                            return@Thread
+                        }
+                        sock.soTimeout = 0
+                    } catch (t: Throwable) {
+                        try {
+                            sock.close()
+                        } catch (_: Throwable) {
+                        }
+                        return@Thread
                     }
-                    continue
-                }
-                Thread({ handle(sock) }, "LimitlessTelemetryConn").apply {
+                    handle(sock)
+                }, "LimitlessTelemetryConn").apply {
                     isDaemon = true
                     start()
                 }

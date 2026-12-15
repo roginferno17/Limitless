@@ -1,10 +1,10 @@
 # Limitless Protocol v1
 
 All multi-byte integers are **little-endian**. Timestamps are microseconds.
-Host clock = monotonic microsecond counter since host process start.
-Device clock = `SystemClock.elapsedRealtimeNanos()/1000`. Clock offset is estimated on the control channel
+Host clock = monotonic microsecond counter since host process start (steady_clock).
+Device clock = `System.nanoTime()/1000`. Clock offset is estimated on the control channel
 (host sends `Ping{t0}`; device answers `Pong{t0,t1,t2}`; host computes offset = ((t0 + t3) - (t1 + t2)) / 2;
-device uses offsetDev = t0 - (t1 + t2) / 2). hostUs = devUs + offset. Pings are sent every ~1 s.
+device uses offsetDev = t0 - (t1 + t2) / 2). hostUs = devUs + offset. Pings are sent every ~500 ms.
 
 ## Channels
 
@@ -60,7 +60,7 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 | 3 | `Cursor` | `i16 x; i16 y; u8 visible; u8 shape; u16 reserved` |
 | 4 | `Touch` | `u8 action; u8 pointerId; u8 tool; u8 buttons; i16 x; i16 y; u16 pressure; i16 tiltX; i16 tiltY; u32 reserved` |
 | 5 | `Key` | `u16 vk; u8 down; u8 modifiers` |
-| 6 | `IslandConfig` | `u16 zoneXCenterPermille; u16 zoneWidthPermille; u16 zoneHeightPx; u16 hoverMs; u16 dismissMs; u16 animMs; u8 flags` |
+| 6 | `IslandConfig` | 16 bytes sent: `u16 zoneXCenterPermille; u16 zoneWidthPermille; u16 zoneHeightPx; u16 hoverMs; u16 dismissMs; u16 animMs; u32 reserved`. Device currently applies hover/dismiss/anim only (zone rect is fixed 34% x 150 px). |
 | 7 | `IslandSuppress` | `u8 suppress` |
 | 8 | `DeckResult` | `u32 reqId; u8 ok; u8 reserved; u16 msgLen; char msg[]` |
 | 9 | `Hotkey` | `u16 id; u16 mods` |
@@ -84,8 +84,11 @@ Counters are cumulative per video session; the device resets them when a new vid
 
 ## 3. Telemetry channel (JSON envelopes, 1 Hz)
 
-Host -> device `type=1` **PcTelemetry**:
-`{"ts":123,"fps":{...},"cpu":{...},"gpu":[...],"ram":{...},"vram":{...},"battery":{...},"ping":{...},"stream":{"bitrateMbps":60,"captureFps":120,"encodeFps":120,"sendFps":120,"dropped":0,"inFlight":1,"latencyMs":11.2,"encoder":"NVENC"},"power":{"syncMode":"auto","ac":true,"targetFps":120}  // syncMode: auto | performance | saver; targetFps follows Adaptive Power Sync,"activeApp":"game.exe"}`
+Host -> device `type=1` **PcTelemetry** (1 Hz):
+```json
+{"ts":123,"fps":{"game":null,"avg":null,"low1":null},"cpu":{"util":12.5},"gpu":[{"name":"NVIDIA GeForce RTX 4060 Laptop GPU","util":12,"tempC":50,"clockMhz":2100,"powerW":20.0,"memUsedMb":1400,"memTotalMb":8192,"fanRpm":0}],"ram":{"usedMb":13200,"totalMb":15900},"battery":{"percent":97,"ac":true},"ping":{"host":"1.1.1.1","ms":24},"stream":{"live":true,"bitrateMbps":19.6,"targetMbps":40,"presetMbps":40,"captureFps":98.0,"encodeFps":120.0,"sendFps":120.0,"dropped":0,"latencyMs":12.4,"inFlight":3,"encoder":"NVENC HEVC"},"power":{"syncMode":"auto","ac":true,"targetFps":120},"activeApp":"explorer.exe"}
+```
+Unavailable numeric fields (`cpu.util`, `battery.percent`, `ping.ms`, GPU subfields) are sent as JSON `null` (never as 0 or -1) so the tablet displays N/A. `syncMode` is `auto` | `performance` | `saver`.
 
 Device -> host `type=2` **TabletTelemetry**:
 `{"ts":123,"battery":{"percent":46,"status":"charging","currentUa":2550000,"voltageMv":...,"tempC":28.7,"chargeCounterUah":3942867},"stream":{"width":1920,"height":1200,"refreshHz":120,"decoder":"OMX.qcom.video.decoder.hevc","presentedFps":119.8,"e2eMs":11.2,"decodeMs":6.4,"drops":0,"resets":0},"ui":{"mode":"SecondaryDisplay"},"app":{"version":"0.1.0"}}`
@@ -95,5 +98,6 @@ Fields that are unsupported are omitted; the UI shows `N/A`.
 ## 4. Security
 
 - All sockets bind 127.0.0.1 only and are reachable solely through adb forward tunnels over USB.
-- Session token handshake on every channel.
-- `DeckExec.op` is validated against a fixed whitelist; arguments are typed JSON with length limits; nothing is ever passed to a shell. No generic shell/exec RPC exists.
+- Session token handshake on every channel; handshakes and sends are time-bounded (host SO_RCVTIMEO 1.5 s, SO_SNDTIMEO video 2.5 s / control 0.4 s / telemetry 1 s; device handshake read timeout 3 s, performed per connection). Token 0 disables the check (dev/manual launch only).
+- `DeckExec.op` is validated against a fixed whitelist; argument values are whitelisted too:
+  `task_manager`, `screenshot`, `open_folder` (only `%USERPROFILE%`), `open_url` (only `https://www.youtube.com`, `https://open.spotify.com`, `https://discord.com/app`), `launch_app` (only `notepad.exe`, `calc.exe`, `mspaint.exe`), `volume` (delta clamped -20..20), `mute_toggle`, `media` (prev/playpause/next/stop), `cursor_lock`, `move_window`, `power_profile` (high/saver), `sleep`/`restart`/`shutdown` (the tablet confirm sheet is the only confirmation; there is no host-side confirm token), `stream_stop`, `stream_start`, `mic_mute` (N/A), `asus_profile` (N/A). Nothing is passed to a shell.
