@@ -388,7 +388,7 @@ class VideoDecoder(
 
     companion object {
         private const val TAG = "LimitlessDec"
-        private const val QUEUE_CAP = 2
-        private const val MAX_IN_FLIGHT = 2
+        private const val QUEUE_CAP = 3
+        private const val MAX_IN_FLIGHT = 6
     }
 }

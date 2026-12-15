@@ -246,3 +246,18 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - Host UI LAPTOP/TABLET buttons and tablet Island `DISPLAY LOCK` RPC both verified (`display_lock ok=1` / second click `ok=0` locked message, no unlock); host UI TABLET button moved cursor to `2880,600`.
 - Persistence: lock survived mode switch and STOP STREAM/disconnectAll; hotkey unlock works while disconnected; exit releases clip.
 ## 6. Phase 10 — game FPS impact matrix (to fill)
+
+
+### Session 16 constant-120 Hz pacing verification (2026-12-15)
+- **Final configuration**: host nanosecond 8,333,333 ns slot grid with bounded phase slew <=0.2 ms/frame and >8 ms stall rebase; `kCreditCap=12` / startup `kPrimeCap=6`; tablet `VideoDecoder` `MAX_IN_FLIGHT=6` / `QUEUE_CAP=3`; rolling 1 s FPS HUD window.
+
+| Run | Host sent | Tablet presented | SF cadence | E2E | Drops / credit skips |
+|---|---|---|---|---|---|
+| Idle 20 s | 119.6-120.4 fps (cap/enc 120.0) | 119.0-120.9 fps | — | 43.9-51.0 ms | 0 / 0 |
+| VDD 120 fps WPF motion + SF 12 s | 119.9-120.1 fps | 117.0-120.8 fps (mostly 120.0-120.8) | mean 8.333 ms / 120.00 fps, max 9.38 ms, 0 >12 ms (7505 intervals) | 50-64 ms | 0 / 0 |
+| Session 14 baseline (historical) | 116-120 fps | 113-121 fps | 120.0 fps (500 intervals) | 28-42 ms | 0 drops / 0-4 skips/s |
+
+- **Decoder lookahead sweep** (host cap 12, ns pacing, queue cap 3): MI2 -> inflight 10-12, credit skips 0-9/s, E2E 80-108 ms; MI3 -> inflight 8-12, E2E 73-96 ms; MI4 -> inflight 8-9, E2E 68-77 ms; MI6 -> inflight 5-8 steady, 0 skips, E2E 44-63 ms. MI6/Q3 selected.
+- **Host loop**: grab ~0.27 ms, encode ~2.65 ms, send ~0.06 ms; capFps 118.9-120.4 (mostly 119.9-120.4); tablet network/control path unaffected; tablet codec errors 0.
+- **Reported FPS**: host UI 120.0 (laptop) / 120.1 (tablet); tablet HUD 119.6 FPS / 59.0 ms E2E / 0 DROP in screenshot; flat dual FPS history. Previously 111-123 due to 250 ms sampling noise.
+- **Behavior**: host maintains 120 Hz cadence independent of source motion; if source content is 60 fps or heavy load slows content, displayed motion naturally follows the source while compositor keeps 120 Hz; adaptive bitrate lowers quality before frame pressure and 60 fps is used only via explicit Adaptive Power Sync or user choice (no silent 60 fps fallback).

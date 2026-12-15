@@ -410,3 +410,26 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Custom keybind**: `HKCU\Software\Limitless\displayLockKey = "Ctrl+Alt+Shift+F9"` -> registered `(configured)`, Ctrl+Alt+Shift+F9 locked/unlocked laptop correctly; value removed -> default `Ctrl+Alt+L (configured)` restored.
 - **Host exit**: closing Limitless window while locked released ClipCursor back to `0,0-3840,1200`.
 - Host UI screenshot verified (no missing glyphs), tablet mode switches with renamed tiles caused 0 crashes, streaming remained ~116-119 fps.
+
+
+## 2026-12-15 - Session 16 (constant 120 Hz on tablet: ns-grid host pacing + deeper jitter absorption + steady FPS HUD)
+
+### Diagnosis
+- SurfaceFlinger composition was already ~120 fps after Session 14, but the host pacing loop used an integer-microsecond absolute deadline that was reset to the actual send time after any >900 us lateness; stalls permanently lost schedule time, so capture/send seconds dipped (115-120 fps) and credit cap 5 skipped 1-4 slots/s. The tablet decoder was also starved at `MAX_IN_FLIGHT=2` / `QUEUE_CAP=2` (occasional underruns appeared as repeated frames / higher lag).
+- Host credit cap 12 with `MAX_IN_FLIGHT` sweeps showed lower lookahead does not reduce latency: MI2 hit the 12 cap (up to 9 credit skips/s, E2E 80-108 ms), MI3/4 had more late releases/backlog (inflight 8-12, E2E 69-96 ms); MI6 absorbed USB/DWM + decoder callback jitter with the lowest steady backlog (inflight 5-8) and zero skips.
+- The 250 ms FPS sample window + 5 ms sleep quantization made the reported tablet FPS bounce 111-123 even when SF was exactly 120.0 fps.
+
+### Fix
+- **Host (`windows/src/app/limitless.cpp`)**:
+  - Nanosecond slot grid `idealSlotNs` using `frameDurNs = 1e9/curFps` (8,333,333 ns at 120 Hz); phase error tracked in `phaseErrNs`; late slots recovered gradually at <=0.2 ms/frame (`kMaxSlewNs=200000`) instead of bursts or resetting cadence; stalls >8 ms rebase (`kRebaseErrNs=8000000`). All paths (credit skip, capture miss, encode error, normal frame) call `advanceSchedule()`.
+  - `paceWait()` pumps GPU Desktop Duplication in 0.5 ms slices whenever >=1.3 ms slack remains, then waits on the high-res waitable timer to 300 us before deadline and spins.
+  - Non-blocking credit limiter `kCreditCap=12`, bounded startup prime depth `kPrimeCap=6` (env `LIMITLESS_CREDIT` override still supported). Steady state `skip=0`; adaptive bitrate ladder / threshold >=24 skips over 3 s unchanged (bitrate still adapts before any frame-rate change; no 60 fps fallback).
+- **Tablet**:
+  - `VideoDecoder`: `MAX_IN_FLIGHT=6`, `QUEUE_CAP=3` (FIFO lockstep release to SurfaceTexture unchanged otherwise). Chosen from the measured sweep as the best zero-underun latency.
+  - `ControlChannel`: `fpsPresented`/`fpsDecoded` computed over a rolling 1 s window (four 250 ms buckets) instead of a single 250 ms bucket, so the HUD/host console show steady ~120.0 instead of sampling noise.
+
+### Verified (2560x1600@120 tablet panel; 1920x1080@144 primary + 1920x1200@120 VDD)
+- **Idle 20 s (fresh app + host)**: host sent 119.6-120.4 fps (capFps 118.9-120.4, capture 120.0, encode 120.0), tablet presented 119.0-120.9 fps, E2E 43.9-51.0 ms, drops 0, **credit skips 0**, inflight 5-6, tablet codec errors 0.
+- **Motion (WPF 120 fps animation on VDD) + SF `--latency` 12 s**: SF 7505 intervals **mean 8.333 ms / 120.00 fps, max 9.38 ms, min 7.47 ms, 0 >12 ms, 0 <6 ms**; host sent 119.9-120.1 fps, devFps 117.0-120.8 (mostly 120.0-120.8), E2E 50-64 ms, drops 0, credit skips 0, inflight 7-10, tablet errors 0.
+- **Screenshots**: host console shows LAPTOP SCREEN 120.0 / TABLET SCREEN 120.1 / CAPTURE 120.0 / ENCODE 120.0 / E2E 60.0 ms / DROPS 0 / IN-FLIGHT 7 with flat dual history; tablet HUD shows ~119.6 FPS / 59.0 ms / 0 DROP and cursor overlay visible at frame (2400,500).
+- No changes to Display Lock, mode switching, Power Sync, RPC whitelist or security controls.

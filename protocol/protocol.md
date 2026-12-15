@@ -44,9 +44,9 @@ Rules:
 - A CONFIG packet is sent before the first keyframe and before every keyframe (the host caches VPS/SPS/PPS from the encoder's `repeatSPSPPS` output and re-sends them). The device queues it as a `BUFFER_FLAG_CODEC_CONFIG` input buffer.
 - Keyframe packets contain an IDR/CRA. While the device is waiting for its first keyframe after init/recovery it discards non-key frames (counted in `dropped`) until a keyframe arrives.
 - The device reader thread applies **blocking backpressure** when its pending queue is full (cap 3): the TCP window closes and the host's send blocks. The host must never send a P-frame that depends on a frame skipped on the device.
-- Static desktop: the host may pause frames and send a keepalive `VFrame` with `payloadSize = 0`.
+- Static desktop: the host keeps the 120 Hz frame cadence (re-encoding the most recent captured frame if the desktop does not change) so the tablet never idles at a lower rate.
 - Device -> host feedback (`VStats`, `RequestIdr`) travels on the control channel, never on the video socket.
-- **Implemented v1.1 credit limiter:** `VStats` carries `u32 renderedSeq` (seq/`presentationTimeUs` of the latest frame released to SurfaceFlinger; `0xFFFFFFFF` = unknown) and is sent at ~100 Hz. The host treats `renderedSeq` as a credit return: outstanding = frames sent after `renderedSeq`; if outstanding >= 6 (feedback-lag included) the host waits up to 4 ms for a credit before skipping that frame slot *before* capture/encode. The device still applies blocking backpressure at pending cap 3 as a second line of defence. `RequestIdr` and new video sessions reset the credit baseline.
+- **Implemented credit limiter:** `VStats` carries `u32 renderedSeq` (seq/`presentationTimeUs` of the latest frame released to SurfaceFlinger; `0xFFFFFFFF` = unknown) and is sent every 5 ms (~200 Hz). The host treats `renderedSeq` as a credit return: outstanding = frames sent after `renderedSeq`; before the first rendered frame the host limits to min(kCreditCap, 6), afterwards 12 (env `LIMITLESS_CREDIT` override for tuning). If outstanding >= cap the host skips that frame slot non-blockingly *before* capture/encode (never compressed refs). The device still applies blocking backpressure at pending cap 3 as a second line of defence. `RequestIdr` and new video sessions reset the credit baseline.
 
 ## 2. Control channel
 

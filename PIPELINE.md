@@ -12,7 +12,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Host `limitless_pattern_host`; 1920×1200@120 HEVC verified 120 fps sustained, 0 drops, 11–25 ms E2E at 25–60 Mbps
 - [x] H.264 slower; bitrate ladder; charging verified during 120 fps runs (20→46 %, 2.55–3.0 A)
 - [~] 2560×1600@120 borderline (~118–120 fps @60 Mbps w/ latency drift; ~110 fps @110–120 Mbps)
-- [x] Host-side in-flight credit limiter (VStats v1.1 44-byte `renderedSeq`, sent ~200 Hz; cap 5, non-blocking slot skip) + 4-slot BGRA capture jitter ring + late-frame 8.33 ms grid restart; session 14: sent 116-120 fps, 0 drops, E2E 28-42 ms, 0 false adaptive steps
+- [x] Host-side in-flight credit limiter (VStats v1.1 44-byte `renderedSeq`, sent ~200 Hz; cap 12 with startup prime cap 6, non-blocking slot skip) + 4-slot BGRA capture jitter ring + nanosecond 8.33 ms slot grid with <=0.2 ms/frame bounded slew and >8 ms stall rebase; session 16: sent ~120.0 fps, tablet presented ~119-121, 0 drops, 0 credit skips/s, E2E 44-63 ms, SF 120.00 fps max 9.38 ms, 0 >12 ms
 - [x] 5-minute extended-display soak: 119.88 fps sent/presented, 0 drops, E2E p50 20.0 / p95 30.8 / max 38.1 ms, 0 false adaptive steps (BENCHMARKS §4)
 - [ ] 30–60 min continuous soak + external glass-to-glass latency
 
@@ -66,5 +66,6 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Adaptive bitrate/quality ladder (bitrate adapts before frame-rate pressure) — BENCHMARKS §4
 - [x] D3D11 zero-copy NVENC pipeline (VideoProcessor BGRA→NV12 + DIRECTX input) — BENCHMARKS §3.2
 - [x] Real 120 Hz feel fixes (2026-12-15): non-blocking credit cap + capture jitter ring + GL continuous vsync swap + lockstep one-frame-per-vsync decoder release + 250 Hz cursor; SurfaceFlinger --latency 120.0 fps max <9 ms, 0 outliers (BENCHMARKS Session 14)
+- [x] Constant 120 Hz tablet presentation (2026-12-15 Session 16): ns-grid host pacing + bounded slew, credit cap 12/prime 6, `VideoDecoder` `MAX_IN_FLIGHT=6`/`QUEUE_CAP=3`, rolling 1 s FPS HUD; SurfaceFlinger 7505 intervals 120.00 fps max 9.38 ms 0 >12 ms, 0 credit skips (BENCHMARKS Session 16)
 - [ ] QSV (oneVPL) encoder A/B, dynamic 2560×1600@120 stream mode, 30–60 min soak + external glass-to-glass
 ## Phase 11 — Final release `[ ]`

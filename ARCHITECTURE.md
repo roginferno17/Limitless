@@ -56,17 +56,18 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
    The stream worker pumps Duplication during its pacing idle window into a 4-slot BGRA ring (max 2 newest queued,
    2-frame prefill); each 8.33ms send slot converts one queued frame to NV12 via a pre-created VideoProcessor input
    view and flushes once before NVENC. This absorbs DWM/VDD delivery jitter (mixed 144Hz primary / 120Hz VDD) so every
-   encoded frame is fresh. Stream worker runs `THREAD_PRIORITY_HIGHEST`, high-res waitable-timer pacing with 300us spin,
-   restarts the 8.33ms grid after stalls instead of catch-up bursts, and uses a non-blocking in-flight cap (5) with
-   adaptive bitrate pressure threshold >=24 skips/3s (normal latency-cap skips 2-4/s do not change quality).
+   encoded frame is fresh. Stream worker runs `THREAD_PRIORITY_HIGHEST`; the high-res waitable-timer pacing loop keeps an
+   exact nanosecond slot grid (`frameDurNs`), recovers lateness gradually (<=0.2 ms/frame bounded slew, >8 ms stalls
+   rebase) instead of catch-up bursts, and uses a non-blocking in-flight cap (12; startup prime cap 6) with adaptive
+   bitrate pressure threshold >=24 skips/3s (steady state holds 0 skips/s).
 2. **Convert** BGRA→NV12 on GPU (compute/pixel shader, same adapter).
 3. **Encode** NVENC (D3D11 registered NV12 texture, zero copy) or QSV (oneVPL D3D11 allocator on iGPU).
    HEVC Main, ULTRA_LOW_LATENCY tuning, P1–P3, CBR, no B-frames, lookahead off, VBV = 1 frame,
    repeatSPSPPS, intra-refresh (no periodic IDR except start/recovery), AUD off.
 4. **Packetize**: `[VFrameHeader | Annex-B AU]`; config (VPS/SPS/PPS) packet before start and before every IDR.
-5. **Pace/backpressure**: bounded frame ring; device replies `VStats` (consumed seq, decode/present queue depth)
-   every 250 ms; if backlog builds, host drops *new capture* before encoding (never compressed refs).
-   Decoder overflow ⇒ `REQUEST_IDR`.
+5. **Pace/backpressure**: bounded frame ring; device sends `VStats` every 5 ms (~200 Hz) with consumed seq / renderedSeq
+   / decode-present queue; before the first rendered frame the host primes at most 6 frames, then caps outstanding at 12
+   and skips *new capture* non-blockingly when full (never compressed refs). Decoder overflow ⇒ `REQUEST_IDR`.
 
 ## 5. Android decode
 
@@ -74,7 +75,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 - Keys: `KEY_LOW_LATENCY=1`, `KEY_OPERATING_RATE=Integer.MAX_VALUE`, `KEY_PRIORITY=0`.
 - **Output path: MediaCodec → SurfaceTexture (external OES) → `VideoGlView` (GLSurfaceView, one textured quad,
   `RENDERMODE_CONTINUOUSLY` + lockstep one-frame-per-vsync release).**
-  `VideoDecoder` keeps decoded output buffers in a FIFO queue (`MAX_IN_FLIGHT=2`, `QUEUE_CAP=2`) and the renderer calls
+  `VideoDecoder` keeps decoded output buffers in a FIFO queue (`MAX_IN_FLIGHT=6`, `QUEUE_CAP=3`) and the renderer calls
   `AppState.releaseNextDecoded` once per draw, so exactly one decoded frame is released to the SurfaceTexture per panel
   vsync while the GL thread swaps a buffer every vsync. This produced a verified SurfaceFlinger `--latency` cadence of
   mean 8.33 ms / 120.0 fps, max <9 ms, 0 intervals >12 ms over 500 samples. A direct MediaCodec NV12 SurfaceView overlay
@@ -84,8 +85,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 - Display refresh is selected only with `window.attributes.preferredDisplayModeId` (mode 1 = 120 Hz, mode 2 = 60 Hz);
   `Surface.setFrameRate()` hints are intentionally not used (HyperOS treats them as producer caps on this device).
   `FLAG_KEEP_SCREEN_ON` is set.
-- Stats: decoded, rendered, dropped, queued, latency (host clock synced via control channel); `lastPresentedUs` drives
-  the foreground/background stream pause logic.
+- Stats: decoded, rendered, dropped, queued, latency (host clock synced via control channel); `fpsPresented`/`fpsDecoded`
+  are rolling 1 s averages (four 250 ms buckets); `lastPresentedUs` drives the foreground/background stream pause logic.
 
 ## 6. Display integration (Windows)
 

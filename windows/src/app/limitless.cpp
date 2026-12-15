@@ -136,6 +136,12 @@ static uint64_t nowUs() {
     return (uint64_t)duration_cast<microseconds>(steady_clock::now() - start).count();
 }
 
+static uint64_t nowNs() {
+    using namespace std::chrono;
+    static const auto start = steady_clock::now();
+    return (uint64_t)duration_cast<nanoseconds>(steady_clock::now() - start).count();
+}
+
 static void setStatus(const std::string& s, const std::string& err = "") {
     std::lock_guard<std::mutex> lk(g_app.statusMu);
     g_app.status = s;
@@ -2220,7 +2226,12 @@ static void streamWorkerThread() {
     pkt.reserve(2 << 20);
     std::atomic<uint32_t> seq{0};
     uint64_t frameDurUs = (uint64_t)(1000000.0 / curFps + 0.5);
-    uint64_t nextDeadline = nowUs();
+    uint64_t frameDurNs = 1000000000ULL / (uint64_t)curFps;
+    uint64_t idealSlotNs = nowNs();
+    uint64_t nextDeadlineNs = idealSlotNs;
+    uint64_t phaseErrNs = 0;
+    const int64_t kMaxSlewNs = 200000; // spread stall recovery over following frames at <=0.2 ms/frame (no bursts)
+    const int64_t kRebaseErrNs = 8000000; // a stall >8 ms rebases the cadence grid instead of sprinting
     bool firstFrameLogged = false;
     bool forceIdr = false;
     uint64_t caps = 0, encs = 0, sends = 0;
@@ -2229,7 +2240,8 @@ static void streamWorkerThread() {
     uint32_t capInSec = 0, encInSec = 0, sendInSec = 0;
     uint32_t skipsInSec = 0;
     bool resetStats = true;
-    int64_t kCreditCap = 5; // max frames sent but not yet rendered on the tablet (env LIMITLESS_CREDIT overrides for tuning)
+    int64_t kCreditCap = 12; // max frames sent but not yet rendered on the tablet after startup (env LIMITLESS_CREDIT overrides)
+    const int64_t kPrimeCap = 6; // bounded startup/prime depth: keeps latency low while filling the pipeline once
     {
         wchar_t cb[16];
         if (GetEnvironmentVariableW(L"LIMITLESS_CREDIT", cb, 16) > 0) {
@@ -2278,14 +2290,14 @@ static void streamWorkerThread() {
             // Pump Desktop Duplication during the idle window so lumpy DWM/VDD frame delivery is
             // queued into the capture jitter buffer instead of surfacing as duplicates on the tablet.
             while (true) {
-                int64_t rem = (int64_t)nextDeadline - (int64_t)nowUs();
+                int64_t rem = (int64_t)nextDeadlineNs - (int64_t)nowNs();
                 if (rem <= 0) return;
-                if (rem > 1300) {
+                if (rem > 1300000) {
                     // Only pump while enough slack remains; never let a capture pump overrun the deadline.
                     cap.pumpGpu();
-                    rem = (int64_t)nextDeadline - (int64_t)nowUs();
+                    rem = (int64_t)nextDeadlineNs - (int64_t)nowNs();
                     if (rem <= 0) return;
-                    if (rem > 1300) {
+                    if (rem > 1300000) {
                         if (hPace) {
                             LARGE_INTEGER due;
                             due.QuadPart = -5000; // 0.5 ms slices, then poll capture again
@@ -2298,40 +2310,44 @@ static void streamWorkerThread() {
                     }
                 }
                 if (hPace) {
-                    int64_t waitUs = rem - 300;
-                    if (waitUs > 0) {
+                    int64_t waitNs = rem - 300000;
+                    if (waitNs > 0) {
                         LARGE_INTEGER due;
-                        due.QuadPart = -(LONGLONG)(waitUs * 10);
+                        LONGLONG ticks = (LONGLONG)((waitNs + 99) / 100);
+                        if (ticks < 1) ticks = 1;
+                        due.QuadPart = -ticks;
                         if (SetWaitableTimer(hPace, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(hPace, 120);
                     }
-                    while ((int64_t)nextDeadline - (int64_t)nowUs() > 0) YieldProcessor();
+                    while ((int64_t)nextDeadlineNs - (int64_t)nowNs() > 0) YieldProcessor();
                     return;
                 } else {
-                    if (rem > 1800) Sleep((DWORD)((rem - 900) / 1000));
-                    else if (rem > 250) Sleep(0);
+                    if (rem > 1800000) Sleep((DWORD)((rem - 900000) / 1000000));
+                    else if (rem > 250000) Sleep(0);
                     else YieldProcessor();
                     continue;
                 }
             }
         }
-        int64_t rem = (int64_t)nextDeadline - (int64_t)nowUs();
+        int64_t rem = (int64_t)nextDeadlineNs - (int64_t)nowNs();
         if (rem <= 0) return;
         if (hPace) {
-            int64_t waitUs = rem - 300;
-            if (waitUs > 0) {
+            int64_t waitNs = rem - 300000;
+            if (waitNs > 0) {
                 LARGE_INTEGER due;
-                due.QuadPart = -(LONGLONG)(waitUs * 10);
+                LONGLONG ticks = (LONGLONG)((waitNs + 99) / 100);
+                if (ticks < 1) ticks = 1;
+                due.QuadPart = -ticks;
                 if (SetWaitableTimer(hPace, &due, 0, nullptr, nullptr, FALSE)) {
                     WaitForSingleObject(hPace, 120);
                 }
             }
-            while ((int64_t)nextDeadline - (int64_t)nowUs() > 0) YieldProcessor();
+            while ((int64_t)nextDeadlineNs - (int64_t)nowNs() > 0) YieldProcessor();
         } else {
             while (true) {
-                int64_t r2 = (int64_t)nextDeadline - (int64_t)nowUs();
+                int64_t r2 = (int64_t)nextDeadlineNs - (int64_t)nowNs();
                 if (r2 <= 0) break;
-                if (r2 > 1800) Sleep((DWORD)((r2 - 900) / 1000));
-                else if (r2 > 250) Sleep(0);
+                if (r2 > 1800000) Sleep((DWORD)((r2 - 900000) / 1000000));
+                else if (r2 > 250000) Sleep(0);
                 else YieldProcessor();
             }
         }
@@ -2346,22 +2362,30 @@ static void streamWorkerThread() {
             SwitchToThread();
         }
         llog("capture prefill frames=" + std::to_string(cap.ringCount) + " took=" + std::to_string((nowUs() - tPre) / 1000) + "ms");
-        nextDeadline = nowUs();
+        idealSlotNs = nowNs();
+        nextDeadlineNs = idealSlotNs;
     }
     while (!g_app.stopWorker.load() && g_app.running.load()) {
-        uint64_t schedDeadline = nextDeadline;
-        uint64_t now = nowUs();
-        if (now < nextDeadline) {
+        uint64_t actualNs = nowNs();
+        if (actualNs < nextDeadlineNs) {
             paceWait();
-            now = nowUs();
-        } else if (now > nextDeadline + frameDurUs * 2) {
-            schedDeadline = now;
-            nextDeadline = now;
-        } else {
-            now = nowUs();
+            actualNs = nowNs();
         }
-        uint64_t loopStartUs = now;
-        bool loopLate = loopStartUs > schedDeadline + 900;
+        uint64_t now = nowUs();
+        int64_t rawErr = (int64_t)actualNs - (int64_t)idealSlotNs;
+        if (rawErr > kRebaseErrNs) {
+            idealSlotNs = actualNs;
+            phaseErrNs = 0;
+        } else if (rawErr > 0) {
+            phaseErrNs = (uint64_t)rawErr;
+        } else {
+            phaseErrNs = 0;
+        }
+        auto advanceSchedule = [&]() {
+            idealSlotNs += frameDurNs;
+            uint64_t catchup = phaseErrNs < (uint64_t)kMaxSlewNs ? phaseErrNs : (uint64_t)kMaxSlewNs;
+            nextDeadlineNs = idealSlotNs + (phaseErrNs - catchup);
+        };
 
         // capture re-init (VDD refresh/topology change) invalidates GPU D3D11 device/textures -> rebind encoder
         if (cap.generation != capGen) {
@@ -2406,7 +2430,10 @@ static void streamWorkerThread() {
             if (!okFps) { setStatus("NVENC fps re-init failed", enc.err); break; }
             curFps = wantFps;
             frameDurUs = (uint64_t)(1000000.0 / curFps + 0.5);
-            nextDeadline = nowUs();
+            frameDurNs = 1000000000ULL / (uint64_t)curFps;
+            idealSlotNs = nowNs();
+            nextDeadlineNs = idealSlotNs;
+            phaseErrNs = 0;
             forceIdr = true;
             holdSecs = 6; // decoder/panel settle time after a refresh switch
             skipWin[0] = skipWin[1] = skipWin[2] = 0; skipWinSum = 0;
@@ -2419,13 +2446,15 @@ static void streamWorkerThread() {
         {
             uint32_t nextSeq = seq.load();
             int64_t r = g_app.renderedSeq.load();
-            int64_t outstanding = (r >= 0 && r < (int64_t)nextSeq) ? ((int64_t)nextSeq - 1 - r) : -1;
-            if (outstanding >= kCreditCap) {
+            // Frames sent but not yet released to the display: nextSeq frames sent (0..nextSeq-1); r=-1 => none rendered.
+            int64_t outstanding = (int64_t)nextSeq - 1 - r;
+            if (outstanding < 0) outstanding = 0;
+            int64_t capNow = (r < 0) ? std::min(kCreditCap, kPrimeCap) : kCreditCap;
+            if (outstanding >= capNow) {
                 skipsInSec++;
                 g_app.creditSkips.fetch_add(1);
                 g_app.inFlight.store((uint32_t)outstanding);
-                nextDeadline += frameDurUs;
-                if (loopLate) nextDeadline = loopStartUs + frameDurUs;
+                advanceSchedule();
                 continue;
             }
             now = nowUs();
@@ -2450,7 +2479,7 @@ static void streamWorkerThread() {
             grabbed = cap.grab(fresh);
         }
         if (!grabbed) {
-            nextDeadline = now;
+            advanceSchedule();
             uint64_t failT = nowUs();
             if (failT - lastGrabOkUs > 3000000ULL) {
                 if (grabReinitTries < 2) {
@@ -2499,6 +2528,7 @@ static void streamWorkerThread() {
                 encErrStreak = 0;
             }
             Sleep(50);
+            advanceSchedule();
             continue;
         }
         encErrStreak = 0;
@@ -2629,11 +2659,9 @@ static void streamWorkerThread() {
                 }
             }
         }
-        nextDeadline += frameDurUs;
-        // If this frame started late (scheduler/encode/IO stall), do not compress the next interval
-        // to catch up: restart the 8.33 ms cadence from the actual send time. Prevents bursty catch-up
-        // transmits that surface as decoder/render jitter on the tablet.
-        if (loopLate) nextDeadline = loopStartUs + frameDurUs;
+        // Keep the exact 120.000 Hz average grid. Any lateness is recovered gradually (<=0.2 ms per
+        // following frame) instead of bursting or losing time permanently; big stalls rebase.
+        advanceSchedule();
         (void)caps; (void)encs; (void)sends; (void)sentFrames; (void)resetStats;
     }
     cap.unmap();

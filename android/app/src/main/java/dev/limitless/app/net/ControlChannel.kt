@@ -209,19 +209,40 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         var prevDecoded = AppState.stats.decoded
         var prevBytes = AppState.stats.bytesInWindow
         var prevTime = AppState.nowUs()
+        // Presented/decoded rates are reported over a rolling 1 s window (four 250 ms buckets) so the
+        // HUD reflects steady 120 Hz cadence instead of sampling quantization noise.
+        val winDt = LongArray(4)
+        val winPres = LongArray(4)
+        val winDec = LongArray(4)
+        var winIdx = 0
+        var winN = 0
         while (current === s) {
             Thread.sleep(5)
             if (current !== s) break
             val st = AppState.stats
             val now = AppState.nowUs()
-            if (now - prevTime >= 250_000L) {
-                val dt = (now - prevTime).coerceAtLeast(1L) / 1_000_000.0
+            val dtUs = now - prevTime
+            if (dtUs >= 250_000L) {
                 val pres = st.presented
                 val dec = st.decoded
                 val bytes = st.bytesInWindow
-                st.fpsPresented = ((pres - prevPresented) / dt).toFloat().coerceAtLeast(0f)
-                st.fpsDecoded = ((dec - prevDecoded) / dt).toFloat().coerceAtLeast(0f)
-                st.bitrateKbps = (((bytes - prevBytes) * 8L) / 1000.0 / dt).toLong().coerceAtLeast(0L)
+                winDt[winIdx] = dtUs
+                winPres[winIdx] = pres - prevPresented
+                winDec[winIdx] = dec - prevDecoded
+                winIdx = (winIdx + 1) % winDt.size
+                if (winN < winDt.size) winN++
+                var sumDt = 0L
+                var sumPres = 0L
+                var sumDec = 0L
+                for (i in 0 until winN) {
+                    sumDt += winDt[i]
+                    sumPres += winPres[i]
+                    sumDec += winDec[i]
+                }
+                val dt = sumDt.coerceAtLeast(1L) / 1_000_000.0
+                st.fpsPresented = (sumPres / dt).toFloat().coerceAtLeast(0f)
+                st.fpsDecoded = (sumDec / dt).toFloat().coerceAtLeast(0f)
+                st.bitrateKbps = (((bytes - prevBytes) * 8L) / 1000.0 / (dtUs / 1_000_000.0)).toLong().coerceAtLeast(0L)
                 prevPresented = pres
                 prevDecoded = dec
                 prevBytes = bytes
