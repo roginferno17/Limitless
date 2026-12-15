@@ -20,7 +20,7 @@ import kotlin.concurrent.thread
 /** Implemented by MainActivity to receive control events on the Android UI thread. */
 interface ControlListener {
     fun onSetMode(mode: Int) {}
-    fun onCursor(x: Int, y: Int, visible: Boolean) {}
+    fun onCursor(x: Int, y: Int, visible: Boolean, shape: Int) {}
     fun onHostTouch(action: Int, x: Int, y: Int) {}
     fun onIslandConfig(hoverMs: Int, dismissMs: Int, animMs: Int) {}
     fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {}
@@ -144,7 +144,8 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         val x = bb.getShort(0).toInt()
                         val y = bb.getShort(2).toInt()
                         val vis = (bb.get(4).toInt() and 0xFF) != 0
-                        listener?.onCursor(x, y, vis)
+                        val shape = bb.get(5).toInt() and 0xFF
+                        listener?.onCursor(x, y, vis, shape)
                     }
                     Proto.T_TOUCH -> if (p.size >= 8) {
                         val action = bb.get(0).toInt() and 0xFF

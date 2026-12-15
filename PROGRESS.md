@@ -736,3 +736,28 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Toggle off/restore**: logged `virtual camera removed hr=0`, `re-enable laptop webcam(s) (tablet toggle) ok`, `override stopped (tablet toggle); laptop webcam restored`, backup cleared, `USB2.0 HD UVC WebCam OK`, Android camera frames stopped; tablet stream returned to 120 Hz (SF 8,333,333 ns) / 120 fps / 0 skips, bitrate recovered 25->40 Mbps.
 - **Crash recovery**: force-killed host while active -> webcam stayed disabled, backup remained, virtual camera disappeared (`MFEnumDeviceSources` count=0); restart logged `camera: recovering laptop webcam state after previous exit` + `re-enable laptop webcam(s) (startup recovery) ok`, backup cleared, webcam OK, stream resumed 120 fps.
 - **Known platform limitation (measured & documented)**: while tablet camera is active, MIUI drops the tablet panel from 120 Hz (mode 1, SF 8.33 ms) to 60 Hz (mode 2, SF 16.67 ms) even when `preferredDisplayModeId` is re-asserted; host flow-control follows ~60 fps / ~200 ms E2E and adaptive bitrate steps 40->25, then recovers to 120 Hz / 40 Mbps after camera off. Host `targetFps` remains 120 (no code fps fallback); note logged and documented. CAMERA permission tested with `pm grant`; runtime request code implemented for normal users.
+
+## 2026-12-15 - Session 30 (Toggleable Display Lock hotkeys + HD vector cursor shapes on tablet)
+
+### Request
+- Pressing `Ctrl+[` again should release the lock (detoggle); same for `Ctrl+]` and `[ + ]` — all should be toggleable functions.
+- Tablet cursor did not change to the I-beam over typable elements or the pointing-hand/finger over clickable elements.
+- The arrow on the tablet looked ugly/non-HD: the black outer outline was too thick and too blurry.
+
+### Fix
+- **Display Lock toggles (`windows/src/app/limitless.cpp`)**:
+  - `handleDisplayLockLaptopHotkey`: if already locked to Laptop (`kind==1`), `releaseDisplayLock("hotkey Ctrl+[")`; otherwise lock/switch to Laptop.
+  - `handleDisplayLockTabletHotkey`: if already locked to Tablet (`kind==2`), `releaseDisplayLock("hotkey Ctrl+]")`; otherwise lock/switch to Tablet.
+  - `handleDisplayLockChordHotkey`: if any lock is active, release it (`hotkey [ + ]`); otherwise lock display under cursor. `Ctrl+Alt+L` remains toggle/unlock. Target switches (e.g., Laptop -> Tablet via `Ctrl+]`) still work.
+- **Cursor shape detection (host)**:
+  - `cursorSenderThread` loads standard shared cursor handles (`LoadCursorA` IDC_ARROW, IBEAM, WAIT, CROSS, UPARROW, SIZENWSE, SIZENESW, SIZEWE, SIZENS, SIZEALL, NO, HAND, APPSTARTING, HELP) once and maps `GetCursorInfo().hCursor` to shape codes (0 arrow, 1 I-beam/text, 2 hand/finger, 3 crosshair, 4 NS, 5 WE, 6 NWSE, 7 NESW, 8 move, 9 wait, 10 help, 11 up-arrow, 12 unavailable; unknown custom cursors fall back to arrow).
+  - `T_CURSOR` now populates the `shape` byte (offset 5) and sends whenever position, visibility or shape changes (`g_lastCursorShape`); reset on stream start.
+- **Cursor shape + HD rendering (Android)**:
+  - `ControlChannel` parses shape byte; `ControlListener.onCursor(x,y,visible,shape)`, `MainActivity.onCursor/applyCursor` pass shape to `CursorView.updateCursor`.
+  - Rewrote `CursorView` drawing: hardware-antialiased vector shapes drawn at high resolution (`k=1.55*u`) — crisp arrow, white I-beam with thin dark outline, union-path pointing hand, crosshair, double-headed resize arrows at 0/45/-45/90 deg, four-way move, busy ring, up arrow, unavailable; no blurry shadow, outline reduced to ~2.1 px final (`strokeWidth` grid 1.35) vs previous ~5.3 px stroke + ~10 px shadow. Cursor invalidation bounds cover all shapes; shape changes invalidate at same position.
+- **Docs**: protocol Cursor shape values; ARCHITECTURE inputs/display lock; SECURITY toggle wording; PIPELINE; BENCHMARKS.
+
+### Verified
+- **Display Lock toggles**: `Ctrl+[` lock Laptop -> same again release; `Ctrl+]` lock Tablet (cursor centered 2880,600) -> same again release; `Ctrl+[` then `Ctrl+]` switched target -> `Ctrl+]` released; `[ + ]` chord locked Laptop (`0,0-1920,1080`) -> same chord again released (`0,0-3840,1200`). Log lines `released from ... by hotkey Ctrl+[ / Ctrl+] / [ + ]`.
+- **Cursor shapes on tablet (screenshots, 2560x1600)**: over OpenCode input text box -> crisp I-beam (light stem + thin dark outline); over blue `BENCHMARKS.md` link -> clean white pointing-hand/finger; over background -> new HD arrow with thin outline and no blurry border/halo. Shapes update at hotspot on change.
+- **Final state**: display lock unlocked, host running, APK installed on `dd5697a0`, Secondary Display streaming ~120 fps / 0 drops.

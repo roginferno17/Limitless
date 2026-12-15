@@ -83,7 +83,7 @@ Envelope for every message on control and telemetry: `u16 type; u16 flags; u32 l
 |---|---|---|
 | 1 | `Ping` | `u64 t0` (host us) |
 | 2 | `SetMode` | `u8 mode (0=SecondaryDisplay, 1=SixEyes, 2=ControlDeck, 3=Hybrid); u8 flags; u16 reserved` |
-| 3 | `Cursor` | `i16 x; i16 y; u8 visible; u8 shape; u16 reserved` |
+| 3 | `Cursor` | `i16 x; i16 y; u8 visible; u8 shape (0 arrow/default, 1 I-beam/text, 2 hand/finger, 3 crosshair, 4 size NS, 5 size WE, 6 size NWSE, 7 size NESW, 8 move/size-all, 9 wait/busy, 10 help, 11 up-arrow, 12 unavailable/no); u16 reserved` |
 | 4 | `Touch` | `u8 action; u8 pointerId; u8 tool; u8 buttons; i16 x; i16 y; u16 pressure; i16 tiltX; i16 tiltY; u32 reserved` |
 | 5 | `Key` | `u16 vk; u8 down; u8 modifiers` |
 | 6 | `IslandConfig` | 16 bytes sent: `u16 zoneXCenterPermille; u16 zoneWidthPermille; u16 zoneHeightPx; u16 hoverMs; u16 dismissMs; u16 animMs; u32 reserved`. Device applies all six values (zone center/width in permille of view width, zone height in stream-height px, hover/dismiss/anim in ms). |

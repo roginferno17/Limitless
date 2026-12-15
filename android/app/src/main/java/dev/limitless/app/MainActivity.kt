@@ -237,23 +237,23 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         runOnUiThread { applyMode(mode) }
     }
 
-    override fun onCursor(x: Int, y: Int, visible: Boolean) {
+    override fun onCursor(x: Int, y: Int, visible: Boolean, shape: Int) {
         runOnUiThread {
             if (root.width <= 1 || root.height <= 1) {
-                root.postOnAnimation { if (root.width > 1 && root.height > 1) applyCursor(x, y, visible) }
+                root.postOnAnimation { if (root.width > 1 && root.height > 1) applyCursor(x, y, visible, shape) }
                 return@runOnUiThread
             }
-            applyCursor(x, y, visible)
+            applyCursor(x, y, visible, shape)
         }
     }
 
-    private fun applyCursor(x: Int, y: Int, visible: Boolean) {
+    private fun applyCursor(x: Int, y: Int, visible: Boolean, shape: Int) {
         val vw = root.width.coerceAtLeast(1).toFloat()
         val vh = root.height.coerceAtLeast(1).toFloat()
         val (sw, sh) = streamSize()
         val vx = x * vw / sw
         val vy = y * vh / sh
-        cursorView.updateCursor(vx, vy, visible)
+        cursorView.updateCursor(vx, vy, visible, shape)
         // Island hover/pointer handling works in every mode (Secondary Display, Six Eyes, Deck, Hybrid).
         island.onHostCursor(vx, vy, visible)
     }

@@ -899,8 +899,13 @@ static void handleDisplayLockHotkey() {
     lockCurrentDisplayAtCursor("hotkey");
 }
 
-// Ctrl+[: lock cursor to the Laptop / primary display (moves it there if needed; switches an active lock).
+// Ctrl+[: toggle Laptop / primary display lock (lock it, switch from another display, or unlock if already
+// locked to Laptop).
 static void handleDisplayLockLaptopHotkey() {
+    if (displayLockActive() && displayLockKind() == 1) {
+        releaseDisplayLock("hotkey Ctrl+[");
+        return;
+    }
     DisplayTarget t;
     if (!resolveLaptopDisplay(t)) {
         llog("display lock: Ctrl+[ found no laptop display");
@@ -910,8 +915,13 @@ static void handleDisplayLockLaptopHotkey() {
     if (!applyDisplayLock(t, true, "hotkey Ctrl+[", err)) llog("display lock: " + err);
 }
 
-// Ctrl+]: lock cursor to the Tablet / VDD display (moves it there if needed; switches an active lock).
+// Ctrl+]: toggle Tablet / VDD display lock (lock it, switch from another display, or unlock if already
+// locked to Tablet).
 static void handleDisplayLockTabletHotkey() {
+    if (displayLockActive() && displayLockKind() == 2) {
+        releaseDisplayLock("hotkey Ctrl+]");
+        return;
+    }
     DisplayTarget t;
     if (!resolveTabletDisplay(t)) {
         llog("display lock: Ctrl+] found no tablet display");
@@ -921,8 +931,12 @@ static void handleDisplayLockTabletHotkey() {
     if (!applyDisplayLock(t, true, "hotkey Ctrl+]", err)) llog("display lock: " + err);
 }
 
-// [ + ] chord: lock cursor to whichever display currently contains it (no unlock; Ctrl+Alt+L unlocks).
+// [ + ] chord: toggle lock on whichever display currently contains the cursor (second press releases).
 static void handleDisplayLockChordHotkey() {
+    if (displayLockActive()) {
+        releaseDisplayLock("hotkey [ + ]");
+        return;
+    }
     lockCurrentDisplayAtCursor("hotkey [ + ]");
 }
 
@@ -3678,7 +3692,46 @@ struct Encoder {
 // ============================================================================ streaming worker
 static uint64_t g_dbgGrabUs = 0, g_dbgConvUs = 0, g_dbgEncUs = 0, g_dbgSendUs = 0;
 static uint32_t g_dbgFrames = 0;
-static std::atomic<int> g_lastCursorX{-1}, g_lastCursorY{-1}, g_lastCursorVis{0};
+static std::atomic<int> g_lastCursorX{-1}, g_lastCursorY{-1}, g_lastCursorVis{0}, g_lastCursorShape{-1};
+struct StdCursors {
+    HCURSOR arrow = nullptr, ibeam = nullptr, wait = nullptr, cross = nullptr, up = nullptr;
+    HCURSOR sizenwse = nullptr, sizenesw = nullptr, sizewe = nullptr, sizens = nullptr, sizeall = nullptr;
+    HCURSOR no = nullptr, hand = nullptr, appstarting = nullptr, help = nullptr;
+};
+static StdCursors loadStdCursors() {
+    StdCursors s;
+    s.arrow = LoadCursorA(nullptr, IDC_ARROW);
+    s.ibeam = LoadCursorA(nullptr, IDC_IBEAM);
+    s.wait = LoadCursorA(nullptr, IDC_WAIT);
+    s.cross = LoadCursorA(nullptr, IDC_CROSS);
+    s.up = LoadCursorA(nullptr, IDC_UPARROW);
+    s.sizenwse = LoadCursorA(nullptr, IDC_SIZENWSE);
+    s.sizenesw = LoadCursorA(nullptr, IDC_SIZENESW);
+    s.sizewe = LoadCursorA(nullptr, IDC_SIZEWE);
+    s.sizens = LoadCursorA(nullptr, IDC_SIZENS);
+    s.sizeall = LoadCursorA(nullptr, IDC_SIZEALL);
+    s.no = LoadCursorA(nullptr, IDC_NO);
+    s.hand = LoadCursorA(nullptr, IDC_HAND);
+    s.appstarting = LoadCursorA(nullptr, IDC_APPSTARTING);
+    s.help = LoadCursorA(nullptr, IDC_HELP);
+    return s;
+}
+static uint8_t cursorShapeCode(HCURSOR h, const StdCursors& s) {
+    if (!h) return 0;
+    if (h == s.ibeam) return 1;       // text / I-beam
+    if (h == s.hand) return 2;        // finger / clickable link-button
+    if (h == s.cross) return 3;
+    if (h == s.sizens) return 4;
+    if (h == s.sizewe) return 5;
+    if (h == s.sizenwse) return 6;
+    if (h == s.sizenesw) return 7;
+    if (h == s.sizeall) return 8;
+    if (h == s.wait || h == s.appstarting) return 9;
+    if (h == s.help) return 10;
+    if (h == s.up) return 11;
+    if (h == s.no) return 12;
+    return 0; // arrow / unknown custom cursor
+}
 static void cursorSenderThread() {
     // Stream cursor coordinates at up to ~250 Hz (polled every 4 ms) while connected, so the tablet
     // can draw the pointer at the freshest position on every 120 Hz vsync (the old 16 ms loop capped
@@ -3688,6 +3741,7 @@ static void cursorSenderThread() {
     // video, etc.) make GetCursorInfo report no CURSOR_SHOWING / null hCursor, so the tablet overlay
     // arrow is suppressed instead of floating over a game crosshair.
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    const StdCursors stdCursors = loadStdCursors();
     bool prevLButton = false;
     bool prevCursorShown = true;
     bool prevBracketChord = false;
@@ -3710,10 +3764,12 @@ static void cursorSenderThread() {
         POINT pt;
         bool havePt = GetCursorPos(&pt) != FALSE;
         bool cursorShown = true;
+        uint8_t cursorShape = 0;
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
         if (GetCursorInfo(&ci)) {
             cursorShown = (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr;
+            if (cursorShown) cursorShape = cursorShapeCode(ci.hCursor, stdCursors);
         }
         if (cursorShown != prevCursorShown) {
             prevCursorShown = cursorShown;
@@ -3727,16 +3783,17 @@ static void cursorSenderThread() {
             int sx, sy;
             screenToStream(pt.x, pt.y, sx, sy);
             bool visible = cursorShown && pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();
-            if (sx != g_lastCursorX.load() || sy != g_lastCursorY.load() || (int)visible != g_lastCursorVis.load()) {
+            if (sx != g_lastCursorX.load() || sy != g_lastCursorY.load() || (int)visible != g_lastCursorVis.load() || (int)cursorShape != g_lastCursorShape.load()) {
                 uint8_t p[8] = {};
                 putU16(p, (uint16_t)(int16_t)sx);
                 putU16(p + 2, (uint16_t)(int16_t)sy);
                 p[4] = visible ? 1 : 0;
-                p[5] = 0;
+                p[5] = cursorShape; // 0 arrow, 1 I-beam/text, 2 hand/finger, 3 crosshair, 4-8 resize/move, 9 wait, 10 help, 11 up, 12 no
                 sendCtrl(3, p, 8);
                 g_lastCursorX.store(sx);
                 g_lastCursorY.store(sy);
                 g_lastCursorVis.store(visible ? 1 : 0);
+                g_lastCursorShape.store((int)cursorShape);
             }
         }
         if (hTimer) {
@@ -4541,6 +4598,7 @@ static bool startVideoStream() {
     g_lastCursorX.store(-1);
     g_lastCursorY.store(-1);
     g_lastCursorVis.store(0);
+    g_lastCursorShape.store(-1);
     {
         uint64_t now = nowUs();
         if (!g_launchTiming.exchange(false)) g_launchBeginUs.store(now); // resume/restart: time from stream start

@@ -143,9 +143,14 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 
 ## 7. Input, cursor, Island
 
-- Cursor: host polls `GetCursorPos` and `GetCursorInfo` every 4 ms (high-res waitable timer, ~250 Hz) and sends `CursorState{x,y,visible}`
-  on change in VDD-local px + `CursorShape` on change while connected in **every mode**; Android draws it natively
-  above the active mode content at the UI thread cadence (~115-120 fps measured) → no encoded cursor, lowest latency. The pointer is visible only while the host cursor is inside the VDD monitor bounds, no touch is active, and Windows reports the system cursor as actually shown (`CURSOR_SHOWING` with non-null `hCursor`). When a foreground app/game hides the system cursor (`ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls, fullscreen video, etc.) the tablet overlay is suppressed so no artificial arrow floats over game crosshairs; transition logging records hidden/visible. The stream HUD pill is
+- Cursor: host polls `GetCursorPos` and `GetCursorInfo` every 4 ms (high-res waitable timer, ~250 Hz) and sends `CursorState{x,y,visible,shape}`
+  on change (position/visibility/shape) in VDD-local px while connected in **every mode**; Android draws it natively
+  above the active mode content at the UI thread cadence (~115-120 fps measured) → no encoded cursor, lowest latency.
+  The shape byte maps `GetCursorInfo.hCursor` against shared system cursor handles loaded with `LoadCursor` (arrow 0,
+  I-beam/text 1, hand/finger 2, crosshair 3, resize 4-7, move 8, wait 9, help 10, up-arrow 11, no 12; unknown custom
+  cursors fall back to arrow). `CursorView` renders all shapes as crisp hardware-antialiased vector paths at high-DPI
+  (thin ~2 px dark outline, white fill, no blurry shadow; I-beam over typable fields, hand pointer over links/buttons),
+  sized ~42 px tall at 2560x1600. The pointer is visible only while the host cursor is inside the VDD monitor bounds, no touch is active, and Windows reports the system cursor as actually shown (`CURSOR_SHOWING` with non-null `hCursor`). When a foreground app/game hides the system cursor (`ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls, fullscreen video, etc.) the tablet overlay is suppressed so no artificial arrow floats over game crosshairs; transition logging records hidden/visible. The stream HUD pill is
   drawn only in Secondary Display. Island hover/click handling works in **every mode** (Secondary Display, Six Eyes,
   Control Deck, Hybrid), so moving the host cursor to the top-center activation zone opens the Island over native
   dashboards too. Clicks on the rest of the native-mode UI still require touch (full pointer bridge remains future work).
@@ -155,10 +160,11 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   cursor) via `ClipCursor(monitorRect)`, re-asserted every 4 ms by the cursor-sender watchdog (clamps `SetCursorPos` and
   restores the clip if Windows/another app releases or narrows it). Global hotkeys: `Ctrl+Alt+L` (default toggle/unlock,
   configurable as `HKCU\Software\Limitless\displayLockKey`, e.g. `Ctrl+Alt+Shift+F9`) locks the display under the cursor
-  when unlocked and unlocks when locked; `Ctrl+[` locks the Laptop/primary display and `Ctrl+]` locks the Tablet/VDD
-  display (both move the cursor into the target if needed and can switch an active lock directly); holding `[` and `]`
-  together locks whichever display currently contains the cursor (4 ms `GetAsyncKeyState` polling in the cursor-sender
-  thread, no keyboard hook; modifiers excluded so Ctrl+[/Ctrl+] don't also trigger it). Lock state updates, cursor moves
+  when unlocked and unlocks when locked; `Ctrl+[` toggles the Laptop/primary display lock (locks it, switches from
+  another display, or releases when already locked to Laptop); `Ctrl+]` toggles the Tablet/VDD display lock the same
+  way; holding `[` and `]` together toggles lock on whichever display currently contains the cursor (second press
+  releases; 4 ms `GetAsyncKeyState` polling in the cursor-sender thread, no keyboard hook; modifiers excluded so
+  Ctrl+[/Ctrl+] don't also trigger it). Lock state updates, cursor moves
   and the watchdog are serialized so target switches cannot be overwritten by the old rect. Host UI has a DISPLAY LOCK
   row (`LAPTOP`/`TABLET` buttons, disabled while locked; hint lists the hotkeys); tablet Deck/Hybrid/Island
   `DISPLAY LOCK` uses the `display_lock` RPC to lock to the tablet (refuses while already locked and reports the unlock
