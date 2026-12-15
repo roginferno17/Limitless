@@ -319,3 +319,8 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Restore**: toggle off -> `tablet audio route stopped; PC output restored`, backup cleared, AudioFlinger active tracks 0. Force-kill while active -> next host startup logged `audio: recovered stale PC output mute state on startup`, backup cleared, no stale track.
 - **Video impact**: 119.9-120.1 sent fps, drops 0, skips 0, devFps ~119-120 while audio route active; audio thread is separate from pacing worker.
 - **Limits**: no Bluetooth audio endpoint attached to live-test BT specifically; per-app output routed to non-default endpoints and exclusive-mode audio bypass the default shared loopback stream.
+
+### Session 22 Cursor overlay suppression verification (2026-12-15)
+- **Generic hidden-cursor detection**: foreground test window on `\\.\DISPLAY9` (VDD) called `ShowCursor(FALSE)` until negative + `SetCursor(NULL)` + `ClipCursor(monitor)` (same combination GLFW disabled-cursor / raw-mouse games like Minecraft use). External `GetCursorInfo` showed `flags=0 h=0` while hidden vs `flags=1 h=65539` when restored; host logged `cursor: system cursor hidden by foreground app (tablet overlay suppressed)` then `cursor: system cursor visible (tablet overlay enabled)` on restore.
+- **Tablet overlay**: screenshot during hidden state showed the test screen with **no** arrow overlay; after restore the pointer overlay rendered normally on the desktop. Stream stayed at ~119.7-120 fps, 0 drops during the test.
+- **Scope**: applies to any foreground app hiding the system cursor via documented Win32 `ShowCursor`/`SetCursor` (FPS games with crosshairs, fullscreen video, touch-hidden cursor); no app-specific detection or input hooks added.

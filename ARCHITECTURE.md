@@ -137,9 +137,9 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 
 ## 7. Input, cursor, Island
 
-- Cursor: host polls `GetCursorPos` every 4 ms (high-res waitable timer, ~250 Hz) and sends `CursorState{x,y,visible}`
+- Cursor: host polls `GetCursorPos` and `GetCursorInfo` every 4 ms (high-res waitable timer, ~250 Hz) and sends `CursorState{x,y,visible}`
   on change in VDD-local px + `CursorShape` on change while connected in **every mode**; Android draws it natively
-  above the active mode content at the UI thread cadence (~115-120 fps measured) → no encoded cursor, lowest latency. The pointer is visible only while the host cursor is inside the VDD monitor bounds; the stream HUD pill is
+  above the active mode content at the UI thread cadence (~115-120 fps measured) → no encoded cursor, lowest latency. The pointer is visible only while the host cursor is inside the VDD monitor bounds, no touch is active, and Windows reports the system cursor as actually shown (`CURSOR_SHOWING` with non-null `hCursor`). When a foreground app/game hides the system cursor (`ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls, fullscreen video, etc.) the tablet overlay is suppressed so no artificial arrow floats over game crosshairs; transition logging records hidden/visible. The stream HUD pill is
   drawn only in Secondary Display; Island hover/click handling remains Secondary Display only. Clicks on native-mode
   UI still require touch (full pointer bridge remains future work).
 - Touch/pen: Android `MotionEvent` → `InputEvent` (normalized 0..65535) → host `InjectSyntheticPointerInput`

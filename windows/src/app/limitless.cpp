@@ -3050,19 +3050,35 @@ static void cursorSenderThread() {
     // Stream cursor coordinates at up to ~250 Hz (polled every 4 ms) while connected, so the tablet
     // can draw the pointer at the freshest position on every 120 Hz vsync (the old 16 ms loop capped
     // pointer motion at ~60 Hz and felt jittery). Only changed coordinates are transmitted.
+    // Cursor visibility also follows the real Windows cursor state: apps/games that hide the system
+    // cursor (ShowCursor(FALSE), SetCursor(NULL), GLFW cursor-disabled/raw-mouse FPS style, fullscreen
+    // video, etc.) make GetCursorInfo report no CURSOR_SHOWING / null hCursor, so the tablet overlay
+    // arrow is suppressed instead of floating over a game crosshair.
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     bool prevLButton = false;
+    bool prevCursorShown = true;
     while (g_app.running.load()) {
         displayLockEnforce();
         POINT pt;
         bool havePt = GetCursorPos(&pt) != FALSE;
+        bool cursorShown = true;
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (GetCursorInfo(&ci)) {
+            cursorShown = (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr;
+        }
+        if (cursorShown != prevCursorShown) {
+            prevCursorShown = cursorShown;
+            llog(cursorShown ? "cursor: system cursor visible (tablet overlay enabled)"
+                             : "cursor: system cursor hidden by foreground app (tablet overlay suppressed)");
+        }
         bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         if (ldown && !prevLButton && havePt) recordLaunchClick(pt);
         prevLButton = ldown;
         if (havePt && g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET) {
             int sx, sy;
             screenToStream(pt.x, pt.y, sx, sy);
-            bool visible = pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();
+            bool visible = cursorShown && pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();
             if (sx != g_lastCursorX.load() || sy != g_lastCursorY.load() || (int)visible != g_lastCursorVis.load()) {
                 uint8_t p[8] = {};
                 putU16(p, (uint16_t)(int16_t)sx);

@@ -568,3 +568,19 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Crash recovery**: force-killed host while active; backup remained; fresh host logged `audio: recovered stale PC output mute state on startup`, cleared backup, and no stale tablet AudioTrack remained (active tracks 0).
 - **Video/runtime**: during the active audio route video continued sending ~119.9-120.1 fps, drops 0, skips 0, devFps ~119-120; note host `capFps` was 103-110 under heavy external GPU load from other running apps, while stream cadence held 120 fps. Tablet logcat 0 fatal/codec errors.
 - **Bluetooth**: no Bluetooth audio device was attached for a live test, but Bluetooth A2DP is a normal default `eRender` endpoint using the same WASAPI loopback + `IAudioEndpointVolume` mute path and default-endpoint poll (500 ms) handles default device switches to/from Bluetooth.
+
+## 2026-12-15 - Session 22 (Hide tablet cursor overlay when apps/games hide the system cursor)
+
+### Request
+- While playing Minecraft on the secondary display the tablet cursor arrow remained visible over the game crosshair; add generic app logic to fix this for Minecraft and any other app that hides the system cursor the same way.
+
+### Fix
+- **Host (`windows/src/app/limitless.cpp`, `cursorSenderThread`)**:
+  - Every 4 ms poll now also calls documented `GetCursorInfo` (besides `GetCursorPos`). The tablet pointer is marked visible only when `(ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr` in addition to being inside the VDD capture bounds and not during a tablet touch.
+  - This generically suppresses the tablet's native cursor overlay whenever a foreground app/game hides the Windows cursor: `ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls (Minecraft Java and other SDL/GLFW games), fullscreen video players, and system-hidden cursor states. When the app shows the cursor again, the overlay returns within one 4 ms poll. No app-specific hacks, hooks, injection, or new persistent input APIs.
+  - If `GetCursorInfo` fails, visibility falls back to the previous behavior (bounds + touch check only). Visibility transitions are logged once (`cursor: system cursor hidden by foreground app (tablet overlay suppressed)` / `cursor: system cursor visible (tablet overlay enabled)`); no per-poll log spam.
+- **Docs**: updated `ARCHITECTURE.md` section 7, `PIPELINE.md` Phase 5, and `BENCHMARKS.md`.
+
+### Verified
+- **Detection**: foreground test window on VDD (`\\.\DISPLAY9`) called `ShowCursor(FALSE)` loop + `SetCursor(NULL)` + `ClipCursor`, matching GLFW's disabled-cursor mode used by Minecraft. External `GetCursorInfo` returned `flags=0 h=0` while hidden and `flags=1 h=65539` after restore. Host logged hidden/visible transitions accordingly (9 s hidden interval persisted until test restore).
+- **Tablet rendering**: tablet screenshot during hidden state showed the full-screen test window with **no** cursor arrow overlay; after restore the overlay arrow rendered normally on the desktop. Stream metrics during test: ~119.7-120 fps, 0 drops.
