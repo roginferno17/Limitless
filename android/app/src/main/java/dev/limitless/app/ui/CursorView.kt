@@ -55,7 +55,7 @@ class CursorView(context: Context) : View(context) {
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            if (refreshHud(false)) invalidateRect(hudRect)
+            if (visibility == VISIBLE && refreshHud(false)) invalidateRect(hudRect)
             handler.postDelayed(this, 400)
         }
     }
@@ -139,10 +139,23 @@ class CursorView(context: Context) : View(context) {
         if (!curRect.isEmpty) invalidateRect(curRect)
     }
 
+    private var hudTouchActive = false
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN && AppState.hudVisible && !hudRect.isEmpty && hudRect.contains(event.x, event.y)) {
-            onToggleBench?.invoke()
-            return true
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (AppState.hudVisible && !hudRect.isEmpty && hudRect.contains(event.x, event.y)) {
+                    hudTouchActive = true
+                    onToggleBench?.invoke()
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (hudTouchActive) {
+                    hudTouchActive = false
+                    return true
+                }
+            }
         }
         return false
     }

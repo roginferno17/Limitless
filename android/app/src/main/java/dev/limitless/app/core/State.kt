@@ -25,6 +25,8 @@ class StreamStats {
     @Volatile var lastError: String? = null
     @Volatile var bytesInWindow: Long = 0
     @Volatile var lastCaptureUs: Long = 0
+    /** Device-time (us) of the most recent output buffer handed to SurfaceFlinger. */
+    @Volatile var lastPresentedUs: Long = 0
     @Volatile var resets: Long = 0
 }
 
@@ -73,5 +75,6 @@ object AppState {
         s.resets = 0
         s.awaitKey = true
         s.lastError = null
+        s.lastPresentedUs = 0
     }
 }

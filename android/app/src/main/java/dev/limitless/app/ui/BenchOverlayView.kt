@@ -9,6 +9,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import dev.limitless.app.core.AppState
 import dev.limitless.app.core.PcTelemetryStore
@@ -28,8 +29,10 @@ class BenchOverlayView(context: Context) : View(context) {
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            sample()
-            if (visibility == VISIBLE) invalidate()
+            if (visibility == VISIBLE) {
+                sample()
+                invalidate()
+            }
             handler.postDelayed(this, 250)
         }
     }
@@ -66,6 +69,13 @@ class BenchOverlayView(context: Context) : View(context) {
         val tf = AppState.stats.fpsPresented.toDouble()
         tabHist.addLast(if (tf > 0.5) tf.toFloat() else 0f)
         if (tabHist.size > 150) tabHist.removeFirst()
+    }
+
+    /** Taps on the benchmark board are consumed so they never fall through as PC mouse clicks. */
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (visibility != VISIBLE || width == 0) return false
+        val u = width / 2560f
+        return event.x >= 30f * u && event.x <= 1210f * u && event.y >= 30f * u && event.y <= 550f * u
     }
 
     override fun onDraw(canvas: Canvas) {

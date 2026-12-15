@@ -49,6 +49,7 @@ class VideoDecoder(
     private val frameMap = HashMap<Long, Long>() // seq -> captureUs
     private val queuedMap = HashMap<Long, Long>() // seq -> queue time (device us)
     @Volatile private var stopped = false
+    private var pendingReset = false // set from codec callbacks; applied on the video thread to avoid callback-thread deadlocks
 
     private fun releaseFrame(f: Frame) {
         try {
@@ -80,6 +81,7 @@ class VideoDecoder(
                 val nowDev = AppState.nowUs()
                 stats.decoded = stats.decoded + 1
                 stats.presented = stats.presented + 1
+                stats.lastPresentedUs = nowDev
                 val seq = info.presentationTimeUs
                 stats.renderedSeq = seq
                 val q = queuedMap.remove(seq)
@@ -104,7 +106,11 @@ class VideoDecoder(
             synchronized(lock) {
                 if (codec === mc) {
                     stats.lastError = e.toString()
-                    failLocked()
+                    pendingReset = true
+                    stats.awaitKey = true
+                    recyclePendingLocked()
+                    stats.resets = stats.resets + 1
+                    lock.notifyAll()
                 }
             }
             onNeedIdr(2)
@@ -128,6 +134,13 @@ class VideoDecoder(
             if (stopped) {
                 releaseFrame(frame)
                 return
+            }
+            if (pendingReset) {
+                // codec failed in a callback thread: release it here on the video thread before re-initializing
+                pendingReset = false
+                releaseCodecLocked()
+                configDirty = configData != null
+                stats.awaitKey = true
             }
             stats.lastSeq = frame.seq
             if (codec == null) {
@@ -226,6 +239,7 @@ class VideoDecoder(
     }
 
     private fun pumpLocked() {
+        if (pendingReset) return
         val c = codec ?: return
         if (inputIdx < 0) return
         if (configDirty) {
@@ -244,7 +258,8 @@ class VideoDecoder(
                 configDirty = false
             } catch (t: Throwable) {
                 Log.w(TAG, "queue config: $t")
-                codecFailedLocked()
+                stats.lastError = "queue config: $t"
+                deferResetLocked()
             }
             return
         }
@@ -279,7 +294,8 @@ class VideoDecoder(
             } catch (t: Throwable) {
                 Log.w(TAG, "queue frame: $t")
                 releaseFrame(f)
-                codecFailedLocked()
+                stats.lastError = "queue frame: $t"
+                deferResetLocked()
             }
             break
         }
@@ -291,15 +307,20 @@ class VideoDecoder(
         while (pending.isNotEmpty()) releaseFrame(pending.removeFirst())
     }
 
-    private fun codecFailedLocked() {
-        Log.w(TAG, "codecFailedLocked: pending=${pending.size} inputIdx=$inputIdx configDirty=$configDirty")
-        failLocked()
+    /** Marks the codec for reset; the actual release/stop happens on the video thread (submit). */
+    private fun deferResetLocked() {
+        Log.w(TAG, "codec reset deferred: pending=${pending.size} inputIdx=$inputIdx configDirty=$configDirty")
+        pendingReset = true
+        stats.awaitKey = true
+        recyclePendingLocked()
         stats.resets = stats.resets + 1
+        synchronized(lock) { lock.notifyAll() }
         onNeedIdr(2)
     }
 
-    /** Releases the codec, keeps config for re-init, drops pending frames (caller accounts dropped). */
+    /** Releases the codec, keeps config for re-init, drops pending frames (caller accounts dropped). Video thread only. */
     private fun failLocked() {
+        pendingReset = false
         releaseCodecLocked()
         stats.awaitKey = true
         configDirty = configData != null
@@ -328,6 +349,7 @@ class VideoDecoder(
     fun stop() {
         synchronized(lock) {
             stopped = true
+            pendingReset = false
             releaseCodecLocked()
             recyclePendingLocked()
             lock.notifyAll()

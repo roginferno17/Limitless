@@ -40,6 +40,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
     private var video: VideoServer? = null
     private val reqSeq = AtomicInteger(1000)
     private var pausedStream = false
+    private var activePointerId = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,12 +59,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         dashboard.listener = this
         dashboard.visibility = View.GONE
         root.addView(dashboard, FrameLayout.LayoutParams(-1, -1))
-        cursorView = CursorView(this)
-        cursorView.onToggleBench = { toggleBench() }
-        root.addView(cursorView, FrameLayout.LayoutParams(-1, -1))
         benchOverlay = BenchOverlayView(this)
         benchOverlay.visibility = View.GONE
         root.addView(benchOverlay, FrameLayout.LayoutParams(-1, -1))
+        cursorView = CursorView(this)
+        cursorView.onToggleBench = { toggleBench() }
+        root.addView(cursorView, FrameLayout.LayoutParams(-1, -1))
         island = IslandView(this)
         island.listener = this
         island.modeProvider = { AppState.mode }
@@ -154,13 +155,47 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         val vw = surfaceView.width.coerceAtLeast(1).toFloat()
         val vh = surfaceView.height.coerceAtLeast(1).toFloat()
         val (sw, sh) = streamSize()
-        val sx = (event.x * sw / vw).toInt().coerceIn(0, sw.toInt() - 1)
-        val sy = (event.y * sh / vh).toInt().coerceIn(0, sh.toInt() - 1)
+        fun send(action: Int, x: Float, y: Float) {
+            val sx = (x * sw / vw).toInt().coerceIn(0, sw.toInt() - 1)
+            val sy = (y * sh / vh).toInt().coerceIn(0, sh.toInt() - 1)
+            control?.sendTouch(action, 0, 0, 0, sx, sy)
+        }
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> control?.sendTouch(0, 0, 0, 0, sx, sy)
-            MotionEvent.ACTION_MOVE -> control?.sendTouch(1, 0, 0, 0, sx, sy)
-            MotionEvent.ACTION_UP -> control?.sendTouch(2, 0, 0, 0, sx, sy)
-            MotionEvent.ACTION_CANCEL -> control?.sendTouch(3, 0, 0, 0, sx, sy)
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
+                send(0, event.x, event.y)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val id = activePointerId
+                if (id >= 0) {
+                    val idx = event.findPointerIndex(id)
+                    if (idx >= 0) send(1, event.getX(idx), event.getY(idx))
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // single-pointer forwarding: ignore additional fingers
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upId = event.getPointerId(event.actionIndex)
+                if (upId == activePointerId) {
+                    send(2, event.getX(event.actionIndex), event.getY(event.actionIndex))
+                    activePointerId = -1
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val id = activePointerId
+                if (id >= 0) {
+                    val idx = event.findPointerIndex(id)
+                    val x = if (idx >= 0) event.getX(idx) else event.x
+                    val y = if (idx >= 0) event.getY(idx) else event.y
+                    send(2, x, y)
+                }
+                activePointerId = -1
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (activePointerId >= 0) send(3, event.x, event.y)
+                activePointerId = -1
+            }
             else -> return false
         }
         return true
@@ -174,14 +209,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
     override fun onCursor(x: Int, y: Int, visible: Boolean) {
         runOnUiThread {
             if (AppState.mode != Proto.MODE_SECONDARY) return@runOnUiThread
-            val vw = root.width.coerceAtLeast(1).toFloat()
-            val vh = root.height.coerceAtLeast(1).toFloat()
-            val (sw, sh) = streamSize()
-            val vx = x * vw / sw
-            val vy = y * vh / sh
-            cursorView.updateCursor(vx, vy, visible)
-            island.onHostCursor(vx, vy, visible)
+            if (root.width <= 1 || root.height <= 1) {
+                root.postOnAnimation { if (AppState.mode == Proto.MODE_SECONDARY && root.width > 1) applyCursor(x, y, visible) }
+                return@runOnUiThread
+            }
+            applyCursor(x, y, visible)
         }
+    }
+
+    private fun applyCursor(x: Int, y: Int, visible: Boolean) {
+        val vw = root.width.coerceAtLeast(1).toFloat()
+        val vh = root.height.coerceAtLeast(1).toFloat()
+        val (sw, sh) = streamSize()
+        val vx = x * vw / sw
+        val vy = y * vh / sh
+        cursorView.updateCursor(vx, vy, visible)
+        island.onHostCursor(vx, vy, visible)
     }
 
     override fun onHostTouch(action: Int, x: Int, y: Int) {
@@ -196,8 +239,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         }
     }
 
-    override fun onIslandConfig(hoverMs: Int, dismissMs: Int, animMs: Int) {
-        runOnUiThread { island.configure(hoverMs, dismissMs, animMs) }
+    override fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int) {
+        runOnUiThread { island.configure(zoneCenterPermille, zoneWidthPermille, zoneHeightPx, hoverMs, dismissMs, animMs) }
+    }
+
+    override fun onControlDisconnected() {
+        runOnUiThread {
+            if (island.isOpen()) island.collapseNow()
+        }
     }
 
     override fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {
@@ -235,6 +284,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
     }
 
     override fun onIslandExpanded(rectInView: RectF) {
+        if (root.width <= 1 || root.height <= 1) {
+            root.postOnAnimation { onIslandExpanded(rectInView) }
+            return
+        }
         val vw = root.width.coerceAtLeast(1).toFloat()
         val vh = root.height.coerceAtLeast(1).toFloat()
         val (sw, sh) = streamSize()
@@ -261,7 +314,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
             confirmOverlay.ask(
                 "$label the PC?",
                 "Sent to the host over the ADB control channel."
-            ) { ok -> if (ok) sendDeck(label, op, argsJson) }
+            ) { ok -> if (ok) sendDeck(label, op, "{\"confirm\":true}") }
         } else {
             sendDeck(label, op, argsJson)
         }
@@ -296,7 +349,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         super.onStop()
         // The SurfaceView surface is destroyed when the app leaves the foreground; stop the host stream
         // cleanly instead of letting the decoder hit a dead surface and wedge the video socket.
-        if (AppState.mode == Proto.MODE_SECONDARY && AppState.controlConnected && AppState.stats.fpsPresented > 0.5f) {
+        val now = AppState.nowUs()
+        val recentlyPresenting = AppState.stats.lastPresentedUs > 0 && (now - AppState.stats.lastPresentedUs) in 0..1_500_000L
+        if (AppState.mode == Proto.MODE_SECONDARY && AppState.controlConnected && recentlyPresenting) {
             pausedStream = true
             control?.sendDeckExec(reqSeq.incrementAndGet(), "stream_stop", "{}")
         }

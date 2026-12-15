@@ -19,7 +19,11 @@ try {
     $log | Set-Content -Path $result -Encoding UTF8
     # Stage/import the driver package. This can raise the Windows Security trust prompt (click Install).
     $pnp = & pnputil.exe /add-driver $inf 2>&1 | Out-String
-    $log.Add("pnputil /add-driver rc=$LASTEXITCODE out=" + ($pnp -replace "`r?`n", " | "))
+    if ($LASTEXITCODE -ne 0) {
+        $log.Add("WARN: pnputil /add-driver rc=$LASTEXITCODE (package may already be staged) out=" + ($pnp -replace "`r?`n", " | "))
+    } else {
+        $log.Add("pnputil /add-driver rc=0 out=" + ($pnp -replace "`r?`n", " | "))
+    }
     $log | Set-Content -Path $result -Encoding UTF8
 
     Add-Type -TypeDefinition @"
@@ -77,8 +81,13 @@ public static class LimitlessVdd {
   }
 }
 "@
-    $r = [LimitlessVdd]::InstallDevice($inf)
-    $log.Add($r)
+    $existing = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' }
+    if ($existing) {
+        $log.Add("existing VDD root device found: " + (($existing | ForEach-Object { "$($_.InstanceId) [$($_.Status)]" }) -join ', ') + " - skipping device registration")
+    } else {
+        $r = [LimitlessVdd]::InstallDevice($inf)
+        $log.Add($r)
+    }
     $log | Set-Content -Path $result -Encoding UTF8
     Start-Sleep -Seconds 2
     $t = [LimitlessVdd]::ExtendAndSave()
@@ -89,3 +98,4 @@ public static class LimitlessVdd {
     $log.Add("ERROR: $($_.Exception.Message)")
 }
 $log | Set-Content -Path $result -Encoding UTF8
+if ($log -match '^ERROR:') { exit 1 }

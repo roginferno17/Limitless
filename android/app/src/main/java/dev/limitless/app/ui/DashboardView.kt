@@ -148,7 +148,7 @@ class DashboardView(context: Context) : View(context) {
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            invalidate()
+            if (visibility == VISIBLE) invalidate()
             handler.postDelayed(this, 250)
         }
     }
@@ -178,15 +178,46 @@ class DashboardView(context: Context) : View(context) {
         val now = System.currentTimeMillis()
         if (now - lastSampleMs < 400) return
         lastSampleMs = now
-        val stream = pc?.sendFps
-        if (stream != null && stream > 1.0) {
-            streamHist.addLast(stream.toFloat())
-            while (streamHist.size > 150) streamHist.removeFirst()
+        if (pc == null) {
+            streamHist.clear()
+            gameHist.clear()
+            return
         }
-        val game = pc?.gameFps
-        if (game != null) {
+        if (!pc.streamLive) {
+            streamHist.clear()
+        } else {
+            val stream = pc.sendFps
+            if (stream != null && stream > 1.0) {
+                streamHist.addLast(stream.toFloat())
+                while (streamHist.size > 150) streamHist.removeFirst()
+            }
+        }
+        val game = pc.gameFps
+        if (game == null) {
+            gameHist.clear()
+        } else {
             gameHist.addLast(game.toFloat())
             while (gameHist.size > 150) gameHist.removeFirst()
+        }
+    }
+
+    private var lastBatteryReadMs = 0L
+
+    /** Local battery state is always fresh (even when the host telemetry link is down). */
+    private fun refreshLocalBattery() {
+        val now = System.currentTimeMillis()
+        if (now - lastBatteryReadMs < 1000) return
+        lastBatteryReadMs = now
+        try {
+            val intent = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            if (intent != null) {
+                val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                val status = intent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
+                if (level >= 0 && scale > 0) AppState.tabletBatteryPct = level * 100 / scale
+                AppState.tabletCharging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING || status == android.os.BatteryManager.BATTERY_STATUS_FULL
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -859,6 +890,7 @@ class DashboardView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width == 0) return
+        refreshLocalBattery()
         keyHits.clear()
         circleHits.clear()
         Art.background(canvas, width.toFloat(), height.toFloat())

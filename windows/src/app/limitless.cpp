@@ -36,6 +36,7 @@
 #include <cwchar>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -67,6 +68,8 @@ static const int kStreamW = 1920, kStreamH = 1200, kStreamFps = 120;
 static HWND g_hwnd = nullptr;
 static HINSTANCE g_inst = nullptr;
 static std::mutex g_dispMu;
+static std::mutex g_dispChangeMu; // serializes ChangeDisplaySettingsEx calls (UI power sync vs capture re-init)
+static std::mutex g_adbMu;
 static std::string g_vddDisplay; // GDI device name of the extended/VDD output (e.g. \\.\DISPLAY9)
 static std::atomic<uint64_t> g_launchBeginUs{0};
 static std::atomic<bool> g_launchTiming{false}; // true between doLaunch() start and its startVideoStream() call
@@ -87,6 +90,8 @@ struct AppState {
     std::atomic<uint32_t> token{0};
     std::atomic<bool> stopWorker{false};
     std::atomic<bool> workerRunning{false};
+    std::atomic<bool> launchBusy{false};
+    std::atomic<bool> suspendWasActive{false};
     std::mutex statusMu;
     std::string status = "Starting...";
     std::string error;
@@ -113,18 +118,17 @@ struct AppState {
 
 // control socket (for writes from any thread)
 static std::mutex g_ctrlWriteMu;
-static SOCKET g_ctrlSock = INVALID_SOCKET;
-static SOCKET g_videoSock = INVALID_SOCKET;
+static std::atomic<SOCKET> g_ctrlSock{INVALID_SOCKET};
+static std::atomic<SOCKET> g_videoSock{INVALID_SOCKET};
 static std::atomic<bool> g_ctrlStop{false};
 static std::atomic<bool> g_telStop{false};
-static std::atomic<bool> g_resumePending{false};
+static std::atomic<bool> g_wantStreaming{false}; // desired stream state (connected && Display mode && not stopped/failed)
 static std::thread g_ctrlThread, g_telThread, g_streamThread;
 
 // capture geometry (written by worker, read by control/telemetry/hook)
 struct Geometry {
     std::atomic<int> capW{1920}, capH{1080}, activeH{1080}, barTop{60};
-    RECT capRect{0, 0, 1920, 1080};
-    std::mutex mu;
+    std::atomic<int> capL{0}, capT{0}, capR{1920}, capB{1080};
 } g_geo;
 
 static uint64_t nowUs() {
@@ -215,7 +219,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
 }
 
 static void sendCtrl(uint16_t type, const void* payload, uint32_t len) {
-    SOCKET s = g_ctrlSock;
+    SOCKET s = g_ctrlSock.load();
     if (s == INVALID_SOCKET) return;
     std::vector<uint8_t> pkt(8 + len);
     putU16(pkt.data(), type);
@@ -227,10 +231,10 @@ static void sendCtrl(uint16_t type, const void* payload, uint32_t len) {
 }
 
 
-static SOCKET g_telSock = INVALID_SOCKET;
+static std::atomic<SOCKET> g_telSock{INVALID_SOCKET};
 static std::mutex g_telWriteMu;
 static void sendTelemetry(const std::string& json) {
-    SOCKET s = g_telSock;
+    SOCKET s = g_telSock.load();
     if (s == INVALID_SOCKET) return;
     std::vector<uint8_t> pkt(8 + json.size());
     putU16(pkt.data(), 1);
@@ -290,6 +294,7 @@ static void sendDisplayInfo() {
 }
 
 static bool vddSetRefresh(int hz) {
+    std::lock_guard<std::mutex> changeLk(g_dispChangeMu);
     std::string dev;
     {
         std::lock_guard<std::mutex> lk(g_dispMu);
@@ -330,7 +335,18 @@ static void applyPowerSync(const std::string& why, bool force) {
     int old = g_app.targetFps.exchange(tgt);
     llog("power sync (" + why + "): mode=" + std::to_string(mode) + " ac=" + std::to_string((int)ac) + " targetFps=" + std::to_string(tgt) + (old != tgt ? " (was " + std::to_string(old) + ")" : ""));
     if (old != tgt || force) {
-        vddSetRefresh(tgt);
+        std::string dev;
+        { std::lock_guard<std::mutex> lk(g_dispMu); dev = g_vddDisplay; }
+        bool vddOk = dev.empty() ? true : vddSetRefresh(tgt); // no VDD: capturing the primary display, nothing to switch
+        {
+            std::lock_guard<std::mutex> lk(g_app.statusMu);
+            if (!vddOk) {
+                llog("power: VDD refresh switch to " + std::to_string(tgt) + " Hz FAILED");
+                g_app.error = "VDD refresh switch to " + std::to_string(tgt) + " Hz failed";
+            } else if (g_app.error.rfind("VDD refresh", 0) == 0) {
+                g_app.error.clear();
+            }
+        }
         if (g_app.connected.load()) sendDisplayInfo();
         if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
     }
@@ -377,14 +393,6 @@ static std::string trim(std::string s) {
 }
 
 static void findAdb() {
-    wchar_t buf[MAX_PATH];
-    DWORD n = SearchPathW(nullptr, L"adb.exe", nullptr, MAX_PATH, buf, nullptr);
-    if (n > 0 && n < MAX_PATH) {
-        char a[MAX_PATH * 2];
-        WideCharToMultiByte(CP_UTF8, 0, buf, -1, a, sizeof(a), nullptr, nullptr);
-        g_app.adbPath = a;
-        return;
-    }
     wchar_t base[MAX_PATH];
     const wchar_t* rels[] = {L"\\Android\\Sdk\\platform-tools\\adb.exe", L"\\platform-tools\\adb.exe"};
     const wchar_t* envs[] = {L"LOCALAPPDATA", L"USERPROFILE"};
@@ -395,23 +403,37 @@ static void findAdb() {
             if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
             char a[MAX_PATH * 2];
             if (WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, a, sizeof(a), nullptr, nullptr) > 0) {
+                std::lock_guard<std::mutex> lk(g_adbMu);
                 g_app.adbPath = a;
                 return;
             }
         }
     }
+    wchar_t buf[MAX_PATH];
+    DWORD n = SearchPathW(nullptr, L"adb.exe", nullptr, MAX_PATH, buf, nullptr);
+    if (n > 0 && n < MAX_PATH) {
+        char a[MAX_PATH * 2];
+        WideCharToMultiByte(CP_UTF8, 0, buf, -1, a, sizeof(a), nullptr, nullptr);
+        std::lock_guard<std::mutex> lk(g_adbMu);
+        g_app.adbPath = a;
+    }
 }
 
 static bool adb(const std::string& args, std::string& out, DWORD* code = nullptr) {
-    if (g_app.adbPath.empty()) findAdb();
-    if (g_app.adbPath.empty()) { out = "adb.exe not found"; return false; }
+    std::string adbPath;
+    {
+        std::lock_guard<std::mutex> lk(g_adbMu);
+        adbPath = g_app.adbPath;
+    }
+    if (adbPath.empty()) { findAdb(); std::lock_guard<std::mutex> lk(g_adbMu); adbPath = g_app.adbPath; }
+    if (adbPath.empty()) { out = "adb.exe not found"; return false; }
     auto toWide = [](const std::string& s) {
         std::wstring w;
         int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
         if (n > 0) { w.resize(n - 1); MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n); }
         return w;
     };
-    std::wstring wadb = toWide(g_app.adbPath);
+    std::wstring wadb = toWide(adbPath);
     std::wstring wargs = toWide(args);
     std::wstring cmd = L"\"" + wadb + L"\" " + wargs;
     DWORD c = 0;
@@ -460,8 +482,8 @@ static bool ensureForwards() {
 static void screenToStream(int sx, int sy, int& ox, int& oy) {
     int capW = g_geo.capW.load(), capH = g_geo.capH.load();
     int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
-    int lx = sx - g_geo.capRect.left;
-    int ly = sy - g_geo.capRect.top;
+    int lx = sx - g_geo.capL.load();
+    int ly = sy - g_geo.capT.load();
     ox = lx * kStreamW / (capW > 0 ? capW : 1);
     int ay = (ly * activeH / (capH > 0 ? capH : 1));
     oy = barTop + ay;
@@ -473,19 +495,19 @@ static bool streamToScreen(int x, int y, int& sx, int& sy) {
     if (ay < 0 || ay >= activeH) return false;
     int lx = x * capW / kStreamW;
     int ly = ay * capH / activeH;
-    sx = lx + g_geo.capRect.left;
-    sy = ly + g_geo.capRect.top;
+    sx = lx + g_geo.capL.load();
+    sy = ly + g_geo.capT.load();
     return true;
 }
 
-static void keyTap(WORD vk) {
+static bool keyTap(WORD vk) {
     INPUT in[2] = {};
     in[0].type = INPUT_KEYBOARD;
     in[0].ki.wVk = vk;
     in[1].type = INPUT_KEYBOARD;
     in[1].ki.wVk = vk;
     in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(2, in, sizeof(INPUT));
+    return SendInput(2, in, sizeof(INPUT)) == 2;
 }
 
 static std::atomic<bool> g_touchDown{false};
@@ -546,23 +568,79 @@ static void updateIslandHookOnUi() {
 }
 
 // ============================================================================ Control Deck ops
-static std::string jsonString(const std::string& json, const char* key) {
-    std::string pat = std::string("\"") + key + "\":\"";
-    size_t p = json.find(pat);
-    if (p == std::string::npos) return "";
-    p += pat.size();
-    std::string out;
-    while (p < json.size() && json[p] != '"') {
-        if (json[p] == '\\' && p + 1 < json.size()) { p++; }
-        out.push_back(json[p++]);
+struct JsonArg {
+    int type = 0; // 0 null, 1 string, 2 number, 3 bool
+    std::string s;
+    double n = 0;
+    bool b = false;
+};
+// Strict parser for a flat JSON object (string/number/bool/null values, no nested objects/arrays, no duplicate keys).
+static bool parseJsonArgs(const std::string& json, std::map<std::string, JsonArg>& out) {
+    out.clear();
+    size_t i = 0, len = json.size();
+    auto ws = [&]() { while (i < len && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) i++; };
+    ws();
+    if (i >= len || json[i] != '{') return false;
+    i++; ws();
+    if (i < len && json[i] == '}') { i++; ws(); return i == len; }
+    while (i < len) {
+        ws();
+        if (i >= len || json[i] != '"') return false;
+        i++;
+        std::string key;
+        while (i < len && json[i] != '"') {
+            if (json[i] == '\\' && i + 1 < len) { i++; key.push_back(json[i++]); }
+            else key.push_back(json[i++]);
+        }
+        if (i >= len) return false;
+        i++; ws();
+        if (i >= len || json[i] != ':') return false;
+        i++; ws();
+        if (i >= len || out.count(key)) return false;
+        JsonArg v;
+        if (json[i] == '"') {
+            i++; v.type = 1;
+            while (i < len && json[i] != '"') {
+                if (json[i] == '\\' && i + 1 < len) { i++; v.s.push_back(json[i++]); }
+                else v.s.push_back(json[i++]);
+            }
+            if (i >= len) return false;
+            i++;
+        } else if (json.compare(i, 4, "true") == 0) { v.type = 3; v.b = true; i += 4; }
+        else if (json.compare(i, 5, "false") == 0) { v.type = 3; v.b = false; i += 5; }
+        else if (json.compare(i, 4, "null") == 0) { v.type = 0; i += 4; }
+        else {
+            size_t st = i;
+            if (i < len && (json[i] == '-' || json[i] == '+')) i++;
+            bool any = false;
+            while (i < len && isdigit((unsigned char)json[i])) { i++; any = true; }
+            if (i < len && json[i] == '.') { i++; while (i < len && isdigit((unsigned char)json[i])) { i++; any = true; } }
+            if (!any) return false;
+            v.type = 2; v.n = atof(json.substr(st, i - st).c_str());
+        }
+        out[key] = v;
+        ws();
+        if (i < len && json[i] == ',') { i++; continue; }
+        if (i < len && json[i] == '}') { i++; ws(); return i == len; }
+        return false;
     }
-    return out;
+    return false;
 }
-static double jsonNumber(const std::string& json, const char* key, double def = 0.0) {
-    std::string pat = std::string("\"") + key + "\":";
-    size_t p = json.find(pat);
-    if (p == std::string::npos) return def;
-    return atof(json.c_str() + p + pat.size());
+static bool argStr(const std::map<std::string, JsonArg>& a, const char* key, std::string& out) {
+    auto it = a.find(key);
+    if (it == a.end() || it->second.type != 1) return false;
+    out = it->second.s;
+    return true;
+}
+static bool argNum(const std::map<std::string, JsonArg>& a, const char* key, double& out) {
+    auto it = a.find(key);
+    if (it == a.end() || it->second.type != 2) return false;
+    out = it->second.n;
+    return true;
+}
+static bool argBool(const std::map<std::string, JsonArg>& a, const char* key) {
+    auto it = a.find(key);
+    return it != a.end() && it->second.type == 3 && it->second.b;
 }
 static std::string expandEnv(const std::string& s) {
     char buf[1024];
@@ -598,7 +676,7 @@ static bool savePrimaryScreenshot(std::string& outPath, std::string& err) {
     HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!bmp || !bits) { err = "CreateDIBSection failed"; DeleteDC(mem); ReleaseDC(nullptr, screen); return false; }
     HGDIOBJ old = SelectObject(mem, bmp);
-    BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY);
+    BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT);
     SelectObject(mem, old);
     DeleteDC(mem);
     ReleaseDC(nullptr, screen);
@@ -665,151 +743,188 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
         memcpy(p.data() + 8, m.data(), m.size());
         sendCtrl(8, p.data(), (uint32_t)p.size());
     };
+    std::map<std::string, JsonArg> am;
+    bool argsOk = parseJsonArgs(args, am);
+    auto noArgs = [&]() { return argsOk && am.empty(); };
+    auto needStr = [&](const char* k, std::string& v) { return argsOk && am.size() == 1 && argStr(am, k, v); };
+    auto needNum = [&](const char* k, double& v) { return argsOk && am.size() == 1 && argNum(am, k, v); };
+    auto needTrue = [&](const char* k) { return argsOk && am.size() == 1 && argBool(am, k); };
     if (op == "launch_app") {
-        std::string path = expandEnv(jsonString(args, "path"));
-        std::string low = path;
-        for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
-        if (low != "notepad.exe" && low != "calc.exe" && low != "mspaint.exe") {
-            msg = "launch_app blocked: app not in whitelist";
-        } else {
-            HINSTANCE r = ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            ok = ((INT_PTR)r > 32);
-            msg = ok ? ("launched " + path) : ("launch failed: " + path);
+        std::string path;
+        if (!needStr("path", path)) { msg = "launch_app blocked: invalid args"; }
+        else {
+            path = expandEnv(path);
+            std::string low = path;
+            for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
+            if (low != "notepad.exe" && low != "calc.exe" && low != "mspaint.exe") msg = "launch_app blocked: app not in whitelist";
+            else {
+                HINSTANCE r = ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                ok = ((INT_PTR)r > 32);
+                msg = ok ? ("launched " + path) : ("launch failed: " + path);
+            }
         }
     } else if (op == "open_url") {
-        std::string url = jsonString(args, "url");
-        if (url != "https://www.youtube.com" && url != "https://open.spotify.com" && url != "https://discord.com/app") {
-            msg = "open_url blocked: URL not in whitelist";
-        } else {
+        std::string url;
+        if (!needStr("url", url)) msg = "open_url blocked: invalid args";
+        else if (url != "https://www.youtube.com" && url != "https://open.spotify.com" && url != "https://discord.com/app") msg = "open_url blocked: URL not in whitelist";
+        else {
             HINSTANCE r = ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             ok = ((INT_PTR)r > 32);
             msg = ok ? ("opened " + url) : "open_url failed";
         }
     } else if (op == "open_folder") {
-        std::string path = expandEnv(jsonString(args, "path"));
+        std::string path;
         char prof[MAX_PATH] = {};
         DWORD plen = GetEnvironmentVariableA("USERPROFILE", prof, MAX_PATH);
-        if (plen == 0 || path.empty() || _stricmp(path.c_str(), prof) != 0) {
-            msg = "open_folder blocked: path not in whitelist";
-        } else {
-            HINSTANCE r = ShellExecuteA(nullptr, "open", "explorer.exe", path.c_str(), nullptr, SW_SHOWNORMAL);
-            ok = ((INT_PTR)r > 32);
-            msg = ok ? ("opened " + path) : "open_folder failed";
+        if (!needStr("path", path)) msg = "open_folder blocked: invalid args";
+        else {
+            path = expandEnv(path);
+            if (plen == 0 || path.empty() || _stricmp(path.c_str(), prof) != 0) msg = "open_folder blocked: path not in whitelist";
+            else {
+                HINSTANCE r = ShellExecuteA(nullptr, "open", "explorer.exe", path.c_str(), nullptr, SW_SHOWNORMAL);
+                ok = ((INT_PTR)r > 32);
+                msg = ok ? ("opened " + path) : "open_folder failed";
+            }
         }
     } else if (op == "volume") {
-        int d = (int)jsonNumber(args, "delta", 0);
-        WORD vk = d >= 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN;
-        int n = abs(d);
-        if (n > 20) n = 20;
-        for (int i = 0; i < n; i++) { keyTap(vk); Sleep(20); }
-        ok = true;
-        msg = "volume " + std::to_string(d > 0 ? d : d);
-    } else if (op == "mute_toggle") {
-        keyTap(VK_VOLUME_MUTE);
-        ok = true;
-        msg = "mute toggled";
-    } else if (op == "media") {
-        std::string k = jsonString(args, "key");
-        WORD vk = VK_MEDIA_PLAY_PAUSE;
-        if (k == "next") vk = VK_MEDIA_NEXT_TRACK;
-        else if (k == "prev") vk = VK_MEDIA_PREV_TRACK;
-        else if (k == "stop") vk = VK_MEDIA_STOP;
-        keyTap(vk);
-        ok = true;
-        msg = "media " + k;
-    } else if (op == "task_manager") {
-        HINSTANCE r = ShellExecuteA(nullptr, "open", "taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
-        ok = ((INT_PTR)r > 32);
-        msg = ok ? "task manager opened" : "task_manager failed";
-    } else if (op == "screenshot") {
-        std::string path, err;
-        ok = savePrimaryScreenshot(path, err);
-        msg = ok ? ("saved " + path) : err;
-    } else if (op == "cursor_lock") {
-        RECT r{};
-        bool have = false;
-        std::string dev;
-        {
-            std::lock_guard<std::mutex> lk(g_dispMu);
-            dev = g_vddDisplay;
-        }
-        if (!dev.empty()) {
-            DEVMODEA dm{};
-            dm.dmSize = sizeof(dm);
-            if (EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
-                r.left = dm.dmPosition.x; r.top = dm.dmPosition.y;
-                r.right = r.left + (LONG)dm.dmPelsWidth; r.bottom = r.top + (LONG)dm.dmPelsHeight;
-                have = r.right > r.left && r.bottom > r.top;
-            }
-        }
-        if (!have) {
-            RECT cr = g_geo.capRect;
-            if (cr.right > cr.left && cr.bottom > cr.top) { r = cr; have = true; }
-        }
-        if (!have) { ok = false; msg = "no target display"; }
+        double dv = 0;
+        if (!needNum("delta", dv)) { msg = "volume blocked: invalid args"; }
         else {
-            bool now = !g_app.cursorLocked.load();
-            g_app.cursorLocked.store(now);
-            if (now) {
-                ClipCursor(&r);
-                msg = "cursor locked to display";
+            int d = (int)dv;
+            if (d > 20) d = 20;
+            if (d < -20) d = -20;
+            WORD vk = d >= 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN;
+            int n = abs(d);
+            bool allOk = true;
+            for (int i = 0; i < n; i++) { if (!keyTap(vk)) allOk = false; Sleep(20); }
+            ok = allOk;
+            msg = ok ? ("volume " + std::to_string(d)) : "volume failed (SendInput blocked)";
+        }
+    } else if (op == "mute_toggle") {
+        if (!noArgs()) msg = "mute_toggle blocked: invalid args";
+        else {
+            ok = keyTap(VK_VOLUME_MUTE);
+            msg = ok ? "mute toggled" : "mute failed (SendInput blocked)";
+        }
+    } else if (op == "media") {
+        std::string k;
+        if (!needStr("key", k) || (k != "prev" && k != "playpause" && k != "next" && k != "stop")) {
+            msg = "media blocked: invalid key";
+        } else {
+            WORD vk = VK_MEDIA_PLAY_PAUSE;
+            if (k == "next") vk = VK_MEDIA_NEXT_TRACK;
+            else if (k == "prev") vk = VK_MEDIA_PREV_TRACK;
+            else if (k == "stop") vk = VK_MEDIA_STOP;
+            ok = keyTap(vk);
+            msg = ok ? ("media " + k) : "media failed (SendInput blocked)";
+        }
+    } else if (op == "task_manager") {
+        if (!noArgs()) msg = "task_manager blocked: invalid args";
+        else {
+            HINSTANCE r = ShellExecuteA(nullptr, "open", "taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
+            ok = ((INT_PTR)r > 32);
+            msg = ok ? "task manager opened" : "task_manager failed";
+        }
+    } else if (op == "screenshot") {
+        if (!noArgs()) msg = "screenshot blocked: invalid args";
+        else {
+            std::string path, err;
+            ok = savePrimaryScreenshot(path, err);
+            msg = ok ? ("saved " + path) : err;
+        }
+    } else if (op == "cursor_lock") {
+        if (!noArgs()) msg = "cursor_lock blocked: invalid args";
+        else {
+            RECT r{};
+            bool have = false;
+            std::string dev;
+            { std::lock_guard<std::mutex> lk(g_dispMu); dev = g_vddDisplay; }
+            if (!dev.empty()) {
+                DEVMODEA dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+                    r.left = dm.dmPosition.x; r.top = dm.dmPosition.y;
+                    r.right = r.left + (LONG)dm.dmPelsWidth; r.bottom = r.top + (LONG)dm.dmPelsHeight;
+                    have = r.right > r.left && r.bottom > r.top;
+                }
+            }
+            if (!have) {
+                RECT cr{g_geo.capL.load(), g_geo.capT.load(), g_geo.capR.load(), g_geo.capB.load()};
+                if (cr.right > cr.left && cr.bottom > cr.top) { r = cr; have = true; }
+            }
+            if (!have) { ok = false; msg = "no target display"; }
+            else if (!g_app.cursorLocked.load()) {
+                if (ClipCursor(&r)) { g_app.cursorLocked.store(true); ok = true; msg = "cursor locked to display"; }
+                else { ok = false; msg = "cursor lock failed"; }
             } else {
                 ClipCursor(nullptr);
+                g_app.cursorLocked.store(false);
+                ok = true;
                 msg = "cursor unlocked";
             }
-            ok = true;
         }
     } else if (op == "move_window") {
-        HWND fg = GetForegroundWindow();
-        if (fg && fg != g_hwnd) {
-            RECT wr;
-            GetWindowRect(fg, &wr);
-            int w = wr.right - wr.left, h = wr.bottom - wr.top;
-            RECT cr = g_geo.capRect;
-            int x = cr.left + ((cr.right - cr.left) - w) / 2;
-            int y = cr.top + ((cr.bottom - cr.top) - h) / 2;
-            SetWindowPos(fg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            ok = true;
-            msg = "window moved";
-        } else {
-            msg = "no foreground window";
+        if (!noArgs()) msg = "move_window blocked: invalid args";
+        else {
+            HWND fg = GetForegroundWindow();
+            if (fg && fg != g_hwnd) {
+                RECT wr;
+                GetWindowRect(fg, &wr);
+                int w = wr.right - wr.left, h = wr.bottom - wr.top;
+                RECT cr{g_geo.capL.load(), g_geo.capT.load(), g_geo.capR.load(), g_geo.capB.load()};
+                int x = cr.left + ((cr.right - cr.left) - w) / 2;
+                int y = cr.top + ((cr.bottom - cr.top) - h) / 2;
+                BOOL moved = SetWindowPos(fg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                ok = moved != FALSE;
+                msg = ok ? "window moved" : "window move failed (elevated window?)";
+            } else {
+                msg = "no foreground window";
+            }
         }
     } else if (op == "power_profile") {
-        std::string p = jsonString(args, "profile");
-        GUID g = GUID_TYPICAL_POWER_SAVINGS;
-        if (p == "high") g = GUID_MIN_POWER_SAVINGS;
-        else if (p == "saver") g = GUID_MAX_POWER_SAVINGS;
-        ok = SUCCEEDED(PowerSetActiveScheme(nullptr, &g));
-        msg = ok ? ("power profile: " + p) : "power profile failed";
-    } else if (op == "sleep") {
-        setPrivilege(SE_SHUTDOWN_NAME);
-        ok = SetSuspendState(FALSE, FALSE, FALSE) != 0;
-        msg = ok ? "sleeping" : "sleep failed";
-    } else if (op == "restart") {
-        setPrivilege(SE_SHUTDOWN_NAME);
-        ok = ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, 0) != 0;
-        msg = ok ? "restarting" : "restart failed";
-    } else if (op == "shutdown") {
-        setPrivilege(SE_SHUTDOWN_NAME);
-        ok = ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG, 0) != 0;
-        msg = ok ? "shutting down" : "shutdown failed";
-    } else if (op == "mic_mute") {
-        msg = "N/A in this build";
-    } else if (op == "stream_stop") {
-        g_app.stopWorker.store(true);
-        setStatus("Stream stopped from tablet. Press Launch to resume.");
-        ok = true;
-        msg = "stream stop requested";
-    } else if (op == "stream_start") {
-        if (!g_app.connected.load()) { msg = "PC not connected"; }
-        else if (g_app.mode.load() != 0) { msg = "tablet not in display mode"; }
-        else {
-            PostMessageW(g_hwnd, WM_APP + 13, 0, 0);
-            ok = true;
-            msg = "stream start requested";
+        std::string p;
+        if (!needStr("profile", p) || (p != "high" && p != "saver")) {
+            msg = "power_profile blocked: invalid profile";
+        } else {
+            GUID g = (p == "high") ? GUID_MIN_POWER_SAVINGS : GUID_MAX_POWER_SAVINGS;
+            ok = SUCCEEDED(PowerSetActiveScheme(nullptr, &g));
+            msg = ok ? ("power profile: " + p) : "power profile failed";
         }
+    } else if (op == "sleep" || op == "restart" || op == "shutdown") {
+        if (!needTrue("confirm")) {
+            ok = false;
+            msg = op + " blocked: explicit confirmation required";
+        } else if (op == "sleep") {
+            setPrivilege(SE_SHUTDOWN_NAME);
+            ok = SetSuspendState(FALSE, FALSE, FALSE) != 0;
+            msg = ok ? "sleeping" : "sleep failed";
+        } else if (op == "restart") {
+            setPrivilege(SE_SHUTDOWN_NAME);
+            ok = ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, 0) != 0;
+            msg = ok ? "restarting" : "restart failed";
+        } else {
+            setPrivilege(SE_SHUTDOWN_NAME);
+            ok = ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG, 0) != 0;
+            msg = ok ? "shutting down" : "shutdown failed";
+        }
+    } else if (op == "mic_mute") {
+        if (!noArgs()) msg = "mic_mute blocked: invalid args"; else msg = "N/A in this build";
+    } else if (op == "stream_stop") {
+        if (!noArgs()) msg = "stream_stop blocked: invalid args";
+        else {
+            g_wantStreaming.store(false);
+            g_app.stopWorker.store(true);
+            setStatus("Stream stopped from tablet. Press Launch to resume.");
+            ok = true;
+            msg = "stream stop requested";
+        }
+    } else if (op == "stream_start") {
+        if (!noArgs()) msg = "stream_start blocked: invalid args";
+        else if (!g_app.connected.load()) msg = "PC not connected";
+        else if (g_app.mode.load() != 0) msg = "tablet not in display mode";
+        else { PostMessageW(g_hwnd, WM_APP + 13, 0, 0); ok = true; msg = "stream start requested"; }
     } else if (op == "asus_profile") {
-        msg = "N/A (ASUS ACPI not enabled yet)";
+        if (!noArgs()) msg = "asus_profile blocked: invalid args"; else msg = "N/A (ASUS ACPI not enabled yet)";
     } else {
         msg = "unknown op: " + op;
     }
@@ -820,13 +935,14 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
 static void controlReaderThread() {
     std::vector<uint8_t> payload;
     uint8_t hdr[8];
-    while (!g_ctrlStop.load()) {
-        if (!recvAll(g_ctrlSock, hdr, 8)) { llog("control: recv hdr failed stop=" + std::to_string((int)g_ctrlStop.load())); break; }
+    const SOCKET cs = g_ctrlSock.load();
+    while (cs != INVALID_SOCKET && !g_ctrlStop.load()) {
+        if (!recvAll(cs, hdr, 8)) { llog("control: recv hdr failed stop=" + std::to_string((int)g_ctrlStop.load())); break; }
         uint16_t type = getU16(hdr);
         uint32_t len = getU32(hdr + 4);
         if (len > 4 * 1024 * 1024) { llog("control: bad len type=" + std::to_string(type) + " len=" + std::to_string(len)); break; }
         payload.resize(len);
-        if (len && !recvAll(g_ctrlSock, payload.data(), len)) { llog("control: recv payload failed type=" + std::to_string(type) + " len=" + std::to_string(len)); break; }
+        if (len && !recvAll(cs, payload.data(), len)) { llog("control: recv payload failed type=" + std::to_string(type) + " len=" + std::to_string(len)); break; }
         if (type == 101 && len >= 24) {
             uint64_t t0 = getU64(payload.data());
             uint64_t t1 = getU64(payload.data() + 8);
@@ -880,17 +996,12 @@ static void controlReaderThread() {
             int mode = payload[0];
             int old = g_app.mode.exchange(mode);
             if (old != mode) {
-                if (mode == 0) {
-                    PostMessageW(g_hwnd, WM_APP + 13, 0, 0); // resume stream
-                } else {
-                    static const char* kModeNames[4] = {"Display", "Six Eyes", "Control Deck", "Hybrid"};
+                static const char* kModeNames[4] = {"Display", "Six Eyes", "Control Deck", "Hybrid"};
+                if (mode != 0) {
                     setStatus(std::string("Tablet in ") + ((mode >= 1 && mode <= 3) ? kModeNames[mode] : "native") + " mode (native UI)");
-                    g_app.stopWorker.store(true);
-                    SOCKET vs = g_videoSock;
-                    g_videoSock = INVALID_SOCKET;
-                    if (vs != INVALID_SOCKET) { shutdown(vs, SD_BOTH); closesocket(vs); }
                 }
-                PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
+                g_wantStreaming.store(g_app.connected.load() && mode == 0);
+                PostMessageW(g_hwnd, WM_APP + 12, 0, 0); // UI thread reconciles the video worker state
             }
         }
     }
@@ -1531,16 +1642,16 @@ struct Encoder {
 // ============================================================================ streaming worker
 static uint64_t g_dbgGrabUs = 0, g_dbgConvUs = 0, g_dbgEncUs = 0, g_dbgSendUs = 0;
 static uint32_t g_dbgFrames = 0;
-static std::vector<int16_t> g_lastCursor = {-1, -1, 0};
+static std::atomic<int> g_lastCursorX{-1}, g_lastCursorY{-1}, g_lastCursorVis{0};
 static void cursorSenderThread() {
     // sends cursor position to tablet at ~60 Hz while streaming
     while (g_app.running.load()) {
-        if (g_app.streaming.load() && g_app.mode.load() == 0 && g_ctrlSock != INVALID_SOCKET) {
+        if (g_app.streaming.load() && g_app.mode.load() == 0 && g_ctrlSock.load() != INVALID_SOCKET) {
             POINT pt;
             if (GetCursorPos(&pt)) {
                 int sx, sy;
                 screenToStream(pt.x, pt.y, sx, sy);
-                bool visible = pt.x >= g_geo.capRect.left && pt.x < g_geo.capRect.right && pt.y >= g_geo.capRect.top && pt.y < g_geo.capRect.bottom && !g_touchDown.load();
+                bool visible = pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();
                 if (visible) {
                     // hide native cursor when it is over the expanded Island (Island draws its own highlight)
                     if (g_app.islandExpanded.load()) {
@@ -1548,16 +1659,16 @@ static void cursorSenderThread() {
                         if (sx >= l && sx <= r && sy >= t && sy <= b) visible = false;
                     }
                 }
-                if (sx != g_lastCursor[0] || sy != g_lastCursor[1] || (int)visible != g_lastCursor[2]) {
+                if (sx != g_lastCursorX.load() || sy != g_lastCursorY.load() || (int)visible != g_lastCursorVis.load()) {
                     uint8_t p[8] = {};
                     putU16(p, (uint16_t)(int16_t)sx);
                     putU16(p + 2, (uint16_t)(int16_t)sy);
                     p[4] = visible ? 1 : 0;
                     p[5] = 0;
                     sendCtrl(3, p, 8);
-                    g_lastCursor[0] = sx;
-                    g_lastCursor[1] = sy;
-                    g_lastCursor[2] = visible ? 1 : 0;
+                    g_lastCursorX.store(sx);
+                    g_lastCursorY.store(sy);
+                    g_lastCursorVis.store(visible ? 1 : 0);
                 }
             }
         }
@@ -1601,8 +1712,10 @@ static void streamWorkerThread() {
         int barTop = (kStreamH - activeH) / 2;
         g_geo.activeH.store(activeH);
         g_geo.barTop.store(barTop);
-        std::lock_guard<std::mutex> lk(g_geo.mu);
-        g_geo.capRect = cap.rect;
+        g_geo.capL.store(cap.rect.left);
+        g_geo.capT.store(cap.rect.top);
+        g_geo.capR.store(cap.rect.right);
+        g_geo.capB.store(cap.rect.bottom);
     }
     Encoder enc;
     int curBitrate = g_app.bitrateMbps.load();
@@ -1878,7 +1991,8 @@ static void streamWorkerThread() {
         appendHeader(seq.load(), captureUs, submitUs, nowUs(), flags, (uint32_t)bs.size());
         pkt.insert(pkt.end(), bs.begin(), bs.end());
         uint64_t tE1 = nowUs();
-        if (!sendAll(g_videoSock, pkt.data(), pkt.size())) {
+        SOCKET vs = g_videoSock.load();
+        if (vs == INVALID_SOCKET || !sendAll(vs, pkt.data(), pkt.size())) {
             if (!g_app.stopWorker.load()) setStatus("video connection lost");
             break;
         }
@@ -1978,6 +2092,11 @@ static void streamWorkerThread() {
     if (hPace) CloseHandle(hPace);
     enc.shutdown();
     llog("stream worker exit stopWorker=" + std::to_string((int)g_app.stopWorker.load()) + " running=" + std::to_string((int)g_app.running.load()));
+    if (!g_app.stopWorker.load()) g_wantStreaming.store(false); // error/connection exit: do not auto-restart in a loop
+    {
+        SOCKET vs = g_videoSock.exchange(INVALID_SOCKET);
+        if (vs != INVALID_SOCKET) { shutdown(vs, SD_BOTH); closesocket(vs); }
+    }
     g_app.streaming.store(false);
     resetStreamStats();
     g_app.workerRunning.store(false);
@@ -2073,7 +2192,8 @@ static void telemetryThread() {
     ULARGE_INTEGER prevIdle{}, prevKernel{}, prevUser{};
     GetSystemTimes((FILETIME*)&prevIdle, (FILETIME*)&prevKernel, (FILETIME*)&prevUser);
     while (g_app.running.load() && !g_telStop.load()) {
-        if (g_telSock == INVALID_SOCKET) {
+        uint64_t cycleStart = nowUs();
+        if (g_telSock.load() == INVALID_SOCKET) {
             Sleep(100);
             continue;
         }
@@ -2103,7 +2223,7 @@ static void telemetryThread() {
         if (icmp != INVALID_HANDLE_VALUE) {
             IPAddr addr = inet_addr("1.1.1.1");
             char reply[256];
-            DWORD r = IcmpSendEcho(icmp, addr, nullptr, 0, nullptr, reply, sizeof(reply), 800);
+            DWORD r = IcmpSendEcho(icmp, addr, nullptr, 0, nullptr, reply, sizeof(reply), 400);
             if (r > 0) pingMs = (double)((ICMP_ECHO_REPLY*)reply)->RoundTripTime;
             IcmpCloseHandle(icmp);
         }
@@ -2166,18 +2286,25 @@ static void telemetryThread() {
             g_app.acOnline.load() ? "true" : "false", g_app.targetFps.load(),
             jsonEscape(app).c_str());
         sendTelemetry(buf);
-        for (int k = 0; k < 10 && !g_telStop.load() && g_app.running.load(); k++) Sleep(100);
+        for (;;) {
+            if (g_telStop.load() || !g_app.running.load()) break;
+            uint64_t elapsed = nowUs() - cycleStart;
+            if (elapsed >= 1000000ULL) break;
+            uint64_t remainMs = (1000000ULL - elapsed + 999) / 1000;
+            Sleep((DWORD)(remainMs > 100 ? 100 : remainMs));
+        }
     }
 }
 
 // ============================================================================ connection management (UI thread)
 static void stopStreaming(bool closeSockets) {
     g_app.stopWorker.store(true);
-    if (g_videoSock != INVALID_SOCKET) shutdown(g_videoSock, SD_BOTH); // wake a blocked send so join cannot stall
+    { SOCKET vs = g_videoSock.load(); if (vs != INVALID_SOCKET) shutdown(vs, SD_BOTH); } // wake a blocked send so join cannot stall
     if (g_streamThread.joinable()) g_streamThread.join();
     g_app.stopWorker.store(false);
     if (closeSockets) {
-        if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
+        SOCKET vs = g_videoSock.exchange(INVALID_SOCKET);
+        if (vs != INVALID_SOCKET) closesocket(vs);
     }
     g_app.streaming.store(false);
     ClipCursor(nullptr);
@@ -2192,21 +2319,21 @@ static void disconnectAll() {
     g_app.stopWorker.store(true);
     g_ctrlStop.store(true);
     g_telStop.store(true);
-    if (g_videoSock != INVALID_SOCKET) shutdown(g_videoSock, SD_BOTH);
-    if (g_ctrlSock != INVALID_SOCKET) shutdown(g_ctrlSock, SD_BOTH);
-    if (g_telSock != INVALID_SOCKET) shutdown(g_telSock, SD_BOTH);
+    { SOCKET s = g_videoSock.load(); if (s != INVALID_SOCKET) shutdown(s, SD_BOTH); }
+    { SOCKET s = g_ctrlSock.load(); if (s != INVALID_SOCKET) shutdown(s, SD_BOTH); }
+    { SOCKET s = g_telSock.load(); if (s != INVALID_SOCKET) shutdown(s, SD_BOTH); }
     if (g_streamThread.joinable()) g_streamThread.join();
     g_app.stopWorker.store(false);
     if (g_ctrlThread.joinable()) g_ctrlThread.join();
     if (g_telThread.joinable()) g_telThread.join();
-    if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
-    if (g_ctrlSock != INVALID_SOCKET) { closesocket(g_ctrlSock); g_ctrlSock = INVALID_SOCKET; }
-    if (g_telSock != INVALID_SOCKET) { closesocket(g_telSock); g_telSock = INVALID_SOCKET; }
+    { SOCKET s = g_videoSock.exchange(INVALID_SOCKET); if (s != INVALID_SOCKET) closesocket(s); }
+    { SOCKET s = g_ctrlSock.exchange(INVALID_SOCKET); if (s != INVALID_SOCKET) closesocket(s); }
+    { SOCKET s = g_telSock.exchange(INVALID_SOCKET); if (s != INVALID_SOCKET) closesocket(s); }
     g_telStop.store(false);
     g_app.connected.store(false);
     g_app.streaming.store(false);
     g_app.mode.store(0);
-    g_resumePending.store(false);
+    g_wantStreaming.store(false);
     ClipCursor(nullptr);
     g_app.cursorLocked.store(false);
     releaseInjectedTouch();
@@ -2225,17 +2352,23 @@ static void resetStreamStats() {
 static bool startVideoStream() {
     if (g_app.streaming.load()) return true;
     if (g_streamThread.joinable()) g_streamThread.join();
-    if (g_videoSock != INVALID_SOCKET) { shutdown(g_videoSock, SD_BOTH); closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
-    g_videoSock = connectChannel(kPortVideo, 1, g_app.token.load(), 25);
-    if (g_videoSock == INVALID_SOCKET) {
+    {
+        SOCKET old = g_videoSock.exchange(INVALID_SOCKET);
+        if (old != INVALID_SOCKET) { shutdown(old, SD_BOTH); closesocket(old); }
+    }
+    SOCKET vs = connectChannel(kPortVideo, 1, g_app.token.load(), 25);
+    if (vs == INVALID_SOCKET) {
         setStatus("Tablet app not reachable", "Video forward failed. Press Launch again.");
         return false;
     }
+    g_videoSock.store(vs);
     g_app.stopWorker.store(false);
     g_app.streaming.store(true);
     g_app.renderedSeq.store(-1);
     resetStreamStats();
-    g_lastCursor = {-1, -1, 0};
+    g_lastCursorX.store(-1);
+    g_lastCursorY.store(-1);
+    g_lastCursorVis.store(0);
     {
         uint64_t now = nowUs();
         if (!g_launchTiming.exchange(false)) g_launchBeginUs.store(now); // resume/restart: time from stream start
@@ -2247,21 +2380,24 @@ static bool startVideoStream() {
 
 
 static void doLaunch() {
+    if (!g_app.running.load()) return;
     g_launchBeginUs.store(nowUs());
     g_launchTiming.store(true);
     llog("doLaunch begin");
     disconnectAll();
     std::string err;
+    if (!g_app.running.load()) return;
     if (!verifyTablet(err)) {
         llog("verifyTablet FAIL: " + err);
         setStatus("Tablet not ready", err);
-        InvalidateRect(g_hwnd, nullptr, FALSE);
+        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
+    if (!g_app.running.load()) return;
     if (!ensureForwards()) {
         llog("ensureForwards FAIL");
         setStatus("ADB forward failed", "Could not set up local tunnel ports");
-        InvalidateRect(g_hwnd, nullptr, FALSE);
+        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
     uint32_t token = ((uint32_t)(GetTickCount() * 2654435761u ^ (uint32_t)nowUs())) & 0x7FFFFFFFu;
@@ -2273,24 +2409,28 @@ static void doLaunch() {
     if (!adb(std::string("-s ") + kSerial + " " + cmd, out)) {
         llog("am start FAIL: " + trim(out));
         setStatus("Could not launch tablet app", trim(out));
-        InvalidateRect(g_hwnd, nullptr, FALSE);
+        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
+    if (!g_app.running.load()) return;
     setStatus("Connecting to tablet app...");
-    InvalidateRect(g_hwnd, nullptr, FALSE);
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
     llog("am start ok, connecting control, token=" + std::to_string(token));
-    g_ctrlSock = connectChannel(kPortControl, 2, token, 40);
-    if (g_ctrlSock == INVALID_SOCKET) {
+    if (!g_app.running.load()) return;
+    SOCKET cs = connectChannel(kPortControl, 2, token, 40);
+    if (cs == INVALID_SOCKET) {
         llog("control connect FAIL");
         setStatus("Control channel failed", "App did not open control port (token/app state)");
-        InvalidateRect(g_hwnd, nullptr, FALSE);
+        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
-    g_telSock = connectChannel(kPortTelemetry, 3, token, 20);
+    g_ctrlSock.store(cs);
+    SOCKET ts = connectChannel(kPortTelemetry, 3, token, 20);
+    g_telSock.store(ts);
     g_ctrlStop.store(false);
     g_telStop.store(false);
     g_ctrlThread = std::thread(controlReaderThread);
-    if (g_telSock != INVALID_SOCKET) g_telThread = std::thread(telemetryThread);
+    if (ts != INVALID_SOCKET) g_telThread = std::thread(telemetryThread);
     uint8_t ping[8];
     putU64(ping, nowUs());
     sendCtrl(1, ping, 8);
@@ -2303,15 +2443,53 @@ static void doLaunch() {
     putU16(ic + 8, 400);  // dismiss ms
     putU16(ic + 10, 220); // anim ms
     sendCtrl(6, ic, 16);
-    llog("control connected; telSock=" + std::to_string((long long)g_telSock));
+    llog("control connected; telSock=" + std::to_string((long long)ts));
     g_app.connected.store(true);
     g_app.mode.store(0);
     uint8_t modePayload[4] = {0, 0, 0, 0};
     sendCtrl(2, modePayload, 4);
     sendDisplayInfo();
+    g_wantStreaming.store(true);
     bool vs = startVideoStream();
     llog(std::string("startVideoStream=") + (vs ? "true" : "false"));
-    InvalidateRect(g_hwnd, nullptr, FALSE);
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void beginLaunchAsync() {
+    if (g_app.launchBusy.exchange(true)) return;
+    setStatus("Launching tablet app...");
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+    std::thread([]() {
+        doLaunch();
+        g_app.launchBusy.store(false);
+        if (g_hwnd) PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
+    }).detach();
+}
+
+// UI thread only: drive the video worker so its lifecycle always matches (connected, tablet mode).
+// Serializing stop/start here prevents fast mode toggles from racing a worker that is still initializing.
+static void reconcileStream() {
+    if (g_app.launchBusy.load()) return; // a launch in progress will post WM_APP+12 when it completes
+    bool conn = g_app.connected.load();
+    int mode = g_app.mode.load();
+    bool want = conn && mode == 0 && g_wantStreaming.load();
+    if (!want) {
+        if (g_app.streaming.load() || g_streamThread.joinable() || g_videoSock.load() != INVALID_SOCKET) {
+            g_app.stopWorker.store(true);
+            { SOCKET s = g_videoSock.load(); if (s != INVALID_SOCKET) shutdown(s, SD_BOTH); }
+            if (g_streamThread.joinable()) g_streamThread.join();
+            { SOCKET s = g_videoSock.exchange(INVALID_SOCKET); if (s != INVALID_SOCKET) closesocket(s); }
+            g_app.streaming.store(false);
+            resetStreamStats();
+            ClipCursor(nullptr);
+            g_app.cursorLocked.store(false);
+            releaseInjectedTouch();
+            updateIslandHookOnUi();
+        }
+        g_app.stopWorker.store(false);
+    } else if (!g_app.streaming.load()) {
+        startVideoStream();
+    }
 }
 
 // ============================================================================ Direct2D UI
@@ -2836,13 +3014,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         static ULONGLONG lastPrimaryClick = 0;
                         ULONGLONG nowTick = GetTickCount64();
                         if (nowTick - lastPrimaryClick >= 600) {
-                            if (g_app.streaming.load()) {
+                            if (g_app.launchBusy.load()) {
+                                // launch in progress: ignore extra clicks
+                            } else if (g_app.streaming.load()) {
                                 disconnectAll();
                                 setStatus("Stopped. Press Launch to reconnect.");
                             } else {
-                                doLaunch();
+                                beginLaunchAsync();
                             }
-                            // measure from completion so a double-click queued during a slow doLaunch() is still swallowed
                             lastPrimaryClick = GetTickCount64();
                         }
                     } else if (id >= 20 && id <= 23) {
@@ -2852,23 +3031,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             sendCtrl(2, payload, 4);
                             int old = g_app.mode.exchange(mode);
                             if (old != mode) {
-                                if (mode != 0) {
-                                    static const char* kModeNames[4] = {"Display", "Six Eyes", "Control Deck", "Hybrid"};
-                                    setStatus(std::string("Tablet in ") + kModeNames[mode] + " mode (native UI)");
-                                    g_app.stopWorker.store(true);
-                                    if (g_videoSock != INVALID_SOCKET) shutdown(g_videoSock, SD_BOTH);
-                                    if (g_streamThread.joinable()) g_streamThread.join();
-                                    if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
-                                    g_app.streaming.store(false);
-                                    resetStreamStats();
-                                    ClipCursor(nullptr);
-                                    g_app.cursorLocked.store(false);
-                                    releaseInjectedTouch();
-                                    updateIslandHookOnUi();
-                                } else {
-                                    g_app.mode.store(0);
-                                    startVideoStream();
-                                }
+                                static const char* kModeNames[4] = {"Display", "Six Eyes", "Control Deck", "Hybrid"};
+                                if (mode != 0) setStatus(std::string("Tablet in ") + kModeNames[mode] + " mode (native UI)");
+                                g_wantStreaming.store(mode == 0);
+                                PostMessageW(hwnd, WM_APP + 12, 0, 0);
                             }
                         }
                     } else if (id >= 40 && id <= 44) {
@@ -2888,10 +3054,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_APP + 20: { // --autolaunch
-            if (!g_app.connected.load()) doLaunch();
+            if (!g_app.connected.load() && !g_app.launchBusy.load()) beginLaunchAsync();
+            return 0;
+        }
+        case WM_APP + 21: { // system resume: recover an active session automatically
+            if (g_app.suspendWasActive.exchange(false)) {
+                llog("system resume: reconnecting previous active session");
+                detectVddDisplay();
+                applyPowerSync("resume", true);
+                if (!g_app.connected.load() && !g_app.launchBusy.load()) beginLaunchAsync();
+            }
             return 0;
         }
         case WM_POWERBROADCAST: {
+            if (wp == PBT_APMSUSPEND) {
+                g_app.suspendWasActive.store(g_app.connected.load() || g_app.streaming.load());
+                return TRUE;
+            }
+            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                if (g_app.suspendWasActive.load()) PostMessageW(hwnd, WM_APP + 21, 0, 0);
+                return TRUE;
+            }
             if (wp == PBT_POWERSETTINGCHANGE && lp) {
                 POWERBROADCAST_SETTING* pbs = (POWERBROADCAST_SETTING*)lp;
                 if (memcmp(&pbs->PowerSetting, &kGuidAcdcPowerSource, sizeof(GUID)) == 0) {
@@ -2914,9 +3097,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_app.connected.exchange(false)) {
                 if (g_app.streaming.load() || g_streamThread.joinable()) {
                     g_app.stopWorker.store(true);
-                    if (g_videoSock != INVALID_SOCKET) shutdown(g_videoSock, SD_BOTH);
+                    { SOCKET s = g_videoSock.load(); if (s != INVALID_SOCKET) shutdown(s, SD_BOTH); }
                     if (g_streamThread.joinable()) g_streamThread.join();
-                    if (g_videoSock != INVALID_SOCKET) { closesocket(g_videoSock); g_videoSock = INVALID_SOCKET; }
+                    { SOCKET s = g_videoSock.exchange(INVALID_SOCKET); if (s != INVALID_SOCKET) closesocket(s); }
                     g_app.streaming.store(false);
                     resetStreamStats();
                 }
@@ -2924,7 +3107,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ClipCursor(nullptr);
                 g_app.cursorLocked.store(false);
                 releaseInjectedTouch();
-                g_resumePending.store(false);
+                g_wantStreaming.store(false);
                 g_app.islandExpanded.store(false);
                 for (int i = 0; i < 4; i++) g_app.islandRect[i].store(0);
                 updateIslandHookOnUi();
@@ -2932,22 +3115,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
-        case WM_APP + 12: // streaming state changed
-            if (g_resumePending.exchange(false) && g_app.connected.load() && g_app.mode.load() == 0 && !g_app.streaming.load()) {
-                startVideoStream();
-            }
+        case WM_APP + 12: // streaming state changed / mode reconciliation requested
+            reconcileStream();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
-        case WM_APP + 13: // device requested streaming resume (mode 0)
+        case WM_APP + 13: // device requested streaming resume (mode 0) / stream_start RPC
             if (g_app.connected.load() && g_app.mode.load() == 0) {
-                if (!g_app.streaming.load()) startVideoStream();
-                else if (g_app.stopWorker.load()) g_resumePending.store(true); // stream_start raced with stream_stop: resume after cleanup
+                g_wantStreaming.store(true);
+                PostMessageW(hwnd, WM_APP + 12, 0, 0);
             }
             return 0;
         case WM_TIMER: {
             static bool once = false;
             if (wp == 1) {
-                if (g_ctrlSock != INVALID_SOCKET && g_app.connected.load()) {
+                if (g_ctrlSock.load() != INVALID_SOCKET && g_app.connected.load()) {
                     uint8_t ping[8];
                     putU64(ping, nowUs());
                     sendCtrl(1, ping, 8);
@@ -2970,6 +3151,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_inst = inst;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HANDLE singleInst = CreateMutexW(nullptr, TRUE, L"Local\\LimitlessHostSingleInstance");
+    if (singleInst && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = FindWindowW(L"LimitlessWindow", nullptr);
+        if (existing) { ShowWindow(existing, SW_SHOW); SetForegroundWindow(existing); }
+        CloseHandle(singleInst);
+        return 0;
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     timeBeginPeriod(1);
     WSADATA wsa{};
@@ -3027,5 +3215,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_app.running.store(false);
     timeEndPeriod(1);
     WSACleanup();
+    if (singleInst) CloseHandle(singleInst);
     return 0;
 }

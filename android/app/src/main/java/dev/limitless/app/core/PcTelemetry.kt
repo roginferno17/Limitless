@@ -124,6 +124,7 @@ object PcTelemetryStore {
             )
             lastUpdateMs = System.currentTimeMillis()
         } catch (_: Throwable) {
+            latest = null // never keep silently stale telemetry on malformed input
         }
     }
 }

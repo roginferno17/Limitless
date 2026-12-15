@@ -215,4 +215,11 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - Held-touch + host STOP: injected LMB released immediately (GetAsyncKeyState up).
 - 60 FPS Power Sync in native mode: VDD 1920x1200@60, tablet panel mode 2; Six Eyes shows TARGET 60 FPS; AUTO restores 120 Hz / 120 fps / 0 drops.
 
+### Session 12 regression checks (bug-fix round 2)
+- Async launch click returns in 108 ms, window stays responsive during the ~1.1 s launch; first frame +1069 ms.
+- Rapid island mode cycles (Deck/Display x3 in ~0.3 s): all 6 transitions processed, stream recovers automatically, 120 fps, 0 drops, first frame +488 ms.
+- Home/Back stream pause + auto-resume: `stream_stop` -> `stream_start`, first frame +377 ms, 120 fps, 0 drops, token preserved.
+- Bench HUD tap + board tap with cursor parked at (200,200): host cursor unchanged (no click-through / stray UP leak); bench toggles normally.
+- Strict Deck ops: screenshot ok, volume ok ("volume 2"), cursor_lock ok (ClipCursor 1920-3840 -> released), open_folder ok, sleep confirm+cancel no exec.
+
 ## 6. Phase 10 — game FPS impact matrix (to fill)

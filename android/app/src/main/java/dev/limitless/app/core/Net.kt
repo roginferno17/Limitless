@@ -34,7 +34,7 @@ object Net {
         bb.get()
         val token = bb.int
         val ok = magic == Proto.MAGIC_HOST && version == Proto.VERSION && ch == channel &&
-            (expectedToken == 0 || token == expectedToken)
+            expectedToken != 0 && token == expectedToken
         val ack = ByteBuffer.allocate(Proto.HANDSHAKE_ACK_SIZE).order(ByteOrder.LITTLE_ENDIAN)
         ack.putInt(Proto.MAGIC_DEV)
         ack.putShort(Proto.VERSION.toShort())

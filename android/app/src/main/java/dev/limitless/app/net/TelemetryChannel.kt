@@ -71,9 +71,17 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
     }
 
     private fun handle(s: Socket) {
+        val prev = current
+        val o = s.getOutputStream()
         current = s
-        out = s.getOutputStream()
-        thread(name = "LimitlessTelemetryTx", isDaemon = true) { txLoop(s) }
+        out = o
+        if (prev != null && prev !== s) {
+            try {
+                prev.close()
+            } catch (_: Throwable) {
+            }
+        }
+        thread(name = "LimitlessTelemetryTx", isDaemon = true) { txLoop(s, o) }
         try {
             val input = BufferedInputStream(s.getInputStream(), 8192)
             while (true) {
@@ -97,21 +105,18 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
         }
     }
 
-    private fun txLoop(s: Socket) {
+    private fun txLoop(s: Socket, o: OutputStream) {
         while (current === s) {
             try {
                 val json = buildTelemetry().toString().toByteArray(Charsets.UTF_8)
-                val o = out
-                if (o != null) {
-                    val bb = ByteBuffer.allocate(8 + json.size).order(ByteOrder.LITTLE_ENDIAN)
-                    bb.putShort(Proto.T_TABLET_TELEMETRY.toShort())
-                    bb.putShort(0)
-                    bb.putInt(json.size)
-                    bb.put(json)
-                    synchronized(writeLock) {
-                        o.write(bb.array())
-                        o.flush()
-                    }
+                val bb = ByteBuffer.allocate(8 + json.size).order(ByteOrder.LITTLE_ENDIAN)
+                bb.putShort(Proto.T_TABLET_TELEMETRY.toShort())
+                bb.putShort(0)
+                bb.putInt(json.size)
+                bb.put(json)
+                synchronized(writeLock) {
+                    o.write(bb.array())
+                    o.flush()
                 }
             } catch (t: Throwable) {
                 Log.d(TAG, "telemetry tx: $t")

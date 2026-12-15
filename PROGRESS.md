@@ -257,3 +257,28 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Host telemetry loop period is 1 s + work (ICMP timeout up to 800 ms) -> 1-1.8 s.
 - Protocol/docs mismatches: app version 0.1.0 vs host handshake 0.2.0; T_ISLAND_CONFIG 16 bytes sent vs 12/13 documented; sample JSON fixed in protocol.md; ping interval corrected to ~500 ms.
 - `driver/install_vdd.ps1` is not idempotent (rerunning registers another root device instance / re-imports the driver) and does not check pnputil/SetDisplayConfig exit codes.
+
+
+## 2026-12-15 - Session 12 (fixing the open bug list, round 2)
+
+### Fixed + verified
+- **Single instance (O1)**: named mutex `Local\LimitlessHostSingleInstance`; second launch now focuses the existing window and exits (verified: second process exited, 1 process alive).
+- **Host-side destructive confirmation + token auth (O2)**: `sleep`/`restart`/`shutdown` now require `{"confirm":true}` (tablet confirm sheet sends it only after user confirms; Cancel verified not to send). Device handshake now rejects token 0/mismatch (`expectedToken != 0 && token == expectedToken`); protocol doc updated. Host connects fine with the strict token.
+- **Strict RPC schema (O3/O4)**: replaced naive JSON helpers with a strict flat-JSON object parser (no duplicate keys/nesting; single whitelisted key per op; no-arg ops require `{}`). `media` only prev/playpause/next/stop; `power_profile` only high/saver; `volume` numeric; results now reflect real API outcomes (`ClipCursor`, `SetWindowPos`, `SendInput` failures return errors). Verified via Deck: screenshot, volume, cursor lock/unlock (ClipCursor verified), Explorer, Sleep confirm+Cancel (no exec logged).
+- **Async launch (O6)**: `doLaunch` runs on a worker thread with `launchBusy` guard; UI click returns in ~108 ms and stays responsive during launch (verified Responding=True); status "Launching tablet app..." shown.
+- **Concurrency (O5)**: `g_geo` capture rect is now atomic (capL/T/R/B), SOCKET globals and `g_lastCursor` are atomics, `adbPath` mutex-protected, control reader uses a local socket snapshot.
+- **Stream lifecycle reconciler (rapid mode switching)**: all worker stop/start decisions now happen on the UI thread from a desired-state flag (`g_wantStreaming`, `reconcileStream()`); control-thread mode changes only update mode + desired state. Verified Deck/Display x3 rapid touch-island cycles (all 6 modes registered, stream auto-recovers, 120 fps/0 drops, first frame +488 ms). Unexpected worker exits clear the desired flag so reconcile never auto-restart-loops on errors.
+- **Worker/socket robustness (O7/O24)**: worker closes its video socket on exit; `vddSetRefresh` serialized with a mutex and failures surfaced in the host error line; telemetry loop is fixed-cadence (1 s, 100 ms slices) with 400 ms ICMP timeout.
+- **Sleep/resume (O8)**: `PBT_APMSUSPEND` records active state, `PBT_APMRESUMEAUTOMATIC/SUSPEND` posts `WM_APP+21` which re-detects the VDD, re-applies Power Sync and auto-relaunches the previous session (code-level; real sleep not executed in this session).
+- **Tablet lifecycle/config**: Island now auto-collapses when the control link drops (`onControlDisconnected`), re-expands from COLLAPSING on a new zone tap, and honors host `zoneCenterPermille/zoneWidthPermille/zoneHeightPx` (+ hover/dismiss/anim); config plumbed through `ControlListener.onIslandConfig` (verified hover at stream y=60 stays expanded, collapse when leaving, auto-collapse on host STOP).
+- **Bench overlay (O11)**: cursor layer is above the bench board and the board consumes touches inside its panel; HUD tap no longer leaks its ACTION_UP to the PC (CursorView `hudTouchActive`, Activity ignores UP without DOWN). Verified HUD toggle + board tap leave host cursor untouched at (200,200), HUD still toggles bench.
+- **Multi-touch (O12)**: single-active-pointer tracking in `MainActivity.onTouchEvent` (secondary fingers ignored, active pointer UP/CANCEL handled via pointer index).
+- **Decoder (O13/O14/O15/O16/O18)**: codec resets are deferred to the video thread (no MediaCodec stop/release from callback threads); Control/Telemetry channels close the previous socket on a new connection and telemetry txLoop uses its own OutputStream; malformed telemetry clears stale values; chart history clears on disconnect; tickers only run while visible; local battery refreshed every 1 s in native UI; `onStop` uses `lastPresentedUs` freshness; pre-layout cursor/island packets are deferred with `postOnAnimation`.
+- **Misc**: screenshot uses `SRCCOPY | CAPTUREBLT`; `findAdb` prefers standard SDK/platform-tools locations then PATH; `Proto.VERSION_NAME` aligned to 0.2.0; `driver/install_vdd.ps1` skips device registration when a `ROOT\MTTVDD\*` device exists, warns on pnputil rc, exits 1 on ERROR.
+- **Regression checks**: Home/Back pause->resume (+377 ms first frame, 120 fps, 0 drops, token preserved); rapid island cycles; single instance; async launch; strict Deck ops; bench touch handling; strict token connection.
+
+### Still open / not yet verified
+- Real AC unplug, real system sleep/resume, USB unplug/reboot recovery, VDD persistence across reboot.
+- Decoder `lastError`/reset count still not surfaced in the tablet UI; `hudVisible` remains dead code; Game FPS / PresentMon, CPU temperature, fan RPM/ASUS ACPI, mic mute remain N/A/unimplemented; dynamic 2560x1600@120 stream mode not implemented.
+- `VideoServer` does not explicitly close a previous connection socket on a new connection (only stops the previous decoder); cached `acOnline` vs fresh battery `ac` in the same telemetry JSON can differ after a missed power event.
+- Not exercised: media keys, mute, task manager, YouTube/Spotify/Discord tiles, actual Sleep/Shutdown execution.

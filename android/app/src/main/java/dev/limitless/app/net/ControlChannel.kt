@@ -26,6 +26,8 @@ interface ControlListener {
     fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {}
     fun onHotkey(id: Int) {}
     fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {}
+    fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int) {}
+    fun onControlDisconnected() {}
 }
 
 /** Control channel: duplex small messages on 127.0.0.1:44002. */
@@ -105,8 +107,15 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     }
 
     private fun handle(s: Socket) {
+        val prev = current
         current = s
         out = s.getOutputStream()
+        if (prev != null && prev !== s) {
+            try {
+                prev.close()
+            } catch (_: Throwable) {
+            }
+        }
         AppState.controlConnected = true
         val input = BufferedInputStream(s.getInputStream(), 4096)
         thread(name = "LimitlessControlStats", isDaemon = true) { statsLoop(s) }
@@ -141,7 +150,14 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         listener?.onHostTouch(action, x, y)
                     }
                     Proto.T_ISLAND_CONFIG -> if (p.size >= 12) {
-                        listener?.onIslandConfig(bb.getShort(6).toInt() and 0xFFFF, bb.getShort(8).toInt() and 0xFFFF, bb.getShort(10).toInt() and 0xFFFF)
+                        listener?.onIslandConfig(
+                            bb.getShort(0).toInt() and 0xFFFF,
+                            bb.getShort(2).toInt() and 0xFFFF,
+                            bb.getShort(4).toInt() and 0xFFFF,
+                            bb.getShort(6).toInt() and 0xFFFF,
+                            bb.getShort(8).toInt() and 0xFFFF,
+                            bb.getShort(10).toInt() and 0xFFFF
+                        )
                     }
                     Proto.T_DECK_RESULT -> if (p.size >= 8) {
                         val reqId = bb.getInt(0)
@@ -173,6 +189,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
             AppState.controlConnected = false
             PcTelemetryStore.clear()
             AppState.resetStats()
+            listener?.onControlDisconnected()
         }
         try {
             s.close()

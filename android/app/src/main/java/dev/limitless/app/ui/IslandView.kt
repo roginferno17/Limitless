@@ -39,6 +39,9 @@ class IslandView(context: Context) : View(context) {
     var dismissMs = 400
     var animMs = 220
     var pinned = false
+    private var zoneCenterPermille = 500
+    private var zoneWidthPermille = 340
+    private var zoneHeightPx = 64 // host value is in stream pixels (stream height 1200)
 
     private enum class St { HIDDEN, ARMED, EXPANDED, COLLAPSING }
     private var state = St.HIDDEN
@@ -89,8 +92,11 @@ class IslandView(context: Context) : View(context) {
 
     private fun zoneRect(): RectF {
         val w = width.toFloat()
-        val zw = w * 0.34f
-        return RectF((w - zw) / 2f, 0f, (w + zw) / 2f, 150f)
+        val h = height.toFloat()
+        val zw = w * zoneWidthPermille / 1000f
+        val cx = w * zoneCenterPermille / 1000f
+        val zh = zoneHeightPx * (h / 1200f)
+        return RectF(cx - zw / 2f, 0f, cx + zw / 2f, zh)
     }
 
     private fun buildHits() {
@@ -208,7 +214,10 @@ class IslandView(context: Context) : View(context) {
         }
     }
 
-    fun configure(h: Int, d: Int, a: Int) {
+    fun configure(centerPermille: Int, widthPermille: Int, heightPx: Int, h: Int, d: Int, a: Int) {
+        if (centerPermille in 150..850) zoneCenterPermille = centerPermille
+        if (widthPermille in 50..1000) zoneWidthPermille = widthPermille
+        if (heightPx in 8..400) zoneHeightPx = heightPx
         if (h in 30..3000) hoverMs = h
         if (d in 30..5000) dismissMs = d
         if (a in 60..1500) animMs = a
@@ -219,12 +228,15 @@ class IslandView(context: Context) : View(context) {
         val y = event.y
         if (state == St.HIDDEN || state == St.COLLAPSING) {
             if (event.actionMasked == MotionEvent.ACTION_DOWN && zoneRect().contains(x, y)) {
-                if (state == St.HIDDEN) {
-                    touchMode = true
-                    expandNow()
-                    handler.removeCallbacks(autoCollapse)
-                    handler.postDelayed(autoCollapse, 9000)
+                if (state == St.COLLAPSING) {
+                    handler.removeCallbacks(dismissRunnable)
+                    dismissPending = false
+                    state = St.HIDDEN
                 }
+                touchMode = true
+                expandNow()
+                handler.removeCallbacks(autoCollapse)
+                handler.postDelayed(autoCollapse, 9000)
                 return true
             }
             return false
