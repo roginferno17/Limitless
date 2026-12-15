@@ -42,6 +42,8 @@ object AppState {
     @Volatile var panelHeight: Int = 1600
     @Volatile var lastPcTelemetry: String = ""
     @Volatile var hudVisible: Boolean = true
+    /** Live dual-screen benchmark board overlay (Secondary Display mode). */
+    @Volatile var benchVisible: Boolean = false
     @Volatile var controlConnected: Boolean = false
     @Volatile var tabletBatteryPct: Int = -1
     @Volatile var tabletCharging: Boolean = false

@@ -9,6 +9,7 @@ import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import dev.limitless.app.core.AppState
 import java.util.Locale
@@ -25,6 +26,7 @@ class CursorView(context: Context) : View(context) {
     @Volatile var cursorX: Float = -100f
     @Volatile var cursorY: Float = -100f
     @Volatile var cursorVisible: Boolean = false
+    var onToggleBench: (() -> Unit)? = null
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF7F5F0.toInt() }
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -135,6 +137,14 @@ class CursorView(context: Context) : View(context) {
         if (visible) cursorBounds(x, y, u, curRect) else curRect.setEmpty()
         if (!prevRect.isEmpty) invalidateRect(prevRect)
         if (!curRect.isEmpty) invalidateRect(curRect)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && AppState.hudVisible && !hudRect.isEmpty && hudRect.contains(event.x, event.y)) {
+            onToggleBench?.invoke()
+            return true
+        }
+        return false
     }
 
     override fun onDraw(canvas: Canvas) {

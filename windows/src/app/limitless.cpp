@@ -1648,7 +1648,7 @@ static void doLaunch() {
 static ComPtr<ID2D1Factory> g_d2dFactory;
 static ComPtr<IDWriteFactory> g_dwFactory;
 static ComPtr<ID2D1HwndRenderTarget> g_rt;
-static ComPtr<IDWriteTextFormat> g_fmtBrand, g_fmtTitle, g_fmtNum, g_fmtVal, g_fmtBtn;
+static ComPtr<IDWriteTextFormat> g_fmtBrand, g_fmtTitle, g_fmtNum, g_fmtNumHalf, g_fmtVal, g_fmtBtn;
 static ComPtr<IDWriteTextFormat> g_fmtMono, g_fmtMonoMed, g_fmtMonoRight, g_fmtTab, g_fmtOpt, g_fmtHint, g_fmtHintR;
 static bool g_geistLoaded = false;
 
@@ -1698,6 +1698,7 @@ static void createTextFormats() {
     mk(sans, 25.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtBrand);
     mk(sans, 28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtTitle);
     mk(sans, 58.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtNum);
+    mk(sans, 50.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtNumHalf);
     mk(sans, 20.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtVal);
     mk(sans, 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtBtn);
     mk(mono, 10.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtMono);
@@ -1726,7 +1727,7 @@ static void uiBuildButtons(float w) {
         bool active = g_app.bitrateMbps.load() == rates[i];
         wchar_t lbl[8];
         swprintf(lbl, 8, L"%d", rates[i]);
-        g_buttons.push_back({40 + i, D2D1::RectF(optX0 + i * 92.0f, 580, optX0 + i * 92.0f + 88, 620), lbl, active ? 2 : 0, true});
+        g_buttons.push_back({40 + i, D2D1::RectF(optX0 + i * 92.0f, 588, optX0 + i * 92.0f + 88, 628), lbl, active ? 2 : 0, true});
     }
 }
 
@@ -1876,11 +1877,11 @@ static void uiRender() {
     }
     hline(m, w - m, 258, bLine.Get());
 
-    // ---------------------------------------------------------------- live stats panel
-    D2D1_RECT_F hero = D2D1::RectF(m, 278, w - m, 550);
+    // ---------------------------------------------------------------- dual-screen benchmark board
+    D2D1_RECT_F hero = D2D1::RectF(m, 274, w - m, 558);
     panel(hero, 24);
     float px = m + 30, pr = w - m - 30;
-    float pt = 278 + 28;
+    float pt = 274 + 26;
 
     double sent = g_app.sendFpsX100.load() / 100.0;
     double mbps = g_app.mbpsX100.load() / 100.0;
@@ -1889,76 +1890,121 @@ static void uiRender() {
     double dec = g_app.devDecodeAvgUs.load() / 1000.0;
     double capFps = g_app.captureFpsX100.load() / 100.0;
     double encFps = g_app.encodeFpsX100.load() / 100.0;
-    bool haveFps = streaming && devFps > 0.5;
+    bool hostLive = streaming && sent > 0.5;
+    bool tabLive = streaming && devFps > 0.5;
+    float midX = px + (pr - px) * 0.5f;
+    vline(midX, pt + 2, 450, bLineSoft.Get());
 
-    g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px + 5, pt + 10), 4.0f, 4.0f), haveFps ? bAccent.Get() : bFaint.Get());
-    drawText(L"TABLET PRESENTED", D2D1::RectF(px + 16, pt, px + 260, pt + 20), g_fmtMono.Get(), bDim.Get());
-    wchar_t num[32];
-    if (haveFps) swprintf(num, 32, L"%.1f", devFps); else swprintf(num, 32, L"--");
-    drawText(num, D2D1::RectF(px, pt + 18, px + 260, pt + 96), g_fmtNum.Get(), haveFps ? bText.Get() : bFaint.Get());
-    float numW = measureW(num, g_fmtNum.Get());
-    drawText(L"FPS", D2D1::RectF(px + numW + 10, pt + 66, px + numW + 64, pt + 94), g_fmtMonoMed.Get(), bDim.Get());
-    wchar_t sub[96];
-    if (streaming) swprintf(sub, 96, L"TARGET %d FPS   /   DROPPED %u", kStreamFps, g_app.devDropped.load());
-    else wcscpy(sub, L"WAITING FOR STREAM");
-    drawText(sub, D2D1::RectF(px, pt + 112, px + 300, pt + 132), g_fmtMono.Get(), bDim.Get());
+    wchar_t hBig[32], tBig[32];
+    if (hostLive) swprintf(hBig, 32, L"%.1f", sent); else wcscpy(hBig, L"--");
+    if (tabLive) swprintf(tBig, 32, L"%.1f", devFps); else wcscpy(tBig, L"--");
+    wchar_t h1[48], h2[48], h3[48], h4[48], t1[48], t2[48], t3[48], t4[48];
+    if (capFps > 0.05) swprintf(h1, 48, L"%.1f fps", capFps); else wcscpy(h1, L"--");
+    if (encFps > 0.05) swprintf(h2, 48, L"%.1f fps", encFps); else wcscpy(h2, L"--");
+    if (mbps > 0.05) swprintf(h3, 48, L"%.1f Mbps", mbps); else wcscpy(h3, L"--");
+    if (hostLive) swprintf(h4, 48, L"%u", g_app.inFlight.load()); else wcscpy(h4, L"--");
+    if (dec > 0.05) swprintf(t1, 48, L"%.1f ms", dec); else wcscpy(t1, L"--");
+    if (e2e > 0.05) swprintf(t2, 48, L"%.1f ms", e2e); else wcscpy(t2, L"--");
+    if (tabLive) swprintf(t3, 48, L"%u", g_app.devDropped.load()); else wcscpy(t3, L"--");
+    if (tabLive) swprintf(t4, 48, L"%u", g_app.devQueue.load()); else wcscpy(t4, L"--");
 
-    vline(378, 302, 438, bLineSoft.Get());
-
-    wchar_t v1[48], v2[48], v3[48], v4[48], v5[48], v6[48];
-    if (sent > 0.05) swprintf(v1, 48, L"%.1f fps", sent); else wcscpy(v1, L"--");
-    if (e2e > 0.05) swprintf(v2, 48, L"%.1f ms", e2e); else wcscpy(v2, L"--");
-    if (mbps > 0.05) swprintf(v3, 48, L"%.1f Mbps", mbps); else wcscpy(v3, L"--");
-    if (dec > 0.05) swprintf(v4, 48, L"%.1f ms", dec); else wcscpy(v4, L"--");
-    swprintf(v5, 48, L"%u", g_app.devDropped.load());
-    if (capFps > 0.05 || encFps > 0.05) swprintf(v6, 48, L"%.1f / %.1f", capFps, encFps); else wcscpy(v6, L"--");
-    const wchar_t* cellLbl[6] = {L"SENT", L"LATENCY", L"BITRATE", L"DECODE", L"DROPS", L"CAPTURE / ENCODE"};
-    const wchar_t* cellVal[6] = {v1, v2, v3, v4, v5, v6};
-    const float cellsX = 402.0f;
-    const float colW = (pr - cellsX) / 3.0f;
-    for (int i = 0; i < 6; i++) {
-        int c = i % 3, r = i / 3;
-        float cx = cellsX + c * colW;
-        float ly = pt + r * 64 + 2;
-        drawText(cellLbl[i], D2D1::RectF(cx, ly, cx + colW - 10, ly + 18), g_fmtMono.Get(), bDim.Get());
-        bool isNa = wcscmp(cellVal[i], L"--") == 0;
-        drawText(cellVal[i], D2D1::RectF(cx, ly + 16, cx + colW - 8, ly + 52), g_fmtVal.Get(), isNa ? bFaint.Get() : bText.Get());
+    struct ScreenCol {
+        float x0, x1;
+        const wchar_t* title;
+        const wchar_t* unit;
+        const wchar_t* big;
+        bool live;
+        bool accentDot;
+        const wchar_t* lbl[4];
+        const wchar_t* val[4];
+    };
+    ScreenCol cols[2] = {
+        {px, midX - 18, L"LAPTOP SCREEN", L"HOST SEND", hBig, hostLive, true,
+         {L"CAPTURE", L"ENCODE", L"BITRATE", L"IN-FLIGHT"}, {h1, h2, h3, h4}},
+        {midX + 20, pr, L"TABLET SCREEN", L"PRESENTED", tBig, tabLive, false,
+         {L"DECODE", L"E2E LATENCY", L"DROPS", L"QUEUE"}, {t1, t2, t3, t4}},
+    };
+    for (int c = 0; c < 2; c++) {
+        ScreenCol& col = cols[c];
+        float x0 = col.x0, x1 = col.x1;
+        ID2D1Brush* dotBrush = col.live ? (col.accentDot ? bAccent.Get() : bText.Get()) : bFaint.Get();
+        g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x0 + 5, pt + 10), 4.0f, 4.0f), dotBrush);
+        drawText(col.title, D2D1::RectF(x0 + 16, pt, x1 - 84, pt + 20), g_fmtMonoMed.Get(), col.live ? bText.Get() : bDim.Get());
+        drawText(col.unit, D2D1::RectF(x1 - 110, pt, x1, pt + 20), g_fmtMonoRight.Get(), bFaint.Get());
+        drawText(col.big, D2D1::RectF(x0 - 2, pt + 12, x0 + 220, pt + 78), g_fmtNumHalf.Get(), col.live ? bText.Get() : bFaint.Get());
+        float cw = (x1 - x0 - 12.0f) * 0.5f;
+        for (int k = 0; k < 4; k++) {
+            int cc = k % 2, rr = k / 2;
+            float cx = x0 + cc * (cw + 12.0f);
+            float ly = pt + (rr == 0 ? 78.0f : 118.0f);
+            drawText(col.lbl[k], D2D1::RectF(cx, ly, cx + cw, ly + 16), g_fmtMono.Get(), bDim.Get());
+            bool isNa = wcscmp(col.val[k], L"--") == 0;
+            drawText(col.val[k], D2D1::RectF(cx, ly + 12, cx + cw, ly + 40), g_fmtVal.Get(), isNa ? bFaint.Get() : bText.Get());
+        }
     }
 
-    // fps sparkline strip
-    hline(px, pr, 452, bLineSoft.Get());
-    static std::vector<float> fpsHist;
+    // dual FPS history strip: laptop sent (orange) + tablet presented (paper white)
+    hline(px, pr, 460, bLineSoft.Get());
+    static std::vector<float> hostHist, tabHist;
     static uint64_t lastHistMs = 0;
     uint64_t nowMs = GetTickCount64();
     if (!streaming) {
-        if (!fpsHist.empty()) fpsHist.clear();
+        if (!hostHist.empty()) hostHist.clear();
+        if (!tabHist.empty()) tabHist.clear();
         lastHistMs = nowMs;
     } else if (nowMs - lastHistMs >= 400) {
         lastHistMs = nowMs;
-        double sample = devFps > 0.5 ? devFps : sent;
-        fpsHist.push_back((float)sample);
-        if (fpsHist.size() > 150) fpsHist.erase(fpsHist.begin());
+        hostHist.push_back((float)sent);
+        tabHist.push_back((float)(tabLive ? devFps : (tabHist.empty() ? 0.0f : tabHist.back())));
+        if (hostHist.size() > 150) hostHist.erase(hostHist.begin());
+        if (tabHist.size() > 150) tabHist.erase(tabHist.begin());
     }
-    float sy0 = 460.0f, sy1 = 532.0f;
-    if (fpsHist.size() >= 2) {
-        float mn = fpsHist[0], mx = fpsHist[0];
-        for (float v : fpsHist) { if (v < mn) mn = v; if (v > mx) mx = v; }
+    {
+        float lx = pr;
+        float tw = measureW(L"TABLET", g_fmtMono.Get());
+        drawText(L"TABLET", D2D1::RectF(lx - tw, 462, lx, 478), g_fmtMono.Get(), bDim.Get());
+        g_rt->DrawLine(D2D1::Point2F(lx - tw - 18, 470), D2D1::Point2F(lx - tw - 6, 470), bText.Get(), 1.6f);
+        lx = lx - tw - 26;
+        float hw = measureW(L"HOST", g_fmtMono.Get());
+        drawText(L"HOST", D2D1::RectF(lx - hw, 462, lx, 478), g_fmtMono.Get(), bDim.Get());
+        g_rt->DrawLine(D2D1::Point2F(lx - hw - 18, 470), D2D1::Point2F(lx - hw - 6, 470), bAccent.Get(), 1.6f);
+    }
+    float sy0 = 482.0f, sy1 = 540.0f;
+    if (hostHist.size() >= 2) {
+        float mn = hostHist[0], mx = hostHist[0];
+        for (float v : hostHist) { if (v < mn) mn = v; if (v > mx) mx = v; }
+        for (float v : tabHist) { if (v > 0.5f) { if (v < mn) mn = v; if (v > mx) mx = v; } }
         if (mx - mn < 8.0f) { float c0 = (mx + mn) * 0.5f; mn = c0 - 4.0f; mx = c0 + 4.0f; }
         else { float pad = (mx - mn) * 0.14f; mn -= pad; mx += pad; }
-        int n = (int)fpsHist.size();
+        int n = (int)hostHist.size();
         auto X = [&](int i) { return px + (pr - px) * i / (float)(n - 1); };
         auto Y = [&](float v) { return sy1 - (v - mn) / (mx - mn) * (sy1 - sy0); };
-
+        auto buildLine = [&](const std::vector<float>& hist, ComPtr<ID2D1PathGeometry>& geo) {
+            if (FAILED(g_d2dFactory->CreatePathGeometry(&geo))) return false;
+            ComPtr<ID2D1GeometrySink> sk;
+            if (FAILED(geo->Open(&sk))) return false;
+            bool started = false;
+            int hn = (int)hist.size();
+            for (int i = 0; i < hn && i < n; i++) {
+                float v = hist[i];
+                if (v <= 0.5f) { if (started) { sk->EndFigure(D2D1_FIGURE_END_OPEN); started = false; } continue; }
+                if (!started) { sk->BeginFigure(D2D1::Point2F(X(i), Y(v)), D2D1_FIGURE_BEGIN_HOLLOW); started = true; }
+                else sk->AddLine(D2D1::Point2F(X(i), Y(v)));
+            }
+            if (started) sk->EndFigure(D2D1_FIGURE_END_OPEN);
+            sk->Close();
+            return true;
+        };
         ComPtr<ID2D1PathGeometry> area;
         if (SUCCEEDED(g_d2dFactory->CreatePathGeometry(&area))) {
             ComPtr<ID2D1GeometrySink> sk;
             if (SUCCEEDED(area->Open(&sk))) {
                 sk->BeginFigure(D2D1::Point2F(X(0), sy1), D2D1_FIGURE_BEGIN_FILLED);
-                for (int i = 0; i < n; i++) sk->AddLine(D2D1::Point2F(X(i), Y(fpsHist[i])));
+                for (int i = 0; i < n; i++) sk->AddLine(D2D1::Point2F(X(i), Y(hostHist[i])));
                 sk->AddLine(D2D1::Point2F(X(n - 1), sy1));
                 sk->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sk->Close();
-                D2D1_GRADIENT_STOP gs[2] = {{0.0f, col(0xFF4D1F, 0.24f)}, {1.0f, col(0xFF4D1F, 0.0f)}};
+                D2D1_GRADIENT_STOP gs[2] = {{0.0f, col(0xFF4D1F, 0.20f)}, {1.0f, col(0xFF4D1F, 0.0f)}};
                 ComPtr<ID2D1GradientStopCollection> gsc2;
                 g_rt->CreateGradientStopCollection(gs, 2, &gsc2);
                 ComPtr<ID2D1LinearGradientBrush> lb;
@@ -1966,31 +2012,25 @@ static void uiRender() {
                 g_rt->FillGeometry(area.Get(), lb.Get());
             }
         }
-        ComPtr<ID2D1PathGeometry> lineGeo;
-        if (SUCCEEDED(g_d2dFactory->CreatePathGeometry(&lineGeo))) {
-            ComPtr<ID2D1GeometrySink> sk;
-            if (SUCCEEDED(lineGeo->Open(&sk))) {
-                sk->BeginFigure(D2D1::Point2F(X(0), Y(fpsHist[0])), D2D1_FIGURE_BEGIN_HOLLOW);
-                for (int i = 1; i < n; i++) sk->AddLine(D2D1::Point2F(X(i), Y(fpsHist[i])));
-                sk->EndFigure(D2D1_FIGURE_END_OPEN);
-                sk->Close();
-                g_rt->DrawGeometry(lineGeo.Get(), bAccent.Get(), 1.8f);
-            }
-        }
-        g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(X(n - 1), Y(fpsHist[n - 1])), 3.4f, 3.4f), bText.Get());
+        ComPtr<ID2D1PathGeometry> hGeo, tGeo;
+        if (buildLine(hostHist, hGeo)) g_rt->DrawGeometry(hGeo.Get(), bAccent.Get(), 1.8f);
+        if (buildLine(tabHist, tGeo)) g_rt->DrawGeometry(tGeo.Get(), bText.Get(), 1.4f);
+        g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(X(n - 1), Y(hostHist[n - 1])), 3.2f, 3.2f), bAccent.Get());
+        if (tabHist.size() >= 2 && tabHist.back() > 0.5f)
+            g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(X(n - 1), Y(tabHist.back())), 3.0f, 3.0f), bText.Get());
     } else {
-        drawText(L"FPS HISTORY - START A STREAM TO SAMPLE", D2D1::RectF(px, 472, pr, 512), g_fmtMono.Get(), bFaint.Get());
+        drawText(L"FPS HISTORY - START A STREAM TO SAMPLE BOTH SCREENS", D2D1::RectF(px, sy0, pr, sy1), g_fmtMono.Get(), bFaint.Get());
     }
 
     // ---------------------------------------------------------------- bitrate preset row
-    D2D1_RECT_F br = D2D1::RectF(m, 566, w - m, 638);
+    D2D1_RECT_F br = D2D1::RectF(m, 572, w - m, 644);
     panel(br, 20);
-    drawText(L"BITRATE PRESET", D2D1::RectF(m + 28, 576, m + 200, 628), g_fmtMonoMed.Get(), bDim.Get());
+    drawText(L"BITRATE PRESET", D2D1::RectF(m + 28, 584, m + 200, 632), g_fmtMonoMed.Get(), bDim.Get());
     float bpW = measureW(L"BITRATE PRESET", g_fmtMonoMed.Get());
-    drawText(L"CBR / HEVC ULL", D2D1::RectF(m + 28 + bpW + 18, 576, m + 380, 628), g_fmtMono.Get(), bFaint.Get());
+    drawText(L"CBR / HEVC ULL", D2D1::RectF(m + 28 + bpW + 18, 584, m + 380, 632), g_fmtMono.Get(), bFaint.Get());
     const int rates[5] = {25, 40, 60, 80, 120};
     const float optX0 = w - 40 - 26 - 456;
-    drawText(L"Mbps", D2D1::RectF(optX0 - 62, 576, optX0 - 12, 628), g_fmtMonoRight.Get(), bDim.Get());
+    drawText(L"Mbps", D2D1::RectF(optX0 - 62, 584, optX0 - 12, 632), g_fmtMonoRight.Get(), bDim.Get());
     for (auto& b : g_buttons) {
         if (b.id < 40 || b.id > 44) continue;
         bool active = g_app.bitrateMbps.load() == rates[b.id - 40];
@@ -2005,9 +2045,9 @@ static void uiRender() {
     }
 
     // ---------------------------------------------------------------- footer hint
-    drawText(L"HOVER THE CURSOR AT THE TOP-CENTER OF THE TABLET - OR TAP THERE - TO OPEN LIMITLESS ISLAND",
-             D2D1::RectF(m, 648, w - 290, 674), g_fmtHint.Get(), bFaint.Get());
-    drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 648, w - m, 674), g_fmtHintR.Get(), bFaint.Get());
+    drawText(L"TAP THE TABLET HUD OR ISLAND > BENCH TO SHOW THIS BOARD OVER THE LIVE STREAM",
+             D2D1::RectF(m, 652, w - 290, 678), g_fmtHint.Get(), bFaint.Get());
+    drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 652, w - m, 678), g_fmtHintR.Get(), bFaint.Get());
 
     HRESULT hr = g_rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -2178,7 +2218,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"LimitlessWindow";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassExW(&wc);
-    RECT wr = {0, 0, 940, 680};
+    RECT wr = {0, 0, 940, 690};
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     g_hwnd = CreateWindowExW(0, L"LimitlessWindow", L"Limitless", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                              CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, inst, nullptr);

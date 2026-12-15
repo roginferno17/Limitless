@@ -70,6 +70,7 @@ class IslandView(context: Context) : View(context) {
         Quick("VOL +", Icons.VOL_UP, "vol_up"),
         Quick("MIC MUTE", Icons.MUTE, "mic_mute"),
         Quick("CURSOR LOCK", Icons.CURSOR_LOCK, "cursor_lock"),
+        Quick("BENCH", Icons.GAUGE, "bench_toggle"),
         Quick("DISCONNECT", Icons.CLOSE, "disconnect", true)
     )
 
@@ -103,7 +104,7 @@ class IslandView(context: Context) : View(context) {
             val l = p.left + mx + i * colW
             hits.add(Hit(0, i.toString(), RectF(l, p.top + 94f, l + colW, p.top + 176f)))
         }
-        val cw = inner / 5f
+        val cw = inner / quicks.size
         for (i in quicks.indices) {
             val l = p.left + mx + i * cw
             hits.add(Hit(1, i.toString(), RectF(l, p.top + 190f, l + cw, p.top + 300f)))
@@ -375,7 +376,7 @@ class IslandView(context: Context) : View(context) {
         Art.hr(c, left, right, p.top + 178f, Palette.LINE, 1.2f)
 
         // quick actions
-        val cw = inner / 5f
+        val cw = inner / quicks.size
         val cy = p.top + 230f
         for (i in quicks.indices) {
             val q = quicks[i]

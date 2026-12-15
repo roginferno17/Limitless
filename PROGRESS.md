@@ -109,3 +109,17 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 ### Notes / next
 - Credit cap 6 includes feedback lag; cap 5 reduced avg fps to ~118.5 (skips), cap 6 hits ~119.8-120 with p95 <= ~32 ms. Device pending cap 3 remains as blocking backpressure safety net.
 - Still open: 30-60 min soak + external glass-to-glass measurement, D3D11 zero-copy NVENC input, QSV, PresentMon, VDD install (Windows Security prompt still pending user click).
+
+
+## 2026-12-15 — Session 5 (simultaneous dual-screen benchmark board)
+
+- **Host window (`Limitless.exe`)**: stats panel reworked into a side-by-side dual-screen benchmark board:
+  - `LAPTOP SCREEN / HOST SEND` — big host-sent FPS + CAPTURE / ENCODE / BITRATE / IN-FLIGHT.
+  - `TABLET SCREEN / PRESENTED` — big tablet-presented FPS + DECODE / E2E LATENCY / DROPS / QUEUE.
+  - Dual FPS history strip: host sent (signal orange, filled) and tablet presented (paper white) sampled every 400 ms, legend `HOST` / `TABLET`; both lines share one Y scale so divergence is immediately visible.
+  - Window height 690; bitrate row/footer reflowed; bitrate clicks verified at new coordinates (60->80 reconfigure ok 3 ms); footer hint points to the tablet HUD / Island BENCH toggle.
+- **Android overlay (`BenchOverlayView`)**: native live benchmark board drawn above the video in Secondary Display mode (glass double-bezel panel, 1180x520 design px, top-left):
+  - Header `BENCHMARK / DUAL SCREEN` + live dot `BOTH SCREENS LIVE`.
+  - `LAPTOP SCREEN` (host telemetry: SENT fps, CAPTURE, ENCODE, BITRATE, IN-FLIGHT, host GPU/CPU available in Six Eyes) and `TABLET SCREEN` (local decoder: PRESENTED fps, DECODE, E2E LATENCY, DROPS, QUEUE) simultaneously, N/A when not streaming, plus dual FPS history chart (HOST orange / TABLET white).
+  - Toggle: tap the bottom-left HUD pill (`CursorView.onTouchEvent` on the HUD rect) or Island > `BENCH` (Island quick row expanded to 6 actions: VOL-, VOL+, MIC MUTE, CURSOR LOCK, BENCH, DISCONNECT). Hidden automatically in native modes; state preserved when returning to Display.
+- **Verified on device**: host board captured via PrintWindow (`LAPTOP SCREEN 119.0 FPS` + `TABLET SCREEN 119.1 FPS`, DECODE 7.9 ms, E2E 27.2 ms, DROPS 0, QUEUE 1); tablet overlay shows both columns live (e.g., 120.0 vs 121.2 fps, 7.8 ms decode, 23.0 ms E2E, 0 drops, queue 0) and toggles via Island BENCH and HUD tap; stream stayed 119-120 fps, 0 drops throughout.

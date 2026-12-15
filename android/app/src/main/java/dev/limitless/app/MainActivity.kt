@@ -19,6 +19,7 @@ import dev.limitless.app.net.ControlChannel
 import dev.limitless.app.net.ControlListener
 import dev.limitless.app.net.TelemetryChannel
 import dev.limitless.app.net.VideoServer
+import dev.limitless.app.ui.BenchOverlayView
 import dev.limitless.app.ui.ConfirmOverlay
 import dev.limitless.app.ui.CursorView
 import dev.limitless.app.ui.DashboardView
@@ -31,6 +32,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
     private lateinit var surfaceView: SurfaceView
     private lateinit var dashboard: DashboardView
     private lateinit var cursorView: CursorView
+    private lateinit var benchOverlay: BenchOverlayView
     private lateinit var island: IslandView
     private lateinit var confirmOverlay: ConfirmOverlay
     private var control: ControlChannel? = null
@@ -56,7 +58,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         dashboard.visibility = View.GONE
         root.addView(dashboard, FrameLayout.LayoutParams(-1, -1))
         cursorView = CursorView(this)
+        cursorView.onToggleBench = { toggleBench() }
         root.addView(cursorView, FrameLayout.LayoutParams(-1, -1))
+        benchOverlay = BenchOverlayView(this)
+        benchOverlay.visibility = View.GONE
+        root.addView(benchOverlay, FrameLayout.LayoutParams(-1, -1))
         island = IslandView(this)
         island.listener = this
         island.modeProvider = { AppState.mode }
@@ -91,6 +97,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
         dashboard.invalidate()
         cursorView.visibility = if (secondary) View.VISIBLE else View.GONE
         if (!secondary) cursorView.updateCursor(-100f, -100f, false)
+        benchOverlay.visibility = if (secondary && AppState.benchVisible) View.VISIBLE else View.GONE
+        if (benchOverlay.visibility == View.VISIBLE) benchOverlay.invalidate()
+    }
+
+    private fun toggleBench() {
+        AppState.benchVisible = !AppState.benchVisible
+        applyMode(AppState.mode)
     }
 
     private fun setMode(mode: Int, notifyHost: Boolean) {
@@ -182,6 +195,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, ControlListener, Island
             "vol_up" -> sendDeck("Volume +", "volume", "{\"delta\":2}")
             "mic_mute" -> sendDeck("Mic Mute", "mic_mute", "{}")
             "cursor_lock" -> sendDeck("Cursor Lock", "cursor_lock", "{}")
+            "bench_toggle" -> toggleBench()
             "disconnect" -> sendDeck("Disconnect stream", "stream_stop", "{}")
         }
     }

@@ -41,6 +41,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 
 ## Phase 6 — Six Eyes `[~]`
 - [x] Native Android dashboard: stream stats, NVML GPU util/temp/power/VRAM, CPU util, RAM, ping, laptop battery/AC, tablet battery/charging/temp, active app, sparkline; N/A for unsupported
+- [x] Simultaneous dual-screen benchmark board: host Direct2D board (LAPTOP SCREEN vs TABLET SCREEN + dual FPS history) and tablet live overlay over the video (HUD tap or Island > BENCH), showing both pipelines at once
 - [ ] PresentMon ETW Game FPS / avg / 1% lows / frame-time graph (helper/elevation approved)
 - [ ] CPU temp/clock, fan RPM (ASUS ACPI, admin opt-in), widget layout customization, low-overhead verification
 
