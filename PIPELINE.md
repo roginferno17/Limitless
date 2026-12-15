@@ -20,7 +20,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] DXGI Desktop Duplication capture (primary display), letterbox → 1920×1200
 - [x] Multithreaded BGRA→NV12 + CUDA-upload NVENC HEVC ULL CBR pipeline inside `Limitless.exe` (~119–120 fps sent/presented, 0 drops)
 - [x] Optimization pass: zero-copy conversion from mapped DXGI staging (no 8.3 MB memcpy), AVX2 4-band converter, high-res waitable-timer pacing, keyframe-only config parse, seamless NVENC bitrate reconfigure, ~6.1 ms/frame, host CPU 153%→78%, tablet app CPU 90%→58% (BENCHMARKS §3.1)
-- [ ] D3D11 GPU conversion + NVENC D3D11 input (currently CPU AVX2 conversion ≈ 1.3 ms + CUDA upload)
+- [x] GPU zero-copy pipeline: D3D11 VideoProcessor BGRA→NV12 + NVENC DIRECTX input on the capture device (no staging/Map/CPU convert/CUDA context); host CPU 12.9–15.8%, WS 136–139 MB, ~3.5 ms/frame, colour-accurate vs GDI reference; CPU path kept as automatic/env fallback (BENCHMARKS §3.2)
 - [ ] QSV (oneVPL) encoder + A/B benchmark
 - [ ] PresentMon gaming-impact matrix
 
@@ -64,5 +64,6 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 ## Phase 10 — Full optimization `[~]`
 - [x] Host pipeline/CPU/latency optimization + Android overlay/frame-buffer allocation optimization (BENCHMARKS §3.1)
 - [x] Adaptive bitrate/quality ladder (bitrate adapts before frame-rate pressure) — BENCHMARKS §4
-- [ ] D3D11 zero-copy NVENC, QSV evaluation, decoder tuning for 2560×1600@120, 30–60 min soak
+- [x] D3D11 zero-copy NVENC pipeline (VideoProcessor BGRA→NV12 + DIRECTX input) — BENCHMARKS §3.2
+- [ ] QSV (oneVPL) encoder A/B, dynamic 2560×1600@120 stream mode, 30–60 min soak + external glass-to-glass
 ## Phase 11 — Final release `[ ]`

@@ -704,6 +704,14 @@ struct Capture {
     const uint8_t* mapped = nullptr;
     int mappedPitch = 0;
     bool hasFrame = false;
+    // GPU path: D3D11 VideoProcessor BGRA -> NV12 texture, fed directly to NVENC (DIRECTX device).
+    bool gpuPath = false;
+    ComPtr<ID3D11VideoDevice> vdev;
+    ComPtr<ID3D11VideoContext> vctx;
+    ComPtr<ID3D11VideoProcessorEnumerator> vpenum;
+    ComPtr<ID3D11VideoProcessor> vproc;
+    ComPtr<ID3D11VideoProcessorOutputView> vpOut;
+    ComPtr<ID3D11Texture2D> nv12Tex;
 
     bool init() {
         dupl.Reset();
@@ -713,6 +721,13 @@ struct Capture {
         mapped = nullptr;
         mappedPitch = 0;
         hasFrame = false;
+        gpuPath = false;
+        nv12Tex.Reset();
+        vpOut.Reset();
+        vproc.Reset();
+        vpenum.Reset();
+        vctx.Reset();
+        vdev.Reset();
 
         // Enumerate every attached output on hardware adapters. When a secondary/extended display exists
         // (the Limitless Virtual Display Driver), capture that output; otherwise fall back to the primary display.
@@ -785,17 +800,124 @@ struct Capture {
         if (FAILED(c.output.As(&output1))) { llog("capture: IDXGIOutput1 QI failed"); return false; }
         hr = output1->DuplicateOutput(dev.Get(), &dupl);
         if (FAILED(hr)) { llog("capture: DuplicateOutput failed " + std::to_string((int)hr) + " on " + c.devName); return false; }
-        D3D11_TEXTURE2D_DESC sd{};
-        sd.Width = w;
-        sd.Height = h;
-        sd.MipLevels = 1;
-        sd.ArraySize = 1;
-        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        sd.SampleDesc.Count = 1;
-        sd.Usage = D3D11_USAGE_STAGING;
-        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) { llog("capture: CreateTexture2D failed"); return false; }
         llog("capture: selected " + c.devName + " " + std::to_string(w) + "x" + std::to_string(h) + (c.primary ? " primary" : " secondary") + (c.vdd ? " vdd" : "") + " adapter=" + c.adapterName);
+
+        // Optional GPU zero-copy path: only when the captured desktop already matches the stream
+        // geometry (native VDD 1920x1200@120). D3D11 VideoProcessor converts BGRA -> NV12 on the GPU
+        // and NVENC consumes that texture directly via its DIRECTX device (no readback, no CPU convert).
+        bool allowGpu = true;
+        {
+            wchar_t gb[8];
+            if (GetEnvironmentVariableW(L"LIMITLESS_GPU", gb, 8) > 0 && gb[0] == L'0') allowGpu = false;
+        }
+        if (allowGpu && w == kStreamW && h == kStreamH && SUCCEEDED(dev.As(&vdev)) && SUCCEEDED(ctx.As(&vctx))) {
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
+            cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+            cd.InputWidth = (UINT)w;
+            cd.InputHeight = (UINT)h;
+            cd.OutputWidth = (UINT)kStreamW;
+            cd.OutputHeight = (UINT)kStreamH;
+            cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+            HRESULT hr1 = vdev->CreateVideoProcessorEnumerator(&cd, &vpenum);
+            if (SUCCEEDED(hr1)) hr1 = vdev->CreateVideoProcessor(vpenum.Get(), 0, &vproc);
+            if (SUCCEEDED(hr1)) {
+                D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
+                inCs.Usage = 0;       // playback
+                inCs.RGB_Range = 0;   // full range RGB (0-255)
+                inCs.Nominal_Range = 0;
+                vctx->VideoProcessorSetStreamColorSpace(vproc.Get(), 0, &inCs);
+                D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
+                outCs.Usage = 0;
+                outCs.YCbCr_Matrix = 0;   // BT.601 (matches the CPU converter)
+                outCs.Nominal_Range = 1;  // 16-235 studio range
+                vctx->VideoProcessorSetOutputColorSpace(vproc.Get(), &outCs);
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = kStreamW;
+                td.Height = kStreamH;
+                td.MipLevels = 1;
+                td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_NV12;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_RENDER_TARGET;
+                HRESULT hr2 = dev->CreateTexture2D(&td, nullptr, &nv12Tex);
+                if (FAILED(hr2)) { td.BindFlags = 0; hr2 = dev->CreateTexture2D(&td, nullptr, &nv12Tex); }
+                if (SUCCEEDED(hr2)) {
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC od{};
+                    od.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                    od.Texture2D.MipSlice = 0;
+                    HRESULT hr3 = vdev->CreateVideoProcessorOutputView(nv12Tex.Get(), vpenum.Get(), &od, &vpOut);
+                    if (SUCCEEDED(hr3)) {
+                        gpuPath = true;
+                        llog("capture: GPU NV12 path enabled (D3D11 VideoProcessor + NVENC DIRECTX input)");
+                    } else {
+                        llog("capture: CreateVideoProcessorOutputView failed " + std::to_string((int)hr3));
+                    }
+                } else {
+                    llog("capture: NV12 output texture failed " + std::to_string((int)hr2));
+                }
+            } else {
+                llog("capture: VideoProcessor init failed " + std::to_string((int)hr1));
+            }
+        }
+        if (!gpuPath) {
+            nv12Tex.Reset(); vpOut.Reset(); vproc.Reset(); vpenum.Reset(); vctx.Reset(); vdev.Reset();
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = w;
+            sd.Height = h;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) { llog("capture: CreateTexture2D failed"); return false; }
+            llog("capture: CPU staging path active");
+        }
+        return true;
+    }
+
+    /** GPU grab: on a fresh frame, run VideoProcessorBlt (BGRA -> NV12). On WAIT_TIMEOUT, nv12Tex still
+     *  holds the previous frame and is re-encoded as-is. */
+    bool grabGpu(bool& fresh) {
+        fresh = false;
+        if (!gpuPath || !dupl) return false;
+        DXGI_OUTDUPL_FRAME_INFO fi{};
+        ComPtr<IDXGIResource> res;
+        HRESULT hr = dupl->AcquireNextFrame(0, &fi, &res);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return hasFrame;
+        if (FAILED(hr)) {
+            if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) init();
+            return false;
+        }
+        ComPtr<ID3D11Texture2D> tex;
+        bool ok = false;
+        if (SUCCEEDED(res.As(&tex))) {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id{};
+            id.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            id.Texture2D.MipSlice = 0;
+            id.Texture2D.ArraySlice = 0;
+            ComPtr<ID3D11VideoProcessorInputView> inView;
+            hr = vdev->CreateVideoProcessorInputView(tex.Get(), vpenum.Get(), &id, &inView);
+            if (SUCCEEDED(hr)) {
+                D3D11_VIDEO_PROCESSOR_STREAM st{};
+                st.Enable = TRUE;
+                st.OutputIndex = 0;
+                st.InputFrameOrField = 0;
+                st.pInputSurface = inView.Get();
+                hr = vctx->VideoProcessorBlt(vproc.Get(), vpOut.Get(), 0, 1, &st);
+                if (SUCCEEDED(hr)) ok = true;
+            }
+        }
+        dupl->ReleaseFrame();
+        if (!ok) {
+            static bool loggedOnce = false;
+            if (!loggedOnce) { loggedOnce = true; llog("capture: VideoProcessorBlt failed " + std::to_string((int)hr)); }
+            return hasFrame;
+        }
+        fresh = true;
+        hasFrame = true;
+        ctx->Flush();
         return true;
     }
 
@@ -922,20 +1044,28 @@ struct Encoder {
     NV_ENC_REGISTERED_PTR registered = nullptr;
     NV_ENC_OUTPUT_PTR bitstream = nullptr;
     NV_ENC_CONFIG baseCfg{};
+    bool d3dMode = false;
+    ID3D11Device* d3dDevice = nullptr;
+    ID3D11Texture2D* d3dTexture = nullptr;
     int w = 0, h = 0, fps = 120;
     uint32_t bitrate = 0;
     uint32_t frameIdx = 0;
     std::vector<uint8_t> configCache;
     std::string err;
 
-    bool init(int width, int height, int framesPerSec, double mbps) {
+    bool init(int width, int height, int framesPerSec, double mbps, ID3D11Device* dxDev = nullptr, ID3D11Texture2D* dxTex = nullptr) {
         w = width; h = height; fps = framesPerSec;
         bitrate = (uint32_t)(mbps * 1000000.0);
-        if (!cu.load()) { err = "nvcuda.dll missing"; return false; }
-        if (cu.cuInit(0) != 0) { err = "cuInit failed"; return false; }
-        CUdevice dev = 0;
-        if (cu.cuDeviceGet(&dev, 0) != 0) { err = "cuDeviceGet failed"; return false; }
-        if (cu.cuCtxCreate(&ctx, 0, dev) != 0) { err = "cuCtxCreate failed"; return false; }
+        d3dMode = (dxDev != nullptr && dxTex != nullptr);
+        d3dDevice = dxDev;
+        d3dTexture = dxTex;
+        if (!d3dMode) {
+            if (!cu.load()) { err = "nvcuda.dll missing"; return false; }
+            if (cu.cuInit(0) != 0) { err = "cuInit failed"; return false; }
+            CUdevice dev = 0;
+            if (cu.cuDeviceGet(&dev, 0) != 0) { err = "cuDeviceGet failed"; return false; }
+            if (cu.cuCtxCreate(&ctx, 0, dev) != 0) { err = "cuCtxCreate failed"; return false; }
+        }
         nv = LoadLibraryA("nvEncodeAPI64.dll");
         if (!nv) { err = "nvEncodeAPI64.dll missing"; return false; }
         auto createInstance = (NVENCSTATUS(__stdcall*)(NV_ENCODE_API_FUNCTION_LIST*))GetProcAddress(nv, "NvEncodeAPICreateInstance");
@@ -945,8 +1075,8 @@ struct Encoder {
         api = &fn;
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS p{};
         p.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
-        p.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
-        p.device = ctx;
+        p.deviceType = d3dMode ? NV_ENC_DEVICE_TYPE_DIRECTX : NV_ENC_DEVICE_TYPE_CUDA;
+        p.device = d3dMode ? (void*)dxDev : (void*)ctx;
         p.apiVersion = NVENCAPI_VERSION;
         if (api->nvEncOpenEncodeSessionEx(&p, &session) != NV_ENC_SUCCESS) { err = "nvEncOpenEncodeSessionEx failed"; return false; }
         GUID codecGuid = NV_ENC_CODEC_HEVC_GUID;
@@ -995,16 +1125,25 @@ struct Encoder {
         ip.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
         if (api->nvEncInitializeEncoder(session, &ip) != NV_ENC_SUCCESS) { err = "nvEncInitializeEncoder failed"; return false; }
         size_t frameSize = (size_t)w * h * 3 / 2;
-        if (cu.cuMemAlloc(&dptr, frameSize) != 0) { err = "cuMemAlloc failed"; return false; }
         NV_ENC_REGISTER_RESOURCE rr{};
         rr.version = NV_ENC_REGISTER_RESOURCE_VER;
-        rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
-        rr.width = w;
-        rr.height = h;
-        rr.pitch = w;
+        if (d3dMode) {
+            rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+            rr.width = w;
+            rr.height = h;
+            rr.pitch = 0;
+            rr.subResourceIndex = 0;
+            rr.resourceToRegister = (void*)dxTex;
+        } else {
+            if (cu.cuMemAlloc(&dptr, frameSize) != 0) { err = "cuMemAlloc failed"; return false; }
+            rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+            rr.width = w;
+            rr.height = h;
+            rr.pitch = w;
+            rr.resourceToRegister = (void*)dptr;
+        }
         rr.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
         rr.bufferUsage = NV_ENC_INPUT_IMAGE;
-        rr.resourceToRegister = (void*)dptr;
         if (api->nvEncRegisterResource(session, &rr) != NV_ENC_SUCCESS) { err = "nvEncRegisterResource failed"; return false; }
         registered = rr.registeredResource;
         NV_ENC_CREATE_BITSTREAM_BUFFER cb{};
@@ -1018,8 +1157,10 @@ struct Encoder {
     }
 
     bool encode(const uint8_t* nv12, uint64_t captureUs, uint64_t durationUs, bool forceIdr, std::vector<uint8_t>& out, NalSummary& nal) {
-        size_t frameSize = (size_t)w * h * 3 / 2;
-        cu.cuMemcpyHtoD(dptr, nv12, frameSize);
+        if (!d3dMode) {
+            size_t frameSize = (size_t)w * h * 3 / 2;
+            cu.cuMemcpyHtoD(dptr, nv12, frameSize);
+        }
         NV_ENC_MAP_INPUT_RESOURCE mapIn{};
         mapIn.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         mapIn.registeredResource = registered;
@@ -1115,10 +1256,15 @@ struct Encoder {
             api->nvEncDestroyEncoder(session);
             session = nullptr;
         }
-        if (dptr && cu.cuMemFree) { cu.cuMemFree(dptr); dptr = 0; }
-        if (ctx && cu.cuCtxDestroy) { cu.cuCtxDestroy(ctx); ctx = nullptr; }
+        if (!d3dMode) {
+            if (dptr && cu.cuMemFree) { cu.cuMemFree(dptr); dptr = 0; }
+            if (ctx && cu.cuCtxDestroy) { cu.cuCtxDestroy(ctx); ctx = nullptr; }
+        }
         if (nv) { FreeLibrary(nv); nv = nullptr; }
         api = nullptr;
+        d3dMode = false;
+        d3dDevice = nullptr;
+        d3dTexture = nullptr;
     }
 };
 
@@ -1193,7 +1339,7 @@ static void streamWorkerThread() {
     }
     Encoder enc;
     int curBitrate = g_app.bitrateMbps.load();
-    if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)curBitrate)) {
+    if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)curBitrate, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
         setStatus("NVENC init failed", enc.err);
         g_app.streaming.store(false);
         g_app.workerRunning.store(false);
@@ -1226,7 +1372,9 @@ static void streamWorkerThread() {
     g_app.effectiveBitrateMbps.store(curBitrate);
     int curPreset = curBitrate;
     uint32_t seenPresetNonce = g_app.presetNonce.load();
-    int holdSecs = 4, stressSecs = 0; // 4 s startup grace; adaptive controller is step-down only
+    int holdSecs = 4, calmSecs = 0, calmNeed = 30, observeUpSecs = 0, upFailures = 0;
+    int skipWin[3] = {0, 0, 0}, skipWinIdx = 0, skipWinSum = 0;
+    bool autoUp = true; // 4 s startup grace
     auto applyTarget = [&](int newTarget, const std::string& why) -> bool {
         if (newTarget == curBitrate) { g_app.effectiveBitrateMbps.store(curBitrate); return true; }
         uint64_t rb0 = nowUs();
@@ -1235,7 +1383,7 @@ static void streamWorkerThread() {
         llog("bitrate " + std::to_string(curBitrate) + "->" + std::to_string(newTarget) + " (" + why + ") " + (reconf ? "reconfigure ok " : "reconfigure FAIL, full reinit ") + std::to_string((rb1 - rb0) / 1000) + "ms");
         if (!reconf) {
             enc.shutdown();
-            if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)newTarget)) {
+            if (!enc.init(kStreamW, kStreamH, kStreamFps, (double)newTarget, cap.gpuPath ? cap.dev.Get() : nullptr, cap.gpuPath ? cap.nv12Tex.Get() : nullptr)) {
                 setStatus("NVENC re-init failed", enc.err);
                 return false;
             }
@@ -1294,7 +1442,8 @@ static void streamWorkerThread() {
             curPreset = presetReq;
             if (!applyTarget(presetReq, samePreset ? "preset reset" : "preset")) break;
             holdSecs = 2;
-            stressSecs = 0;
+            skipWin[0] = skipWin[1] = skipWin[2] = 0; skipWinIdx = 0; skipWinSum = 0;
+            calmSecs = 0; calmNeed = 30; observeUpSecs = 0; upFailures = 0; autoUp = true;
         }
 
         // credit limiter (v1.1): keep in-flight frames bounded. If the device is momentarily behind,
@@ -1322,10 +1471,11 @@ static void streamWorkerThread() {
             now = nowUs();
         }
 
-        // grab latest desktop frame (zero-copy: convert directly from the mapped staging texture)
+        // grab latest desktop frame (GPU path: VideoProcessor -> NV12 texture; CPU fallback: AVX2 convert)
         uint64_t tG0 = nowUs();
         bool fresh = false;
-        if (!cap.grab(fresh)) {
+        bool grabbed = cap.gpuPath ? cap.grabGpu(fresh) : cap.grab(fresh);
+        if (!grabbed) {
             // wait for first frame
             nextDeadline = now;
             Sleep(1);
@@ -1336,14 +1486,16 @@ static void streamWorkerThread() {
         if (fresh) capInSec++;
 
         uint64_t captureUs = now;
-        int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
-        convertBgraToNv12(cap.mapped, cap.mappedPitch, cap.w, cap.h, nv12.data(), kStreamW, kStreamH, activeH, barTop);
-        cap.unmap();
+        if (!cap.gpuPath) {
+            int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
+            convertBgraToNv12(cap.mapped, cap.mappedPitch, cap.w, cap.h, nv12.data(), kStreamW, kStreamH, activeH, barTop);
+            cap.unmap();
+        }
         uint64_t tC1 = nowUs();
         uint64_t submitUs = tC1;
         if (g_app.forceIdr.exchange(false)) forceIdr = true;
         NalSummary nal;
-        if (!enc.encode(nv12.data(), captureUs, frameDurUs, forceIdr, bs, nal)) {
+        if (!enc.encode(cap.gpuPath ? nullptr : nv12.data(), captureUs, frameDurUs, forceIdr, bs, nal)) {
             setStatus("encode error", enc.err);
             Sleep(50);
             continue;
@@ -1425,23 +1577,47 @@ static void streamWorkerThread() {
                 }
                 g_dbgGrabUs = g_dbgConvUs = g_dbgEncUs = g_dbgSendUs = 0; g_dbgFrames = 0;
             }
-            // Adaptive bitrate: quality adapts before frame rate. When the credit limiter had to skip
-            // frames (tablet decoder behind), step the NVENC target down the ladder. Step-down only:
-            // deterministic, no oscillation; changing the preset or a new stream resets to the preset.
-            // Hysteresis: single-second glitches (even a 12-skip pause) are ignored; stress requires
-            // >=2 skips for 3 consecutive seconds, i.e. a genuinely saturated tablet decoder.
-            if (secSkips >= 2) stressSecs++; else stressSecs = 0;
-            bool stressed = (stressSecs >= 3);
+            // Adaptive bitrate: quality adapts before frame rate. Sustained skip pressure (>=2 skips/s
+            // for 3 consecutive seconds) steps the NVENC target down the ladder; after calm it steps back
+            // toward the user's preset (exponential backoff, max 2 failed step-ups per preset).
+            skipWinSum -= skipWin[skipWinIdx];
+            skipWin[skipWinIdx] = secSkips;
+            skipWinSum += secSkips;
+            skipWinIdx = (skipWinIdx + 1) % 3;
+            bool stressed = (skipWinSum >= 15); // >=15 credit skips over the last 3 seconds
             if (holdSecs > 0) {
                 holdSecs--;
-                stressSecs = 0;
+                skipWin[0] = skipWin[1] = skipWin[2] = 0; skipWinSum = 0;
             } else if (stressed) {
+                if (observeUpSecs > 0) {
+                    observeUpSecs = 0;
+                    upFailures++;
+                    if (upFailures >= 2) autoUp = false;
+                    calmNeed = std::min(180, calmNeed * 2);
+                }
                 int lower = curBitrate;
                 int steps = (secSkips >= 8 && curBitrate >= 80) ? 2 : 1;
                 for (int k = 0; k < steps; k++) lower = bitrateStepDown(lower);
                 if (lower < curBitrate) {
-                    if (!applyTarget(lower, "adapt down skips=" + std::to_string(secSkips) + (stressSecs >= 2 ? " x2s" : ""))) break;
+                    if (!applyTarget(lower, "adapt down skips3s=" + std::to_string(skipWinSum))) break;
                     holdSecs = 2;
+                    skipWin[0] = skipWin[1] = skipWin[2] = 0; skipWinSum = 0;
+                    calmSecs = 0;
+                }
+            } else {
+                calmSecs++;
+                if (observeUpSecs > 0) {
+                    observeUpSecs--;
+                    if (observeUpSecs == 0) { calmNeed = 30; upFailures = 0; calmSecs = 0; }
+                }
+                if (autoUp && curBitrate < curPreset && calmSecs >= calmNeed && observeUpSecs == 0) {
+                    int up = bitrateStepUp(curBitrate, curPreset);
+                    if (up > curBitrate) {
+                        if (!applyTarget(up, "adapt up calm=" + std::to_string(calmSecs))) break;
+                        holdSecs = 3;
+                        observeUpSecs = 5;
+                        calmSecs = 0;
+                    }
                 }
             }
         }

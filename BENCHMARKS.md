@@ -143,6 +143,30 @@ Measured on the same setup (i7-12700H + RTX 4060 Laptop, Xiaomi Pad 5 `dd5697a0`
 - Android changes: CursorView caches the HUD string and invalidates only the union of old/new cursor rects (? 70?60 px instead of full 2560?1600 at 60 Hz) and the HUD rect on change; `VideoServer` pools compressed-frame buffers (8-buffer pool, 128 KB min) and `VideoDecoder` keeps only `captureUs` per seq and recycles buffers right after queueing into MediaCodec (no per-frame ByteArray/Frame retention / GC churn).
 - Not yet measured / still open: full D3D11 zero-copy NVENC input (this pass keeps CPU AVX2 conversion + CUDA upload), QSV encode path, PresentMon gaming FPS impact, cold/warm startup timings, 30?60 min soak + external glass-to-glass latency.
 
+### 3.2 GPU zero-copy pipeline (Session 8: D3D11 VideoProcessor -> NVENC DIRECTX input)
+
+Native VDD extended display (capture 1920x1200@120 == stream 1920x1200@120): the host now runs entirely on the GPU. DXGI Desktop Duplication texture -> `ID3D11VideoProcessorBlt` (BGRA -> NV12) -> registered `DXGI_FORMAT_NV12` texture -> NVENC session opened with `NV_ENC_DEVICE_TYPE_DIRECTX` on the same `ID3D11Device`. No staging texture, no CPU `Map`, no AVX2 conversion, no CUDA context, no `cuMemcpyHtoD`.
+
+| Metric | CPU staging + AVX2 + CUDA (Session 7) | GPU zero-copy + NVENC DIRECTX (Session 8) |
+|---|---|---|
+| Host CPU (Limitless.exe) | 78.1 % of one core (5-min soak) | **15.8 %** (3-min soak) / 12.9 % (30-s sample) |
+| Host working set | 240.9 -> 243.6 MB | **136.4 -> 138.7 MB** (-104 MB, no CUDA context/staging/frame buffers) |
+| Grab (acquire + colour convert) | 1.19 ms | **0.51 ms** (acquire + VideoProcessorBlt + Flush) |
+| BGRA -> NV12 conversion | 1.35 ms | **0.00 ms** (GPU VideoProcessor) |
+| Encode (upload + ULL P2 + lock) | 3.85 ms | **2.85 ms** (no CUDA upload; direct texture map) |
+| Pipeline per frame | ~6.5 ms | **~3.5 ms** |
+| Stream worker thread | 31 % of a core | **3 %** of a core (3 AVX2 workers idle in GPU mode) |
+| Sent fps avg / min | 119.88 / 115.5 | **119.48 / 117.0** (3-min soak; 120.0 / 119.9 in 30-s sample) |
+| Tablet presented fps | 119.88 avg | 119.67 avg |
+| E2E latency | p50 20.0 / p95 30.8 / max 38.1 ms | **p50 22.9 / p95 35.3 / max 38.2 ms** (variance; 30-s sample p50 14.2 / p95 22.6) |
+| Drops / credit skips | 0 / 34 per 5 min | 0 / 93 per 3 min |
+| Adaptive steps | 0 | 0 (target stayed 40) |
+| Colour accuracy vs GDI VDD reference (mean RGB 79.52, 50.66, 58.94) | 68.30, 54.04, 57.66 (BT.601 converter: R -11.2, G +3.4) | **79.72, 50.69, 58.98 (delta <= 0.2/255)** |
+
+- Adaptive controller stress rule became a rolling 3-second skip sum >= 15 (with 30 s calm auto-recovery + 5 s observation, exponential backoff 30/60/120/180 s, max 2 failed step-ups per preset). Verified 60 Mbps preset: adapt down 60->40 (+3.8 s, skips3s=16), adapt up 40->60 after 30 s calm, fails 6 s later (skips3s=18) and backs off; NVENC reconfigure in D3D mode takes 0 ms.
+- Fallback verified: `LIMITLESS_GPU=0` forces CPU staging + AVX2 + CUDA path (grab 1.16 / conv 1.41 / enc 3.82 ms, 120 fps). Automatic fallback used for non-1920x1200 capture geometry (e.g. 16:9 primary mirroring with letterbox).
+- Not yet measured: 30-60 min soak + external glass-to-glass, gaming-content E2E on GPU path.
+
 ## 4. Phase 3 — genuine extended display (signed VDD 26.12.3, installed 2026-12-15)
 
 - **Install**: release-signed VDD 26.12.3 imported as `oem168.inf` (SignPath Foundation signature Valid); root device `ROOT\MTTVDD\0000` installed via SetupAPI + `UpdateDriverForPlugAndPlayDevicesW` — Status OK, no reboot. Modes enumerated on the VDD output: 1920×1200@120/60, 2560×1600@120/60, 1600×1000@120/60.
