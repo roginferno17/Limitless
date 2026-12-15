@@ -290,7 +290,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             "vol_down" -> sendDeck("Volume -", "volume", "{\"delta\":-2}")
             "vol_up" -> sendDeck("Volume +", "volume", "{\"delta\":2}")
             "mic_mute" -> sendDeck("Mic Mute", "mic_mute", "{}")
-            "cursor_lock" -> sendDeck("Cursor Lock", "cursor_lock", "{}")
+            "display_lock" -> sendDeck("Display Lock", "display_lock", "{}")
             "bench_toggle" -> toggleBench()
             "disconnect" -> sendDeck("Disconnect stream", "stream_stop", "{}")
         }

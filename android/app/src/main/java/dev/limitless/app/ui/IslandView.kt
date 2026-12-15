@@ -73,7 +73,7 @@ class IslandView(context: Context) : View(context) {
         Quick("VOL -", Icons.VOL_DOWN, "vol_down"),
         Quick("VOL +", Icons.VOL_UP, "vol_up"),
         Quick("MIC MUTE", Icons.MUTE, "mic_mute"),
-        Quick("CURSOR LOCK", Icons.CURSOR_LOCK, "cursor_lock"),
+        Quick("DISPLAY LOCK", Icons.CURSOR_LOCK, "display_lock"),
         Quick("BENCH", Icons.GAUGE, "bench_toggle"),
         Quick("DISCONNECT", Icons.CLOSE, "disconnect", true)
     )

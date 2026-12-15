@@ -38,10 +38,10 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Adaptive Power Sync: 3 settings AUTO / 120 FPS / 60 FPS (persisted), `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST` (no polling), VDD monitor switch preserving layout, NVENC fps reconfigure 120↔60, tablet `DisplayInfo` → Surface frame rate + panel mode 60/120; verified 120↔60→120 (60 fps / E2E 12.5-15 ms / 0 drops; tablet panel mode 2/1)
 - [x] Startup timing benchmarks: cold first frame 1046-1066 ms after doLaunch (≈1.14 s from host start), warm 875-881 ms (≈0.98 s); `am start` ≈500 ms; cold target <1 s marginally missed (~50-150 ms, overlap capture/NVENC init next)
 
-## Phase 5 — Input & Smart Cursor Lock `[~]`
+## Phase 5 — Input & Display Lock `[~]`
 - [x] Single-touch → PC mouse move/down/up (`SetCursorPos` + `SendInput`), cursor overlay from host stream (host polls at ~250 Hz; measured ~115 fps UI draws, 0% janky)
-- [x] Manual cursor lock via ClipCursor (Deck/Island tile), release on stop/disconnect
-- [ ] Multi-touch/scroll/pen, auto-lock on game focus/window, Alt+Tab release, emergency hotkey, accuracy tests
+- [x] Display Lock via ClipCursor to Laptop/Tablet/current monitor (host UI LAPTOP/TABLET buttons + tablet Deck/Hybrid/Island `display_lock`); global unlock hotkey `RegisterHotKey` default Ctrl+Alt+L, combo configurable via `HKCU\Software\Limitless\displayLockKey` (e.g. Ctrl+Alt+Shift+F9), 4 ms clip watchdog, persists across stream/mode/disconnect, release on hotkey/host exit/display removal (verified session 15)
+- [ ] Multi-touch/scroll/pen, auto-lock on game focus/window, configurable keybind UI, accuracy tests
 
 ## Phase 6 — Six Eyes `[~]`
 - [x] Native Android dashboard: stream stats, NVML GPU util/temp/power/VRAM, CPU util, RAM, ping, laptop battery/AC, tablet battery/charging/temp, active app, sparkline; N/A for unsupported
@@ -50,7 +50,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [ ] CPU temp/clock, fan RPM (ASUS ACPI, admin opt-in), widget layout customization, low-overhead verification
 
 ## Phase 7 — Control Deck `[~]`
-- [x] 18-tile native deck + whitelisted RPC executor: task_manager, screenshot (WIC PNG verified), open_folder, open_url, launch_app, volume, mute, media, cursor_lock, move_window, power_profile, sleep/restart/shutdown (confirm dialog), stream_stop; deck result echo
+- [x] 18-tile native deck + whitelisted RPC executor: task_manager, screenshot (WIC PNG verified), open_folder, open_url, launch_app, volume, mute, media, display_lock, move_window, power_profile, sleep/restart/shutdown (confirm dialog), stream_stop; deck result echo
 - [ ] mic_mute, OBS recording integration, hotkeys, macros (order/delay/cancel), custom button/layout editor, saved profiles, ASUS profile (N/A)
 
 ## Phase 8 — Hybrid Mode `[~]`

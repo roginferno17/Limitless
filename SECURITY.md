@@ -18,14 +18,16 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    arguments (length-limited, parsed, validated). There is **no** generic shell/command execution RPC.
    Hotkeys are sent as `SendInput` virtual-key combos from a fixed allowlist (modifier + single key).
 5. **No code injection** into games or other processes; no DLL loading into foreign processes; no kernel driver
-   of our own. Hooks used by Island/cursor lock live only inside our process and only while needed.
+   of our own. Hooks used by Island live only inside our process and only while Island is expanded; Display Lock uses
+   documented `ClipCursor` + a global `RegisterHotKey` unlock combo (default Ctrl+Alt+L, configurable via registry).
 6. **Signed driver only**: Virtual Display Driver (release-signed). Secure Boot, driver signature enforcement,
    HVCI, Defender stay enabled. No test-signing. No self-signed kernel driver.
 7. **No rooting / bootloader / ADB auth bypass / lock-screen bypass.**
 8. **Approvals**: installing the VDD driver, APK, optional telemetry helper/OBS integration are user-approved
    (see AGENTS.md). Any additional permanent change requires fresh approval.
-9. **Failsafes**: cursor clip, mouse hooks and injected buttons are released on disconnect, mode switch, app exit,
-   crash watchdog; a forced down-state is synthesized if a button was held when capture ends.
+9. **Failsafes**: Display Lock clip is released on unlock hotkey, host app exit, or if the locked display is removed
+   (persists across stream/mode/disconnect by design); mouse hooks are released on island collapse/mode change/disconnect;
+   injected buttons are released when capture ends or a held button is detected.
 10. **Least privilege**: normal operation without admin. Admin is requested only for the one-time VDD
     install/uninstall and optional ASUS ACPI / PresentMon helper features (clearly signaled).
 11. **Third-party**: all reused code is license-compatible and listed in THIRD_PARTY_NOTICES.md; GPL projects

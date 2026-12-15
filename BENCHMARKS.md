@@ -239,4 +239,10 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - Cursor: host 250Hz (4ms high-res timer) vs old Sleep(16) ~63Hz; tablet CursorView during 3s circular 250Hz cursor probe: 346 UI frames (~115 fps), 0% janky, p50 7ms / p90 8ms / p99 9ms.
 - Regression: mode switching (all 4), Home/Back resume (+341ms first frame), force-stop -> Launch, Power Sync 60->120 (sent 60.0 -> 120.0; E2E 27-31 -> 25-30ms); 0 crashes.
 
+### Session 15 Display Lock verification (Windows 11, 1920x1080@144 primary + 1920x1200@120 VDD)
+- Hotkey: RegisterHotKey default `Ctrl+Alt+L` succeeded; registry override `Ctrl+Alt+Shift+F9` also succeeded; invalid/busy fallbacks wired.
+- Laptop lock clip rect `0,0-1920,1080` (SetCursorPos(2600,500) clamped to `1919,500`); Tablet lock clip rect `1920,0-3840,1200` (SetCursorPos(500,500) clamped to `1920,500`); unlock restores `0,0-3840,1200`.
+- External `ClipCursor(nullptr)` reset while locked was re-asserted to tablet rect within 100 ms by the 4 ms lock watchdog.
+- Host UI LAPTOP/TABLET buttons and tablet Island `DISPLAY LOCK` RPC both verified (`display_lock ok=1` / second click `ok=0` locked message, no unlock); host UI TABLET button moved cursor to `2880,600`.
+- Persistence: lock survived mode switch and STOP STREAM/disconnectAll; hotkey unlock works while disconnected; exit releases clip.
 ## 6. Phase 10 — game FPS impact matrix (to fill)

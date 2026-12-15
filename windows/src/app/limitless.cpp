@@ -111,7 +111,6 @@ struct AppState {
     // island
     std::atomic<bool> islandExpanded{false};
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
-    std::atomic<bool> cursorLocked{false};
     std::string adbPath;
     int tokenSeq = 0;
 } g_app;
@@ -350,6 +349,457 @@ static void applyPowerSync(const std::string& why, bool force) {
         if (g_app.connected.load()) sendDisplayInfo();
         if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
     }
+}
+
+// ============================================================================ Display lock
+// Keeps the cursor on one display until the global unlock hotkey (default Ctrl+Alt+L, combo configurable
+// via HKCU\Software\Limitless\displayLockKey) is pressed. ClipCursor does the confinement; the cursor
+// sender thread re-asserts it and clamps the pointer if Windows/another app releases the clip.
+struct DisplayTarget {
+    std::string device;
+    std::string label; // Laptop / Tablet / Display
+    RECT rect{};
+    int kind = 3; // 1 = laptop/primary, 2 = tablet/VDD, 3 = other display
+};
+
+struct DisplayLockState {
+    bool active = false;
+    RECT rect{};
+    int kind = 0;
+    std::string device;
+    std::string label;
+};
+static std::mutex g_dlMu;
+static DisplayLockState g_dl;
+
+static constexpr int kDisplayLockHotkeyId = 0x4C44;
+#ifndef MOD_NOREPEAT
+#define MOD_NOREPEAT 0x4000
+#endif
+static std::atomic<bool> g_dlHotkeyOk{false};
+static std::string g_dlHotkeyLabel = "Ctrl+Alt+L";
+static UINT g_dlHotkeyMods = MOD_CONTROL | MOD_ALT;
+static UINT g_dlHotkeyVk = 'L';
+
+static std::string trimAscii(std::string s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace((unsigned char)s[a])) a++;
+    while (b > a && std::isspace((unsigned char)s[b - 1])) b--;
+    return s.substr(a, b - a);
+}
+
+static bool parseHotkeySpec(const std::string& in, UINT& mods, UINT& vk, std::string& norm) {
+    mods = 0; vk = 0; norm.clear();
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= in.size()) {
+        size_t plus = in.find('+', start);
+        std::string tok = trimAscii(in.substr(start, plus == std::string::npos ? std::string::npos : plus - start));
+        if (!tok.empty()) parts.push_back(tok);
+        if (plus == std::string::npos) break;
+        start = plus + 1;
+    }
+    if (parts.empty()) return false;
+    auto up = [](std::string s) {
+        for (char& c : s) c = (char)std::toupper((unsigned char)c);
+        return s;
+    };
+    for (size_t i = 0; i + 1 < parts.size(); i++) {
+        std::string m = up(parts[i]);
+        if (m == "CTRL" || m == "CONTROL") mods |= MOD_CONTROL;
+        else if (m == "ALT") mods |= MOD_ALT;
+        else if (m == "SHIFT") mods |= MOD_SHIFT;
+        else if (m == "WIN" || m == "WINDOWS" || m == "SUPER" || m == "CMD" || m == "META") mods |= MOD_WIN;
+        else return false;
+    }
+    std::string key = up(parts.back());
+    UINT kvk = 0;
+    std::string pretty = key;
+    bool isFn = false;
+    if (key.size() == 1) {
+        char c = key[0];
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) kvk = (UINT)c;
+    } else if (key.size() >= 2 && key[0] == 'F') {
+        bool digits = true;
+        for (size_t i = 1; i < key.size(); i++) if (!std::isdigit((unsigned char)key[i])) { digits = false; break; }
+        if (digits) {
+            int n = std::atoi(key.c_str() + 1);
+            if (n >= 1 && n <= 24) { kvk = VK_F1 + (UINT)(n - 1); isFn = true; }
+        }
+    }
+    if (!kvk) {
+        if (key == "SPACE") { kvk = VK_SPACE; pretty = "SPACE"; }
+        else if (key == "TAB") kvk = VK_TAB;
+        else if (key == "ENTER" || key == "RETURN") { kvk = VK_RETURN; pretty = "ENTER"; }
+        else if (key == "ESC" || key == "ESCAPE") { kvk = VK_ESCAPE; pretty = "ESC"; }
+        else if (key == "BACKSPACE" || key == "BKSP") { kvk = VK_BACK; pretty = "BACKSPACE"; }
+        else if (key == "INSERT" || key == "INS") { kvk = VK_INSERT; pretty = "INSERT"; }
+        else if (key == "DELETE" || key == "DEL") { kvk = VK_DELETE; pretty = "DELETE"; }
+        else if (key == "HOME") kvk = VK_HOME;
+        else if (key == "END") kvk = VK_END;
+        else if (key == "PAGEUP" || key == "PGUP") { kvk = VK_PRIOR; pretty = "PAGEUP"; }
+        else if (key == "PAGEDOWN" || key == "PGDN") { kvk = VK_NEXT; pretty = "PAGEDOWN"; }
+        else if (key == "UP" || key == "ARROWUP") { kvk = VK_UP; pretty = "UP"; }
+        else if (key == "DOWN" || key == "ARROWDOWN") { kvk = VK_DOWN; pretty = "DOWN"; }
+        else if (key == "LEFT" || key == "ARROWLEFT") { kvk = VK_LEFT; pretty = "LEFT"; }
+        else if (key == "RIGHT" || key == "ARROWRIGHT") { kvk = VK_RIGHT; pretty = "RIGHT"; }
+    }
+    if (!kvk) return false;
+    // Refuse unmodified typing keys globally; function keys alone are acceptable.
+    if (mods == 0 && !isFn) return false;
+    norm = "";
+    if (mods & MOD_CONTROL) norm += "Ctrl+";
+    if (mods & MOD_ALT) norm += "Alt+";
+    if (mods & MOD_SHIFT) norm += "Shift+";
+    if (mods & MOD_WIN) norm += "Win+";
+    norm += pretty;
+    vk = kvk;
+    return true;
+}
+
+static void registerDisplayLockHotkey(HWND hwnd) {
+    std::string configured = "Ctrl+Alt+L";
+    char buf[80] = {};
+    DWORD sz = sizeof(buf), type = 0;
+    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Limitless", "displayLockKey", RRF_RT_REG_SZ, &type, buf, &sz) == ERROR_SUCCESS) {
+        buf[sizeof(buf) - 1] = 0;
+        std::string v = trimAscii(buf);
+        if (!v.empty()) configured = v;
+    }
+    std::vector<std::string> candidates;
+    candidates.push_back(configured);
+    if (_stricmp(configured.c_str(), "Ctrl+Alt+L") != 0) candidates.push_back("Ctrl+Alt+L");
+    candidates.push_back("Ctrl+Alt+Shift+L");
+    candidates.push_back("Ctrl+Alt+F10");
+    bool ok = false;
+    for (auto& c : candidates) {
+        UINT mods = 0, vk = 0;
+        std::string norm;
+        if (!parseHotkeySpec(c, mods, vk, norm)) {
+            llog("display lock: invalid hotkey spec '" + c + "'");
+            continue;
+        }
+        if (RegisterHotKey(hwnd, kDisplayLockHotkeyId, mods | MOD_NOREPEAT, vk)) {
+            g_dlHotkeyMods = mods;
+            g_dlHotkeyVk = vk;
+            g_dlHotkeyLabel = norm;
+            g_dlHotkeyOk.store(true);
+            ok = true;
+            llog("display lock hotkey registered: " + norm + (c == configured ? " (configured)" : " (fallback)"));
+            break;
+        }
+        llog("display lock: hotkey busy/unavailable: " + norm);
+    }
+    if (!ok) llog("display lock: ERROR no unlock hotkey could be registered");
+}
+
+static std::string wideToUtf8Small(const wchar_t* ws) {
+    if (!ws) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n - 1 : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, ws, -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+static bool monitorInfoToTarget(const MONITORINFOEXW& mi, DisplayTarget& out) {
+    out = DisplayTarget{};
+    out.rect = mi.rcMonitor;
+    out.device = wideToUtf8Small(mi.szDevice);
+    if (out.rect.right <= out.rect.left || out.rect.bottom <= out.rect.top) return false;
+    std::string vdd;
+    {
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        vdd = g_vddDisplay;
+    }
+    if (!vdd.empty() && _stricmp(vdd.c_str(), out.device.c_str()) == 0) {
+        out.kind = 2;
+        out.label = "Tablet";
+    } else if (mi.dwFlags & MONITORINFOF_PRIMARY) {
+        out.kind = 1;
+        out.label = "Laptop";
+    } else {
+        out.kind = 3;
+        out.label = "Display";
+    }
+    return true;
+}
+
+static BOOL CALLBACK enumMonitorsForLockProc(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
+    auto* vec = reinterpret_cast<std::vector<DisplayTarget>*>(lp);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hm, &mi)) {
+        DisplayTarget t;
+        if (monitorInfoToTarget(mi, t)) vec->push_back(t);
+    }
+    return TRUE;
+}
+
+static std::vector<DisplayTarget> enumerateDisplaysForLock() {
+    std::vector<DisplayTarget> out;
+    EnumDisplayMonitors(nullptr, nullptr, enumMonitorsForLockProc, (LPARAM)&out);
+    return out;
+}
+
+static bool resolveDisplayAtPoint(const POINT& pt, DisplayTarget& out) {
+    HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!hm) return false;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return false;
+    return monitorInfoToTarget(mi, out);
+}
+
+static bool resolveLaptopDisplay(DisplayTarget& out) {
+    auto list = enumerateDisplaysForLock();
+    for (auto& t : list) {
+        if (t.kind == 1) { out = t; return true; }
+    }
+    for (auto& t : list) {
+        if (t.kind != 2) {
+            out = t;
+            out.kind = 1;
+            out.label = "Laptop";
+            return true;
+        }
+    }
+    HMONITOR hm = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!hm) return false;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return false;
+    if (!monitorInfoToTarget(mi, out)) return false;
+    return true;
+}
+
+static bool resolveTabletDisplay(DisplayTarget& out) {
+    std::string dev;
+    {
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        dev = g_vddDisplay;
+    }
+    if (dev.empty()) {
+        detectVddDisplay();
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        dev = g_vddDisplay;
+    }
+    if (!dev.empty()) {
+        auto list = enumerateDisplaysForLock();
+        for (auto& t : list) {
+            if (_stricmp(t.device.c_str(), dev.c_str()) == 0) {
+                out = t;
+                out.kind = 2;
+                out.label = "Tablet";
+                return true;
+            }
+        }
+        DEVMODEA dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+            out = DisplayTarget{};
+            out.device = dev;
+            out.label = "Tablet";
+            out.kind = 2;
+            out.rect.left = dm.dmPosition.x;
+            out.rect.top = dm.dmPosition.y;
+            out.rect.right = out.rect.left + (LONG)dm.dmPelsWidth;
+            out.rect.bottom = out.rect.top + (LONG)dm.dmPelsHeight;
+            if (out.rect.right > out.rect.left && out.rect.bottom > out.rect.top) return true;
+        }
+    }
+    // Last resort: capture geometry from the VDD worker.
+    RECT cr{g_geo.capL.load(), g_geo.capT.load(), g_geo.capR.load(), g_geo.capB.load()};
+    if (cr.right > cr.left && cr.bottom > cr.top) {
+        out = DisplayTarget{};
+        out.device = dev;
+        out.label = "Tablet";
+        out.kind = 2;
+        out.rect = cr;
+        return true;
+    }
+    return false;
+}
+
+static bool displayLockActive() {
+    std::lock_guard<std::mutex> lk(g_dlMu);
+    return g_dl.active;
+}
+
+static int displayLockKind() {
+    std::lock_guard<std::mutex> lk(g_dlMu);
+    return g_dl.active ? g_dl.kind : 0;
+}
+
+static void displayLockEnforce() {
+    std::lock_guard<std::mutex> lk(g_dlMu);
+    if (!g_dl.active) return;
+    RECT r = g_dl.rect;
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    POINT pt{};
+    if (GetCursorPos(&pt)) {
+        if (pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom) {
+            int nx = pt.x, ny = pt.y;
+            if (nx < r.left) nx = r.left;
+            else if (nx >= r.right) nx = r.right - 1;
+            if (ny < r.top) ny = r.top;
+            else if (ny >= r.bottom) ny = r.bottom - 1;
+            SetCursorPos(nx, ny);
+        }
+    }
+    RECT cur{};
+    if (!GetClipCursor(&cur) || cur.left != r.left || cur.top != r.top || cur.right != r.right || cur.bottom != r.bottom) {
+        ClipCursor(&r);
+    }
+}
+
+static bool applyDisplayLock(const DisplayTarget& t, bool moveInto, const char* why, std::string& err) {
+    if (!g_dlHotkeyOk.load()) {
+        err = "display lock unavailable: no unlock hotkey registered";
+        return false;
+    }
+    RECT r = t.rect;
+    if (r.right <= r.left || r.bottom <= r.top) {
+        err = "no target display";
+        return false;
+    }
+    if (moveInto) {
+        POINT pt{};
+        if (!GetCursorPos(&pt) || pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom) {
+            SetCursorPos(r.left + (r.right - r.left) / 2, r.top + (r.bottom - r.top) / 2);
+        }
+    }
+    if (!ClipCursor(&r)) {
+        err = "display lock failed (ClipCursor)";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_dlMu);
+        g_dl.active = true;
+        g_dl.rect = r;
+        g_dl.kind = t.kind;
+        g_dl.device = t.device;
+        g_dl.label = t.label.empty() ? "Display" : t.label;
+    }
+    llog(std::string("display lock: locked to ") + t.label + " (" + t.device + ") rect=" +
+         std::to_string(r.left) + "," + std::to_string(r.top) + "-" + std::to_string(r.right) + "," + std::to_string(r.bottom) +
+         " by " + why + " hotkey=" + g_dlHotkeyLabel);
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+    return true;
+}
+
+static void releaseDisplayLock(const char* why) {
+    bool was = false;
+    std::string label;
+    {
+        std::lock_guard<std::mutex> lk(g_dlMu);
+        was = g_dl.active;
+        label = g_dl.label;
+        g_dl.active = false;
+        g_dl.kind = 0;
+        g_dl.rect = RECT{};
+        g_dl.device.clear();
+        g_dl.label.clear();
+        ClipCursor(nullptr);
+    }
+    if (was) {
+        llog(std::string("display lock: released from ") + label + " by " + why);
+        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
+}
+
+static void handleDisplayLockHotkey() {
+    if (displayLockActive()) {
+        releaseDisplayLock("hotkey");
+        return;
+    }
+    POINT pt{};
+    if (!GetCursorPos(&pt)) {
+        llog("display lock: hotkey failed to read cursor position");
+        return;
+    }
+    DisplayTarget t;
+    if (!resolveDisplayAtPoint(pt, t)) {
+        llog("display lock: hotkey found no display under cursor");
+        return;
+    }
+    std::string err;
+    if (!applyDisplayLock(t, false, "hotkey", err)) llog("display lock: " + err);
+}
+
+static bool lockTabletFromDeck(std::string& msg) {
+    bool active = false;
+    int kind = 0;
+    std::string label;
+    {
+        std::lock_guard<std::mutex> lk(g_dlMu);
+        active = g_dl.active;
+        kind = g_dl.kind;
+        label = g_dl.label;
+    }
+    if (active) {
+        msg = "display locked to " + label + " (" + g_dlHotkeyLabel + " to unlock)";
+        return false;
+    }
+    DisplayTarget t;
+    if (!resolveTabletDisplay(t)) {
+        msg = "no tablet display found";
+        return false;
+    }
+    std::string err;
+    if (!applyDisplayLock(t, true, "tablet Display Lock", err)) {
+        msg = err;
+        return false;
+    }
+    msg = "display locked to Tablet (" + g_dlHotkeyLabel + " to unlock)";
+    return true;
+}
+
+static void displayLockHandleDisplayChange() {
+    bool active = false;
+    std::string dev;
+    int kind = 0;
+    std::string label;
+    {
+        std::lock_guard<std::mutex> lk(g_dlMu);
+        active = g_dl.active;
+        dev = g_dl.device;
+        kind = g_dl.kind;
+        label = g_dl.label;
+    }
+    if (!active) return;
+    DisplayTarget t;
+    bool found = false;
+    auto list = enumerateDisplaysForLock();
+    for (auto& d : list) {
+        if (!dev.empty() && _stricmp(d.device.c_str(), dev.c_str()) == 0) {
+            t = d;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (kind == 2) {
+            if (resolveTabletDisplay(t)) found = true;
+        } else if (kind == 1) {
+            if (resolveLaptopDisplay(t)) found = true;
+        }
+    }
+    if (!found) {
+        releaseDisplayLock("display removed");
+        return;
+    }
+    t.kind = kind;
+    t.label = label;
+    {
+        std::lock_guard<std::mutex> lk(g_dlMu);
+        g_dl.rect = t.rect;
+        g_dl.device = t.device;
+    }
+    ClipCursor(&t.rect);
+    displayLockEnforce();
+    llog("display lock: rect refreshed after display change (" + std::to_string(t.rect.left) + "," + std::to_string(t.rect.top) + "-" +
+         std::to_string(t.rect.right) + "," + std::to_string(t.rect.bottom) + ")");
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 // ============================================================================ ADB
@@ -832,37 +1282,9 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
             ok = savePrimaryScreenshot(path, err);
             msg = ok ? ("saved " + path) : err;
         }
-    } else if (op == "cursor_lock") {
-        if (!noArgs()) msg = "cursor_lock blocked: invalid args";
-        else {
-            RECT r{};
-            bool have = false;
-            std::string dev;
-            { std::lock_guard<std::mutex> lk(g_dispMu); dev = g_vddDisplay; }
-            if (!dev.empty()) {
-                DEVMODEA dm{};
-                dm.dmSize = sizeof(dm);
-                if (EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
-                    r.left = dm.dmPosition.x; r.top = dm.dmPosition.y;
-                    r.right = r.left + (LONG)dm.dmPelsWidth; r.bottom = r.top + (LONG)dm.dmPelsHeight;
-                    have = r.right > r.left && r.bottom > r.top;
-                }
-            }
-            if (!have) {
-                RECT cr{g_geo.capL.load(), g_geo.capT.load(), g_geo.capR.load(), g_geo.capB.load()};
-                if (cr.right > cr.left && cr.bottom > cr.top) { r = cr; have = true; }
-            }
-            if (!have) { ok = false; msg = "no target display"; }
-            else if (!g_app.cursorLocked.load()) {
-                if (ClipCursor(&r)) { g_app.cursorLocked.store(true); ok = true; msg = "cursor locked to display"; }
-                else { ok = false; msg = "cursor lock failed"; }
-            } else {
-                ClipCursor(nullptr);
-                g_app.cursorLocked.store(false);
-                ok = true;
-                msg = "cursor unlocked";
-            }
-        }
+    } else if (op == "display_lock") {
+        if (!noArgs()) msg = "display_lock blocked: invalid args";
+        else ok = lockTabletFromDeck(msg);
     } else if (op == "move_window") {
         if (!noArgs()) msg = "move_window blocked: invalid args";
         else {
@@ -1707,6 +2129,7 @@ static void cursorSenderThread() {
     // pointer motion at ~60 Hz and felt jittery). Only changed coordinates are transmitted.
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     while (g_app.running.load()) {
+        displayLockEnforce();
         if (g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET) {
             POINT pt;
             if (GetCursorPos(&pt)) {
@@ -1760,8 +2183,6 @@ static void streamWorkerThread() {
         setStatus("DXGI Desktop Duplication init failed", "Check GPU driver / display state");
         g_app.streaming.store(false);
         resetStreamStats();
-        ClipCursor(nullptr);
-        g_app.cursorLocked.store(false);
         releaseInjectedTouch();
         g_app.workerRunning.store(false);
         PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
@@ -1788,8 +2209,6 @@ static void streamWorkerThread() {
         setStatus("NVENC init failed", enc.err);
         g_app.streaming.store(false);
         resetStreamStats();
-        ClipCursor(nullptr);
-        g_app.cursorLocked.store(false);
         releaseInjectedTouch();
         g_app.workerRunning.store(false);
         PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
@@ -2229,8 +2648,6 @@ static void streamWorkerThread() {
     g_app.streaming.store(false);
     resetStreamStats();
     g_app.workerRunning.store(false);
-    ClipCursor(nullptr);
-    g_app.cursorLocked.store(false);
     releaseInjectedTouch();
     PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
 }
@@ -2436,8 +2853,6 @@ static void stopStreaming(bool closeSockets) {
         if (vs != INVALID_SOCKET) closesocket(vs);
     }
     g_app.streaming.store(false);
-    ClipCursor(nullptr);
-    g_app.cursorLocked.store(false);
     releaseInjectedTouch();
     g_app.islandExpanded.store(false);
     for (int i = 0; i < 4; i++) g_app.islandRect[i].store(0);
@@ -2463,8 +2878,6 @@ static void disconnectAll() {
     g_app.streaming.store(false);
     g_app.mode.store(0);
     g_wantStreaming.store(false);
-    ClipCursor(nullptr);
-    g_app.cursorLocked.store(false);
     releaseInjectedTouch();
     g_app.islandExpanded.store(false);
     for (int i = 0; i < 4; i++) g_app.islandRect[i].store(0);
@@ -2610,8 +3023,6 @@ static void reconcileStream() {
             { SOCKET s = g_videoSock.exchange(INVALID_SOCKET); if (s != INVALID_SOCKET) closesocket(s); }
             g_app.streaming.store(false);
             resetStreamStats();
-            ClipCursor(nullptr);
-            g_app.cursorLocked.store(false);
             releaseInjectedTouch();
             updateIslandHookOnUi();
         }
@@ -2714,6 +3125,16 @@ static void uiBuildButtons(float w) {
         swprintf(lbl, 8, L"%d", rates[i]);
         g_buttons.push_back({40 + i, D2D1::RectF(optX0 + i * 92.0f, 588, optX0 + i * 92.0f + 88, 628), lbl, active ? 2 : 0, true});
     }
+    // Display lock: pick laptop or tablet; unlock only via the global hotkey.
+    bool dlActive = displayLockActive();
+    int dlKind = displayLockKind();
+    bool hotkeyOk = g_dlHotkeyOk.load();
+    const float dlBtnW = 124.0f, dlGap = 8.0f;
+    const float dlX0 = w - 40 - 26 - (dlBtnW * 2 + dlGap);
+    g_buttons.push_back({80, D2D1::RectF(dlX0, 738, dlX0 + dlBtnW, 778), L"LAPTOP",
+                         dlKind == 1 ? 2 : ((dlActive || !hotkeyOk) ? 3 : 0), !dlActive && hotkeyOk});
+    g_buttons.push_back({81, D2D1::RectF(dlX0 + dlBtnW + dlGap, 738, dlX0 + dlBtnW * 2 + dlGap, 778), L"TABLET",
+                         dlKind == 2 ? 2 : ((dlActive || !hotkeyOk) ? 3 : 0), !dlActive && hotkeyOk});
 }
 
 static void uiRender() {
@@ -3068,10 +3489,41 @@ static void uiRender() {
         drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bBlack.Get() : (hot ? bText.Get() : bDim.Get()));
     }
 
+    // ---------------------------------------------------------------- Display Lock row
+    {
+        D2D1_RECT_F dl = D2D1::RectF(m, 724, w - m, 792);
+        panel(dl, 20);
+        drawText(L"DISPLAY LOCK", D2D1::RectF(m + 28, 736, m + 220, 780), g_fmtMonoMed.Get(), bDim.Get());
+        float dlW = measureW(L"DISPLAY LOCK", g_fmtMonoMed.Get());
+        bool dlActive = displayLockActive();
+        int dlKind = displayLockKind();
+        std::wstring keyW = widenStr(g_dlHotkeyLabel);
+        std::wstring desc;
+        if (!g_dlHotkeyOk.load()) desc = L"HOTKEY UNAVAILABLE";
+        else if (!dlActive) desc = keyW + L" TOGGLE / LOCK CURRENT DISPLAY";
+        else {
+            std::wstring target = dlKind == 1 ? L"LAPTOP" : (dlKind == 2 ? L"TABLET" : L"DISPLAY");
+            desc = L"LOCKED: " + target + L" - " + keyW + L" TO UNLOCK";
+        }
+        drawText(desc, D2D1::RectF(m + 28 + dlW + 18, 736, w - 40 - 26 - 264, 780), g_fmtMono.Get(), dlActive ? bAccent.Get() : bFaint.Get());
+        for (auto& b : g_buttons) {
+            if (b.id < 80 || b.id > 81) continue;
+            bool active = b.style == 2;
+            bool hot = g_hotButton == b.id;
+            if (active) {
+                fillRR(b.rect, 20, bText.Get());
+            } else if (hot) {
+                fillRR(b.rect, 20, bCoreHover.Get());
+                strokeRR(b.rect, 20, bLine.Get(), 1.0f);
+            }
+            drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bBlack.Get() : (b.enabled ? (hot ? bText.Get() : bDim.Get()) : bFaint.Get()));
+        }
+    }
+
     // ---------------------------------------------------------------- footer hint
     drawText(L"TAP THE TABLET HUD OR ISLAND > BENCH TO SHOW THIS BOARD OVER THE LIVE STREAM",
-             D2D1::RectF(m, 728, w - 290, 754), g_fmtHint.Get(), bFaint.Get());
-    drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 728, w - m, 754), g_fmtHintR.Get(), bFaint.Get());
+             D2D1::RectF(m, 804, w - 290, 830), g_fmtHint.Get(), bFaint.Get());
+    drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 804, w - m, 830), g_fmtHintR.Get(), bFaint.Get());
 
     HRESULT hr = g_rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -3134,6 +3586,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return TRUE;
             }
             break;
+        case WM_HOTKEY:
+            if (wp == kDisplayLockHotkeyId) {
+                handleDisplayLockHotkey();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_DISPLAYCHANGE:
+            displayLockHandleDisplayChange();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_LBUTTONDOWN: {
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             for (auto& b : g_buttons) {
@@ -3175,6 +3637,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_app.syncMode.store(sm);
                         saveSyncMode(sm);
                         applyPowerSync("manual mode " + std::to_string(sm), false);
+                    } else if (id == 80 || id == 81) {
+                        if (!displayLockActive()) {
+                            DisplayTarget t;
+                            std::string err;
+                            bool resolved = (id == 80) ? resolveLaptopDisplay(t) : resolveTabletDisplay(t);
+                            bool locked = resolved && applyDisplayLock(t, id == 81, "host UI", err);
+                            if (!locked) llog("display lock: host UI lock failed " + (resolved ? err : std::string("display not found")));
+                        }
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                     break;
@@ -3232,9 +3702,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_app.streaming.store(false);
                     resetStreamStats();
                 }
-                // always release global input state, even if no worker was running (e.g. Deck cursor lock after a host-UI mode switch)
-                ClipCursor(nullptr);
-                g_app.cursorLocked.store(false);
                 releaseInjectedTouch();
                 g_wantStreaming.store(false);
                 g_app.islandExpanded.store(false);
@@ -3270,6 +3737,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             g_app.running.store(false);
             disconnectAll();
+            UnregisterHotKey(hwnd, kDisplayLockHotkeyId);
+            releaseDisplayLock("host exit");
             KillTimer(hwnd, 1);
             PostQuitMessage(0);
             return 0;
@@ -3312,7 +3781,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"LimitlessWindow";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassExW(&wc);
-    RECT wr = {0, 0, 940, 760};
+    RECT wr = {0, 0, 940, 840};
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     g_hwnd = CreateWindowExW(0, L"LimitlessWindow", L"Limitless", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                              CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, inst, nullptr);
@@ -3329,6 +3798,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_acNotify = RegisterPowerSettingNotification(g_hwnd, &kGuidAcdcPowerSource, DEVICE_NOTIFY_WINDOW_HANDLE);
     detectVddDisplay();
     applyPowerSync("startup", true);
+    registerDisplayLockHotkey(g_hwnd);
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     SetTimer(g_hwnd, 1, 500, nullptr);
@@ -3342,6 +3812,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         DispatchMessageW(&m);
     }
     g_app.running.store(false);
+    releaseDisplayLock("app exit");
+    UnregisterHotKey(g_hwnd, kDisplayLockHotkeyId);
     timeEndPeriod(1);
     WSACleanup();
     if (singleInst) CloseHandle(singleInst);

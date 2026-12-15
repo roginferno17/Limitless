@@ -10,7 +10,7 @@
 │  capture (DXGI Desktop Duplication / WGC) → D3D11 texture        │                                   │
 │  encode (IVideoEncoder: NVENC | QSV) ── frame headers + Annex-B  │                                   │
 │  transport (framing, bounded queues, credits, clock sync) ───────┤                                   │
-│  input (touch/pen injection, cursor lock, Island intercept, pointer bridge)                         │
+│  input (touch/pen injection, display lock, Island intercept, pointer bridge)                         │
 │  telemetry (PresentMon ETW, NVML/NVAPI, PDH, ASUS WMI, battery, ping)                               │
 │  control (Control Deck RPC executor + macro engine)                                                 │
 └──────────────────────────────────────────────────────────────────┼──────────────────────────────────┘
@@ -107,9 +107,14 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   UI still require touch (full pointer bridge remains future work).
 - Touch/pen: Android `MotionEvent` → `InputEvent` (normalized 0..65535) → host `InjectSyntheticPointerInput`
   (touch + pen with pressure/tilt) for touch-aware apps; falls back to `SendInput` mouse for legacy.
-- Smart Cursor Lock: `ClipCursor` to display rect or window client rect; auto-lock via foreground window/process
-  matching (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`); Alt+Tab/focus loss unlocks; emergency `RegisterHotKey`;
-  release on USB loss/app exit/crash (watchdog).
+- Display Lock: keeps the cursor on one full display (Laptop/primary, Tablet/VDD, or whichever monitor is under the
+  cursor) via `ClipCursor(monitorRect)`, re-asserted every 4 ms by the cursor-sender watchdog (clamps `SetCursorPos` and
+  restores the clip if Windows/another app releases or narrows it). Unlock only via the global `RegisterHotKey` combo
+  (default `Ctrl+Alt+L`, configurable as `HKCU\Software\Limitless\displayLockKey`, e.g. `Ctrl+Alt+Shift+F9`); hotkey
+  toggles lock-current-display / unlock. Host UI has a DISPLAY LOCK row (`LAPTOP`/`TABLET` buttons, disabled while
+  locked); tablet Deck/Hybrid/Island `DISPLAY LOCK` uses the `display_lock` RPC to lock to the tablet (refuses while
+  already locked and reports the unlock hotkey). Lock persists across stream stop/mode change/disconnect/tablet app loss;
+  released on unlock hotkey, host exit, or if the locked display disappears (`WM_DISPLAYCHANGE`).
 - Island: Android overlay view, AGSL `RuntimeShader` pill; state `HIDDEN→ARMED(hover 250 ms)→EXPANDED→COLLAPSING`.
   Host knows activation zone + interactive rect (device reports after expand); while expanded host installs
   `WH_MOUSE_LL` swallowing clicks in rect and forwarding as Island pointer events; never steals focus; unhooks on
@@ -129,7 +134,7 @@ thermal zones, stream decode/present stats. All rendered natively on Android; un
 
 - RPC over control channel: `{id, op, args}` → `{id, ok, error}`; whitelist ops only.
 - Ops: launch app, open URL/folder, master/app volume (Core Audio COM), mic mute, audio output switch,
-  media keys, screenshot (WIC PNG), recording via OBS WebSocket (optional), Task Manager, cursor lock,
+  media keys, screenshot (WIC PNG), recording via OBS WebSocket (optional), Task Manager, display lock,
   move window to display, display mode switch, brightness (WMI, laptop panel), power profile (powercfg),
   ASUS profile, sleep/restart/shutdown (confirmed), hotkey combo (SendInput).
 - Macros: ordered steps + optional delay, cancel token, per-step error report. Destructive ops require confirm.

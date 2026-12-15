@@ -66,7 +66,7 @@ class DashboardView(context: Context) : View(context) {
         DeckItem("Mute", "MASTER", "mute_toggle", "{}", Icons.MUTE)
     )
     private val systemItems = listOf(
-        DeckItem("Cursor Lock", "CLIP CURSOR TO TABLET", "cursor_lock", "{}", Icons.CURSOR_LOCK),
+        DeckItem("Display Lock", "LOCK CURSOR TO TABLET", "display_lock", "{}", Icons.CURSOR_LOCK),
         DeckItem("Move Window", "ACTIVE WINDOW TO PRIMARY", "move_window", "{}", Icons.MOVE_WINDOW),
         DeckItem("High Performance", "POWERCFG HIGH", "power_profile", "{\"profile\":\"high\"}", Icons.GAUGE),
         DeckItem("Power Saver", "POWERCFG SAVER", "power_profile", "{\"profile\":\"saver\"}", Icons.LEAF),
@@ -77,7 +77,7 @@ class DashboardView(context: Context) : View(context) {
         DeckItem("Screenshot", "SAVE PNG TO PICTURES", "screenshot", "{}", Icons.SHOT),
         DeckItem("Task Manager", "ACTIVE PROCESSES", "task_manager", "{}", Icons.TASK),
         DeckItem("Explorer", "OPEN HOME FOLDER", "open_folder", "{\"path\":\"%USERPROFILE%\"}", Icons.FOLDER),
-        DeckItem("Cursor Lock", "CLIP CURSOR TO TABLET", "cursor_lock", "{}", Icons.CURSOR_LOCK)
+        DeckItem("Display Lock", "LOCK CURSOR TO TABLET", "display_lock", "{}", Icons.CURSOR_LOCK)
     )
     private val hybridList = listOf(
         DeckItem("Volume -", "AUDIO", "volume", "{\"delta\":-2}", Icons.VOL_DOWN),

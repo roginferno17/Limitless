@@ -382,3 +382,31 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - **Force-stop -> single Launch**: reconnects, sent 115-120 fps, devFps 122, E2E 33 ms, 0 drops, no crashes.
 - **Power Sync 60 FPS**: host sent 60.0 fps, tablet devFps 58.7-59.3, E2E 27-31 ms, skip 0, drops 0; host log: tablet `host refresh request 60Hz (panel mode=2 60.000004Hz)`. Note: during this check SurfaceFlinger `mActiveSfDisplayMode` stayed at 120 Hz (MIUI display policy), so the panel still swapped 120 with duplicated 60 fps content; 120 FPS restore verified E2E 25-30 ms, SF 120.0 fps max 8.55 ms. (Panel refresh reduction behavior unchanged from prior build; follow up if battery saving matters.)
 - Tablet battery 100% charging, temperature ~29.5 C; host responding; tablet errors: only one benign decoder-stall warning during background pause (stream closed immediately after).
+
+
+## 2026-12-15 - Session 15 (Display Lock replaces Cursor Lock: per-display confinement + unlock hotkey)
+
+### Bug / request
+- Old `cursor_lock` was a VDD-only ClipCursor toggle: it only targeted the tablet rectangle, auto-released on stream stop / mode change / tablet disconnect, and had no keyboard unlock path. The user wanted a Display Lock that keeps the cursor on whichever screen is locked (laptop or tablet) until a configurable keybind/combo is pressed.
+
+### Fix
+- **Host (`windows/src/app/limitless.cpp`)**:
+  - New Display Lock module: resolves monitors via `EnumDisplayMonitors`/`GetMonitorInfoW` (primary = Laptop, VDD device = Tablet via `detectVddDisplay`/`EnumDisplaySettingsA`, other monitors = Display). Lock applies `ClipCursor` to the full monitor rect; a 4 ms watchdog in `cursorSenderThread` (mutex-serialized with release) re-asserts the clip and clamps `SetCursorPos` if Windows or another app resets/modifies the clip.
+  - Global unlock hotkey via `RegisterHotKey(hwnd, ...)`: default **Ctrl+Alt+L**, combo configurable in `HKCU\Software\Limitless\displayLockKey` (REG_SZ, tokens `Ctrl/Alt/Shift/Win + A-Z/0-9/F1-F24/Space/Tab/Enter/Esc/Home/End/PageUp/PageDown/Insert/Delete/Backspace/arrows`, at least one modifier unless F-key). If the configured combo is invalid or already taken, falls back to Ctrl+Alt+L / Ctrl+Alt+Shift+L / Ctrl+Alt+F10 and logs the registered combo. Hotkey toggles: unlocked -> lock cursor to the display currently containing it (laptop, tablet or any monitor); locked -> release clip.
+  - Host UI gained a **DISPLAY LOCK** row (window height 840): `LAPTOP` / `TABLET` buttons lock to that display (Tablet button also moves the cursor to the tablet center if outside); while locked both buttons are disabled and the row shows `LOCKED: <display> - <hotkey> TO UNLOCK`. Row/status updates via `InvalidateRect`.
+  - Lock persists across video stop, mode switches, tablet app disconnect, and stream failures; `ClipCursor(nullptr)` auto-releases were removed from stream worker, `disconnectAll`, `reconcileStream`, and control-loss handlers. Release only via unlock hotkey, host exit (`WM_DESTROY`/app exit unregister + ClipCursor(nullptr)), or if the locked display disappears (`WM_DISPLAYCHANGE` re-resolves device, updates rect, or releases if missing).
+  - Replaced Deck RPC `cursor_lock` with `display_lock` (`{}`): if unlocked, locks cursor to the Tablet/VDD display (moving cursor into it if needed); if already locked, leaves the lock untouched and returns `ok=0` with `"display locked to <display> (<hotkey> to unlock)"`. No RPC unlock path — only the hotkey.
+- **Android**:
+  - `DashboardView` Control Deck / Hybrid tiles renamed `Cursor Lock` -> `Display Lock` (subtitle `LOCK CURSOR TO TABLET`, op `display_lock`).
+  - `IslandView` quick action `CURSOR LOCK` -> `DISPLAY LOCK` (`display_lock`); `MainActivity.onIslandQuick` maps it to `sendDeck("Display Lock", "display_lock", "{}")`.
+
+### Verified on Windows + tablet
+- Hotkey registered: `display lock hotkey registered: Ctrl+Alt+L (configured)`.
+- **Laptop lock (hotkey with cursor at 500,500)**: ClipCursor `0,0-1920,1080`; attempt `SetCursorPos(2600,500)` -> cursor clamped `1919,500`; hotkey unlock -> clip `0,0-3840,1200`.
+- **Tablet lock (hotkey with cursor at 2600,500)**: clip `1920,0-3840,1200`; attempt `SetCursorPos(500,500)` -> clamped `1920,500`; external `ClipCursor(nullptr)` reset re-asserted to tablet rect within 100 ms by the watchdog; hotkey unlock restored full desktop clip.
+- **Host UI**: clicking LAPTOP locked `0,0-1920,1080`; clicking TABLET locked `1920,0-3840,1200` and moved cursor to tablet center `2880,600`; hotkey unlocked both; UI row rendered with `LAPTOP` / `TABLET` buttons and `Ctrl+Alt+L TOGGLE / LOCK CURRENT DISPLAY`.
+- **Tablet UI (Island quick action)**: `deck exec: display_lock args={}` -> `deck result: display_lock ok=1 display locked to Tablet (Ctrl+Alt+L to unlock)` while clip became `1920,0-3840,1200`; second click while locked returned `ok=0 display locked to Tablet (Ctrl+Alt+L to unlock)` with clip unchanged; hotkey unlocked.
+- **Persistence**: laptop lock survived host mode switch Secondary -> Six Eyes and a STOP STREAM / `disconnectAll`; unlock hotkey worked while disconnected; relaunch restored streaming (sent ~118-119 fps, E2E 35 ms, drops 0).
+- **Custom keybind**: `HKCU\Software\Limitless\displayLockKey = "Ctrl+Alt+Shift+F9"` -> registered `(configured)`, Ctrl+Alt+Shift+F9 locked/unlocked laptop correctly; value removed -> default `Ctrl+Alt+L (configured)` restored.
+- **Host exit**: closing Limitless window while locked released ClipCursor back to `0,0-3840,1200`.
+- Host UI screenshot verified (no missing glyphs), tablet mode switches with renamed tiles caused 0 crashes, streaming remained ~116-119 fps.
