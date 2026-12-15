@@ -863,3 +863,65 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
   margin `(2320,150)` while expanded was swallowed (probe 0 events) and panel remained open.
 - **Final state**: right-click dismissed, cursor moved out, Island hidden, probe closed, cursor at `900,500`, click
   `0,0-3840,1200` unlocked, host running, Secondary Display streaming ~120 fps / 0 drops, updated APK installed.
+
+## 2026-12-15 - Session 33 (Active-display-only Win+D: Show Desktop affects only the display under the cursor)
+
+### Request
+- Pressing Windows+D should only affect the active display, not minimize/restore windows on both displays at the same time.
+
+### Implementation (Windows host only; no Android/APK or protocol change)
+- **Key detection (no keyboard hook)**: dedicated `winDKeyThread` polls `GetAsyncKeyState` every 2 ms on a
+  high-resolution timer for plain Win+D (`VK_LWIN`/`VK_RWIN` + `D`, excluding Ctrl/Alt/Shift), increments an atomic
+  press sequence and signals `winDThread`. Keeping the watcher independent of the worker means a second Win+D press
+  during a settling sequence is never missed (`retrigger`); cheap polling matches the existing `[ + ]` chord approach.
+- **Pre-press window cache**: `windowPlacementThread` (35 ms existing poll) refreshes top-level candidate windows
+  (visible root windows with title or `WS_EX_APPWINDOW`, skipping desktop/taskbar/shell overlays/cloaked/tooltips) with
+  `IsIconic`, `WINDOWPLACEMENT` (`GetWindowPlacement`), monitor device + rect; previous cache retained. At Win+D trigger
+  the cache is frozen (`g_winDBusy`); if the latest poll caught a mass shell change (>=2 iconic transitions vs previous)
+  the previous snapshot is used so the pre-press state stays intact even if the shell reacted first.
+- **Active display**: monitor containing the cursor at the keypress (`resolveDisplayAtPoint`), matching the existing
+  screenshot/display-lock cursor-display convention. Cursor position, `ClipCursor`/Display Lock state are never modified.
+- **Worker (`winDThread` / `handleWinDShortcut`)**:
+  - Determines hide vs restore from per-display state (`WinDDisplayState{hidden, saved[]}` where each saved window keeps
+    its pre-press `WINDOWPLACEMENT`) plus live active-display visible window scan. If a new visible window appears on a
+    hidden display, the next press hides everything again (matching Windows); toggling a hidden display restores its
+    saved windows/placements and clears state. Other displays preserve their pre-press state.
+  - Windows shell still runs global Show Desktop (observed in two waves; maximized windows can reach minimized state
+    ~0.45-0.65 s after first wave). The worker watches window iconic state, immediately reverses every change on
+    non-active displays and enforces the desired state on the active display: restore uses saved `WINDOWPLACEMENT` via
+    synchronous `SetWindowPlacement` (flags 0; exact normal/maximized rect/state, no activation) after a
+    `SendMessageTimeoutW(WM_NULL, 30 ms)` responsiveness check, falling back to `WPF_ASYNCWINDOWPLACEMENT` only for a
+    hung app thread; minimize enforcement uses `ShowWindowAsync(SW_SHOWMINNOACTIVE)` (no activation). Fallback
+    `ShowWindowAsync(SW_SHOWNOACTIVATE)` if placement fails.
+  - Tight `SwitchToThread` loop for the first 100 ms catches shell waves quickly, then `Sleep(1)` until 600 ms of
+    stability after the last mismatch (max 2.5 s) to catch the delayed maximized-window wave; pending new Win+D presses
+    abort the loop (`retrigger=1`) and are processed immediately with frozen pre-sequence state. Logs summary
+    `win+d: cursor display <Label> (<device>) -> minimized/restored N window(s) ... nonActiveRestored/A/activeRestored/
+    minimized/corrections/settle=...ms`, with `retrigger=1` and honest
+    `WARNING nonActiveLeftMinimized=...` for UIPI-protected/elevated windows that could not be restored.
+  - Graceful host exit restores windows hidden by our Win+D state; normal host integrity, no UIPI bypass, no hooks or
+    synthetic input used for this feature.
+
+### Verified (live host + tablet streaming, test windows on Laptop and Tablet/VDD)
+- **Shell wave measurement (host paused)**: shell-only Win+D made 6 windows iconic by ~188 ms and a second group of 5
+  (maximized Chrome/Explorer windows) at ~633 ms -> worker must catch waves over ~0.7-1 s, implemented via 600 ms
+  stability window and async key watcher.
+- **Active display = Tablet/VDD (cursor 3000,600)**: single Win+D minimized only VddExp on DISPLAY9 (minimized count 1);
+  all 11 non-active Laptop windows restored (log `minimized 1 window(s) on that display only; nonActiveRestored=11 ...
+  settle=1014ms/1272ms`); Laptop test window remained visible. Second press restored VddExp, all windows minimized 0
+  (log `restored 1 ... nonActiveRestored=11 activeRestored=1 ... settle=1325ms/1448ms`); cursor stayed 3000,600 and clip
+  full `0,0-3840,1200`.
+- **Active display = Laptop (cursor 900,500) with VddExp maximized on DISPLAY9 (`1909,-11-3851,1139`, zoomed)**: Win+D
+  minimized the 12 Laptop windows; VddExp stayed visible and maximized at the exact same rect (log `minimized 12 ...
+  nonActiveRestored=1 ... settle=1881ms`). Second press restored all 12 Laptop windows (LapExp back to
+  `100,100-520,420`), minimized count 0, VddExp still maximized exact rect (log `restored 12 ... activeRestored=2 ...
+  settle=671ms`).
+- **Display Lock active**: with `Ctrl+[` Laptop lock (`clip=0,0-1920,1080`, cursor `900,500`), Win+D hide/restore
+  affected only Laptop; VddExp untouched; clip/cursor stayed exactly unchanged; `Ctrl+[` unlocked to full desktop.
+- **Rapid repeat**: two Win+D presses 80 ms apart on Tablet and Laptop were both caught (`retrigger=1` on first log,
+  second restored); final state both displays visible, minimized count 0, VddExp remained maximized exact rect. A
+  separate watcher thread prevents a blocking `SetWindowPlacement` call from missing the second press.
+- **Geometry/integrity**: saved `WINDOWPLACEMENT` restore avoids the -32000/offscreen corruption seen with repeated
+  `ShowWindowAsync(SW_SHOWNOACTIVATE)`; final check found zero offscreen/iconic windows; test probe process closed;
+  cursor back at 900,500 visible, clip `0,0-3840,1200` unlocked; host running latest build, Secondary Display streaming
+  ~120 fps / 0 drops. Elevated windows on a non-active display remain subject to normal Windows UIPI (logged warning).

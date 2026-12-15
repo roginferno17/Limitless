@@ -29,6 +29,12 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    Per-display app placement uses only documented Win32 polling/window-placement APIs (`GetAsyncKeyState`,
    `EnumWindows`, `GetWindowRect`, `SetWindowPos`/`SetWindowPlacement`) at the host's own integrity; it adds no
    hooks or injection and cannot move elevated windows (Windows UIPI) — those stay OS-placed and the failure is logged.
+   Active-display-only Win+D likewise uses only documented polling/window APIs: a dedicated 2 ms `GetAsyncKeyState`
+   watcher (no keyboard hook; plain Win+D only) and top-level enumeration/placement via `EnumWindows`,
+   `GetWindowPlacement`/`SetWindowPlacement` and `ShowWindowAsync` at normal host integrity. It only reverts shell
+   Show Desktop changes on displays other than the cursor display and restores saved hidden windows on repeated press or
+   graceful host exit; it never injects input or bypasses UIPI (elevated windows protected from restore remain minimized
+   and are logged as `WARNING nonActiveLeftMinimized=...`).
    Tablet audio (`audio_to_tablet`) uses documented WASAPI loopback on the current default render endpoint; while
    active the host mutes that endpoint and restores its original mute state on toggle-off, connection loss, exit, and
    on next startup after a crash (`audioMuteBackup`). No audio is recorded or persisted.
@@ -54,7 +60,8 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
 8. **Approvals**: installing the VDD driver, APK, optional telemetry helper/OBS integration are user-approved
    (see AGENTS.md). Any additional permanent change requires fresh approval.
 9. **Failsafes**: Camera override restores laptop camera PnP state on toggle-off/disconnect/control-loss/host exit and on startup after a forced kill (`cameraDisabledBackup`). Display Lock clip is released on unlock hotkey, host app exit, or if the locked display is removed
-   (persists across stream/mode/disconnect by design); mouse hooks are released on island collapse/disconnect/host exit
+   (persists across stream/mode/disconnect by design); windows hidden by the Win+D per-display state are restored on
+   graceful host exit; mouse hooks are released on island collapse/disconnect/host exit
    (the Island works in every mode, including native modes with the video stream stopped);
    injected buttons/contacts are released when capture ends, a held button is detected, or Display Lock target changes/releases.
 10. **Least privilege**: normal operation without admin. Admin/UAC is requested only for the one-time VDD

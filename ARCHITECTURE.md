@@ -181,6 +181,21 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `DISPLAY LOCK` uses the `display_lock` RPC to lock to the tablet (refuses while already locked and reports the unlock
   hotkey). Lock persists across stream stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host
   exit, or if the locked display disappears (`WM_DISPLAYCHANGE`).
+- Win+D (Show Desktop) is scoped to the **active display** — the monitor containing the cursor at the keypress. Windows
+  itself still executes its global Show Desktop (often in two waves; maximized windows can reach minimized state
+  ~0.45-0.65 s after the first wave), so a dedicated 2 ms `GetAsyncKeyState` key watcher (plain Win+D only; Ctrl/Alt/Shift
+  excluded; **no keyboard hook**) queues every press, and a worker freezes the 35 ms top-level window/placement/monitor
+  cache at press time and reverses every shell state change on non-active displays using their saved `WINDOWPLACEMENT`
+  (`SetWindowPlacement` with `WPF_ASYNCWINDOWPLACEMENT` only as a hung-app fallback after a `SendMessageTimeout`
+  responsiveness check; `ShowWindowAsync(SW_SHOWMINNOACTIVE)` to enforce a minimized state without activation). Normal
+  or maximized geometry, monitor and bounds are restored exactly; the cursor/ClipCursor/Display Lock are never touched.
+  A display toggle stores its hidden windows/placements per monitor; restoring puts them back and clears the state. If a
+  new visible window appears on a hidden display, the next plain Win+D hides everything again (matching Windows
+  behaviour). Because the key watcher is independent of the settling worker, rapid repeated presses (`retrigger`) are
+  never missed. Non-active displays are reverted within the same polling cycle while the shell waves settle (low-CPU
+  Sleep(1) loop for 0.6-2.5 s). Elevated windows on a non-active display may be protected from restore by Windows UIPI
+  (normal host integrity) and are reported as `WARNING nonActiveLeftMinimized=...`; graceful host exit restores any
+  windows hidden by our Win+D state.
 - Island: Android overlay view, AGSL `RuntimeShader` pill; state `HIDDEN→ARMED(hover 250 ms)→EXPANDED→COLLAPSING`.
   Available in every tablet mode (Android feeds host cursor coordinates to `IslandView` regardless of mode).
   Host knows activation zone + interactive rect (device reports after expand); while expanded host installs
