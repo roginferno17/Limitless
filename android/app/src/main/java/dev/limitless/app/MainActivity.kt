@@ -9,6 +9,8 @@ import android.graphics.Color
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.MotionEvent
@@ -47,6 +49,21 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var lastSavedBrightness = -1
     private val reqSeq = AtomicInteger(1000)
     private var pausedStream = false
+    // Cursor rendering: secondary Display uses the GL video renderer (lockstep 120 Hz, no extra
+    // HWUI layer updates); Deck and an expanded Island use the native CursorView overlay on top.
+    private var glCursorActive = false
+    private var islandShowing = false
+    private var lastCursorPx = 0f
+    private var lastCursorPy = 0f
+    private var lastCursorVis = false
+    private var lastCursorShape = 0
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val islandHideRunnable = Runnable {
+        if (!island.isOpen()) {
+            islandShowing = false
+            updateCursorLayers()
+        }
+    }
     // Active forwarded tablet touch contacts: pointerId -> latest stream-space [x, y] (insertion order).
     private val forwardedPointers = LinkedHashMap<Int, IntArray>()
     private var activityResumed = false
@@ -151,11 +168,26 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         surfaceView.visibility = if (secondary) View.VISIBLE else View.INVISIBLE
         dashboard.visibility = if (secondary) View.GONE else View.VISIBLE
         dashboard.invalidate()
-        // Pointer overlay is shown in every mode.
+        // Pointer overlay is shown in every mode; secondary Display renders it inside the GL video
+        // surface, while Deck / expanded Island use this native View above the other layers.
         cursorView.visibility = View.VISIBLE
-        cursorView.invalidate()
+        updateCursorLayers()
         if (secondary) applyRefresh(AppState.hostRefreshHz)
         updateGlRunning()
+    }
+
+    private fun updateCursorLayers() {
+        if (!::surfaceView.isInitialized || !::cursorView.isInitialized || !::island.isInitialized) return
+        val secondary = AppState.mode == Proto.MODE_SECONDARY
+        val useGl = secondary && !islandShowing && !island.isOpen()
+        glCursorActive = useGl
+        surfaceView.setGlCursorOverlayActive(useGl)
+        if (useGl) {
+            // Clear any stale native-overlay cursor once; the GL renderer draws it every vsync.
+            cursorView.updateCursor(0f, 0f, false, 0)
+        } else {
+            cursorView.updateCursor(lastCursorPx, lastCursorPy, lastCursorVis, lastCursorShape)
+        }
     }
 
     /** Continuous GL rendering only runs while the activity is resumed and in Secondary Display. */
@@ -353,7 +385,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val vp = streamViewport(vw, vh)
         val vx = vp[0] + x * vp[2] / sw
         val vy = vp[1] + y * vp[3] / sh
-        cursorView.updateCursor(vx, vy, visible, shape)
+        lastCursorPx = vx; lastCursorPy = vy; lastCursorVis = visible; lastCursorShape = shape
+        surfaceView.updateGlCursor(vx, vy, visible, shape)
+        if (!glCursorActive) cursorView.updateCursor(vx, vy, visible, shape)
         // Island hover/pointer handling works in every mode (Secondary Display, Performance, Deck).
         island.onHostCursor(vx, vy, visible)
     }
@@ -538,6 +572,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     override fun onIslandExpanded(rectInView: RectF) {
+        islandShowing = true
+        uiHandler.removeCallbacks(islandHideRunnable)
+        updateCursorLayers()
         sendIslandRect(rectInView)
     }
 
@@ -547,6 +584,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onIslandCollapsed() {
         control?.sendIslandState(0, 0, 0, 0, 0)
+        uiHandler.removeCallbacks(islandHideRunnable)
+        uiHandler.postDelayed(islandHideRunnable, 320L)
     }
 
     // ------------------------------------------------------------ DashboardView.Listener

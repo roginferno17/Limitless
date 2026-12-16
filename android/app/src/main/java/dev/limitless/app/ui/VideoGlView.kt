@@ -1,10 +1,13 @@
 package dev.limitless.app.ui
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
 import android.view.Surface
 import dev.limitless.app.core.AppState
 import java.nio.ByteBuffer
@@ -25,6 +28,27 @@ import kotlin.math.roundToInt
  */
 class VideoGlView(context: Context) : GLSurfaceView(context) {
     private val renderer = VideoRenderer()
+
+    // Cursor overlay state for the GL renderer (drawn in the video surface itself so it is lockstep
+    // with the 120 Hz video frame instead of updating a separate HWUI window layer).
+    @Volatile private var glCursorOverlayActive = false
+    @Volatile private var glCursorX = -100f
+    @Volatile private var glCursorY = -100f
+    @Volatile private var glCursorVisible = false
+    @Volatile private var glCursorShape = 0
+
+    /** Enabled only while the video surface is the visible top layer (Display mode, Island closed). */
+    fun setGlCursorOverlayActive(active: Boolean) {
+        glCursorOverlayActive = active
+    }
+
+    /** Latest host-forwarded cursor in view pixels; read by the GL thread on every vsync. */
+    fun updateGlCursor(x: Float, y: Float, visible: Boolean, shape: Int) {
+        glCursorX = x
+        glCursorY = y
+        glCursorVisible = visible
+        glCursorShape = shape
+    }
 
     init {
         setEGLConfigChooser(false) // RGB888, no depth/stencil buffer needed for the fullscreen video quad
@@ -64,7 +88,27 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         private var transformDirty = true
         private var transformUpload = true
         private var frameReleasedPrev = false
-
+        private val cursorGlyph = CursorGlyph()
+        private var cursorProgram = 0
+        private var cursorPos = 0
+        private var cursorTexCoord = 0
+        private var cursorRectLoc = 0
+        private var cursorSampler = 0
+        private var cursorTexture = 0
+        private var cursorTextureShape = -1
+        private var cursorTextureU = -1f
+        private val cursorQuad: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(floatArrayOf(
+                    0f, 0f, 0f, 0f,
+                    1f, 0f, 1f, 0f,
+                    0f, 1f, 0f, 1f,
+                    1f, 1f, 1f, 1f
+                ))
+                position(0)
+            }
         /** Fit the stream inside the panel preserving aspect ratio (letterbox 16:9 1080p on the 16:10
          *  tablet; 16:10 streams fill the panel exactly as before). */
         private fun updateViewport() {
@@ -127,14 +171,9 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             viewportDirty = false
         }
 
-        /** One-time GL state: program bound, texture unit bound, static vertex pointers enabled.
-         *  Subsequent frames only need updateTexImage + (rare) matrix upload + draw. */
-        private fun setupGlState() {
-            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        /** Restores the video program/attributes after a cursor overlay pass. */
+        private fun restoreVideoGlState() {
             GLES20.glDisable(GLES20.GL_BLEND)
-            GLES20.glDisable(GLES20.GL_CULL_FACE)
-            GLES20.glDisable(GLES20.GL_DITHER)
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glUseProgram(program)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
@@ -145,9 +184,112 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             quad.position(2)
             GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, 16, quad)
             GLES20.glEnableVertexAttribArray(aTexCoord)
+        }
+
+        /** One-time GL state: program bound, texture unit bound, static vertex pointers enabled.
+         *  Subsequent frames only need updateTexImage + (rare) matrix upload + draw. */
+        private fun setupGlState() {
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
+            GLES20.glDisable(GLES20.GL_DITHER)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            restoreVideoGlState()
             transformDirty = true
             transformUpload = true
             viewportDirty = true
+        }
+
+        private fun ensureCursorTexture(shape: Int, u: Float) {
+            if (cursorTexture != 0 && shape == cursorTextureShape && u == cursorTextureU) return
+            if (cursorTexture == 0) {
+                val ids = IntArray(1)
+                GLES20.glGenTextures(1, ids, 0)
+                cursorTexture = ids[0]
+            }
+            val bmp = Bitmap.createBitmap(CURSOR_BMP_W, CURSOR_BMP_H, Bitmap.Config.ARGB_8888)
+            val cv = Canvas(bmp)
+            cv.translate(CURSOR_HOT_X, CURSOR_HOT_Y)
+            cursorGlyph.draw(cv, shape, 1.55f * u * CURSOR_SS)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cursorTexture)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
+            bmp.recycle()
+            cursorTextureShape = shape
+            cursorTextureU = u
+        }
+
+        /** Draws the cursor into the same EGL buffer as the video frame, lockstep with the 120 Hz vsync. */
+        private fun drawCursorOverlay() {
+            if (!glCursorOverlayActive || !glCursorVisible || viewW <= 0 || viewH <= 0) return
+            val shape = glCursorShape
+            val cx = glCursorX
+            val cy = glCursorY
+            val u = viewW / 2560f
+            ensureCursorTexture(shape, u)
+            GLES20.glViewport(0, 0, viewW, viewH)
+            GLES20.glEnable(GLES20.GL_BLEND)
+            GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            GLES20.glUseProgram(cursorProgram)
+            cursorQuad.position(0)
+            GLES20.glVertexAttribPointer(cursorPos, 2, GLES20.GL_FLOAT, false, 16, cursorQuad)
+            GLES20.glEnableVertexAttribArray(cursorPos)
+            cursorQuad.position(2)
+            GLES20.glVertexAttribPointer(cursorTexCoord, 2, GLES20.GL_FLOAT, false, 16, cursorQuad)
+            GLES20.glEnableVertexAttribArray(cursorTexCoord)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cursorTexture)
+            GLES20.glUniform1i(cursorSampler, 1)
+            val wPx = CURSOR_BMP_W / CURSOR_SS
+            val hPx = CURSOR_BMP_H / CURSOR_SS
+            val hotPx = CURSOR_HOT_X / CURSOR_SS
+            val hotPy = CURSOR_HOT_Y / CURSOR_SS
+            val leftNdc = (cx - hotPx) * 2f / viewW - 1f
+            val topNdc = 1f - (cy - hotPy) * 2f / viewH
+            val widthNdc = wPx * 2f / viewW
+            val heightNdc = hPx * 2f / viewH
+            GLES20.glUniform4f(cursorRectLoc, leftNdc, topNdc, widthNdc, heightNdc)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(cursorPos)
+            GLES20.glDisableVertexAttribArray(cursorTexCoord)
+            restoreVideoGlState()
+        }
+
+        private fun buildCursorProgram(): Int {
+            val vs = compileShader(GLES20.GL_VERTEX_SHADER, """
+                attribute vec2 aPos;
+                attribute vec2 aTex;
+                uniform vec4 uRect;
+                varying vec2 vTex;
+                void main() {
+                    gl_Position = vec4(uRect.x + aPos.x * uRect.z, uRect.y - aPos.y * uRect.w, 0.0, 1.0);
+                    vTex = aTex;
+                }
+            """.trimIndent())
+            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, """
+                precision mediump float;
+                varying vec2 vTex;
+                uniform sampler2D uTex;
+                void main() {
+                    gl_FragColor = texture2D(uTex, vTex);
+                }
+            """.trimIndent())
+            val p = GLES20.glCreateProgram()
+            GLES20.glAttachShader(p, vs)
+            GLES20.glAttachShader(p, fs)
+            GLES20.glLinkProgram(p)
+            val status = IntArray(1)
+            GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, status, 0)
+            if (status[0] != GLES20.GL_TRUE) {
+                throw RuntimeException("cursor GL program link failed: " + GLES20.glGetProgramInfoLog(p))
+            }
+            GLES20.glDeleteShader(vs)
+            GLES20.glDeleteShader(fs)
+            return p
         }
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -167,6 +309,14 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             aTexCoord = GLES20.glGetAttribLocation(program, "aTexCoord")
             uSTMatrix = GLES20.glGetUniformLocation(program, "uSTMatrix")
             uTexture = GLES20.glGetUniformLocation(program, "sTexture")
+            cursorProgram = buildCursorProgram()
+            cursorPos = GLES20.glGetAttribLocation(cursorProgram, "aPos")
+            cursorTexCoord = GLES20.glGetAttribLocation(cursorProgram, "aTex")
+            cursorRectLoc = GLES20.glGetUniformLocation(cursorProgram, "uRect")
+            cursorSampler = GLES20.glGetUniformLocation(cursorProgram, "uTex")
+            cursorTexture = 0
+            cursorTextureShape = -1
+            cursorTextureU = -1f
             setupGlState()
             AppState.surface = outputSurface
         }
@@ -192,40 +342,44 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                 transformDirty = true
                 updateViewport()
             }
-            // If the decoder released a frame at the previous vsync, consume + draw it now. If no
-            // frame was available then (host fps below panel refresh, e.g. 60 Hz modes or a static/
-            // slow scene), skip updateTexImage + draw + buffer swap entirely and still release the
-            // next decoded buffer for the following vsync. This preserves identical displayed-frame
-            // timing while cutting GL work in low-fps modes and on empty vsyncs.
-            if (!frameReleasedPrev) {
-                frameReleasedPrev = AppState.releaseNextDecoded?.invoke() ?: false
-                return
-            }
-            try {
-                st.updateTexImage()
-                if (transformDirty) {
-                    st.getTransformMatrix(stMatrix)
-                    transformDirty = false
-                    transformUpload = true
+            // Release exactly one decoded buffer per vsync. The frame released on the previous vsync
+            // is latched now (updateTexImage). If the decoder had no buffer ready on the previous
+            // vsync, release one now and redraw the existing texture (never leave the back buffer
+            // unrendered, which would flash an older buffer under EGL double buffering).
+            if (frameReleasedPrev) {
+                try {
+                    st.updateTexImage()
+                    if (transformDirty) {
+                        st.getTransformMatrix(stMatrix)
+                        transformDirty = false
+                        transformUpload = true
+                    }
+                    hasFrame = true
+                } catch (_: Throwable) {
                 }
-                hasFrame = true
-            } catch (_: Throwable) {
+                frameReleasedPrev = AppState.releaseNextDecoded?.invoke() ?: false
+            } else {
+                frameReleasedPrev = AppState.releaseNextDecoded?.invoke() ?: false
             }
-            // Queue the next decoded frame for the following vsync (ordered, no SurfaceTexture drops).
-            frameReleasedPrev = AppState.releaseNextDecoded?.invoke() ?: false
-            if (!hasFrame) return
-            if (viewportDirty || letterboxed) {
-                // Clear only when needed (letterbox bars) or after a viewport change; full-screen 16:10
-                // streams skip both the clear and viewport calls every frame.
+            if (hasFrame) {
+                if (viewportDirty || letterboxed) {
+                    // Clear only when needed (letterbox bars) or after a viewport change; full-screen 16:10
+                    // streams skip both the clear and viewport calls every frame.
+                    GLES20.glViewport(0, 0, viewW, viewH)
+                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                    applyViewport()
+                }
+                if (transformUpload) {
+                    GLES20.glUniformMatrix4fv(uSTMatrix, 1, false, stMatrix, 0)
+                    transformUpload = false
+                }
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            } else if (viewportDirty || letterboxed) {
                 GLES20.glViewport(0, 0, viewW, viewH)
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                applyViewport()
+                viewportDirty = false
             }
-            if (transformUpload) {
-                GLES20.glUniformMatrix4fv(uSTMatrix, 1, false, stMatrix, 0)
-                transformUpload = false
-            }
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            drawCursorOverlay()
         }
 
         fun currentSurface(): Surface? = outputSurface
@@ -245,6 +399,9 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             surfaceTexture = null
             // texture deletion must happen on the GL thread; the EGL context teardown does it for us here
             textureId = 0
+            cursorTexture = 0
+            cursorTextureShape = -1
+            cursorTextureU = -1f
         }
 
         private fun createExternalTexture(): Int {
@@ -310,5 +467,13 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         if (AppState.surface === renderer.currentSurface()) AppState.surface = null
         queueEvent { renderer.release() }
         super.onDetachedFromWindow()
+    }
+
+    companion object {
+        private const val CURSOR_BMP_W = 160
+        private const val CURSOR_BMP_H = 192
+        private const val CURSOR_HOT_X = 64f
+        private const val CURSOR_HOT_Y = 64f
+        private const val CURSOR_SS = 2f // 2x supersampled shape texture, drawn at native 1x size
     }
 }
