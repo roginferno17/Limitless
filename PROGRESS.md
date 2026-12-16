@@ -1742,3 +1742,33 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 
 ### Notes
 - UI-only Android change; no extra tablet permissions/debloat/system changes, no protocol changes, no silent codec/frame-rate fallbacks.
+
+## 2026-12-16 - Session 52 (Limitless Island smooth show/hide + cached content rendering)
+
+### Request
+- The way Limitless Island shows up and goes back is very chunky and not smooth at all; make it look good.
+
+### Root cause
+- `IslandView` drove the 220 ms transition with one fixed tween on linear width/height while drawing full-size live content inside a growing clip path with `saveLayerAlpha`; mid-transition frames sliced cards/text at the panel edges (screenrecord frame 364 showed only `LESS`), content stayed hidden until 46% and popped/scaled awkwardly, pill text alpha was not fused with the glass fade, and the close collapsed through an empty capsule.
+- Every animation/ticker frame re-recorded all panel elements (dozens of gradients, clip paths, text/icon measurements, layer alpha), costing ~15-27 ms UI work; `gfxinfo` baseline showed ~29-32% janky frames (50th 11-15 ms, 90th 17-21 ms, slow UI 23-45 frames per short run, slow draw commands 42+). Hover/pressed changes and 1 Hz telemetry also triggered full live redraws.
+
+### Implementation (`android/app/src/main/java/dev/limitless/app/ui/IslandView.kt`)
+- **Spring morph**: replaced the fixed tween with retargetable near-critically damped springs for `expand` (pill <-> panel) and `mixer` (base <-> base+486 panel), omega derived from host `animMs` (22.5 rad/s at 220 ms, damping ratio 0.88), integrated from Choreographer `frameTimeNanos` in <=4 ms sub-steps so frame pacing is independent of callback jitter and interruptions smoothly reverse velocity. Panel width/height/radius follow the spring; touch tap in the zone now also works from `ARMED`.
+- **Cached content**: panel content renders once into an ARGB_8888 bitmap (860x312 or 860x486) keyed by `contentSignature` (mode, master/brightness values+drags, quick active states, mixer apps/overrides). Snapshot is warmed during the 250 ms `ARMED` hover dwell, reused across collapse/hidden when content is unchanged (status/telemetry excluded), and refreshed only on real content changes. Header FPS/latency/battery/result text and hover/pressed highlights are drawn as lightweight live overlays over the cache (highlight + icon/label/circle redraw); `drawPanelContent` is no longer called every frame.
+- **Coherent transition geometry**: transition draws the cached bitmap uniformly scaled (`min(cur.width/snapW, cur.height/logicalH)`, capped at 1.0) with smoothstep alpha 0.18-0.78 inside the rounded panel clip, so content shrinks/grows as a whole instead of being chopped at edges; live header status rides the same transform/alpha and stays visible during mixer toggles. Pill identity alpha is fused with the glass fade; corner radius morphs pill->30 px via smoothstep. Mixer toggle keeps base panel 1:1 and reveals cached mixer content through the growing rounded clip.
+- **Cheaper frames**: partial `invalidate(l,t,r,b)` around union(old+new) panel bounds instead of full-screen invalidation; cached bitmap drawing at 1:1; removed content `saveLayerAlpha` and per-frame gradient churn; ticker (70 ms) redraws shell + cached bitmap + live header only.
+- **Version**: Android 0.3.7 / versionCode 9 (`build.gradle`, `Proto.kt`), host `kTabletAppVersionCode = 9`, handshake `"0.3.7"` (`limitless.cpp`). No protocol/RPC/host video logic changes.
+
+### Verified
+- **Build/package**: Gradle `assembleDebug` clean; full `windows\package.ps1` -> APK **3,409,342 bytes** (versionCode 9 / 0.3.7), `dist\Limitless.exe` **15,208,960 bytes (14.50 MB)**; host `/W4` build clean.
+- **Auto-update**: startup log `tablet app outdated (versionCode 8); installing bundled APK versionCode=9` -> `tablet app installed from bundled APK`; `dumpsys package dev.limitless.app` `versionCode=9 / versionName=0.3.7`; control connected and streaming resumed.
+- **Visual (screenrecord 2560x1600 + contact sheets, final 2560x1600 screenshot)**: open expands from pill through progressively scaled/faded content (no clipped/sliced text), header status tracks the transition; close scales/fades content while glass shrinks and fades into the branded pill; mixer open/close reveals content cleanly; pill text no longer pops ahead of the glass. Final screenshot confirms layout identical to Session 51 visuals.
+- **Performance (`dumpsys gfxinfo`, no screenrecord, final UI code)**: before ~29-32% janky frames (50th 11-15 ms, 90th 17-21 ms, slow UI 23-45); after three touch open/close cycles: **1 janky frame / 259-260 frames (0.38-0.39%)**, 90th 9-14 ms / 95th 10-16 ms / 99th 13-17 ms, 0 missed vsync, **Slow UI thread 0-1**, **Slow bitmap uploads 0** (second run values in parentheses). Clean hover open + 7 quick-tile cursor moves: 3 janky / 88 frames (3.4%), slow bitmap uploads 0 (no per-hover recapture). `framestats` confirms Choreographer frames every 8.33 ms during the spring animation (no dropped UI vsyncs); legacy metric counts multi-vsync completion latency.
+- **Interactions/regression**: Island hover/touch open-close, hover highlight overlay, quick-tile highlight, mixer toggle + app volume restore to 100%, master volume 0% muted, brightness restored/persisted to 100 (`shared_prefs/limitless.xml tabletBrightness=100`), mode tabs/Deck sync retained; no protocol/stream changes.
+- **Docs**: updated `README.md`, `ARCHITECTURE.md`, `PIPELINE.md`, `protocol/protocol.md`, `PROGRESS.md`, `BENCHMARKS.md`.
+
+### Final state
+- Packaged `dist\Limitless.exe` running, tablet 0.3.7 / versionCode 9, Display mode streaming ~100-106 fps / 0 drops (adaptive 25 Mbps, E2E ~41-43 ms, Auto Lite armed AC+dGPU normal path), master volume 0% muted, app volumes 100%, brightness 100% persisted, Island collapsed, immersive OFF.
+
+### Notes
+- UI animation/rendering + version bump only; no additional tablet permissions/debloat/system changes, no protocol or encoder behavior changes, no silent fallbacks.

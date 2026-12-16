@@ -154,7 +154,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.3.6 (versionCode 8; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.3.7 (versionCode 9; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms),
@@ -172,7 +172,12 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   reuses its header ByteBuffer; `DashboardView` ticks at 1 Hz (matching 1 Hz telemetry/media/battery), stops when
   GONE/detached and caches Art background gradient shaders; MainActivity coalesces host cursor packets into one
   pending UI update (freshest sample wins). Sync/Desktop Host threads are named via `SetThreadDescription` for
-  Task Manager/ETW diagnostics. Measured impact and methodology are in `BENCHMARKS.md` Session 49.
+  Task Manager/ETW diagnostics. **Session 52 (Island transitions)**: `IslandView` replaced per-frame full
+  content/layer redraws with a signature-keyed content bitmap cache (warmed while hover-armed, reused across
+  collapse/hidden while unchanged), live header and hover/pressed overlays, uniform scale+fade content morph
+  inside the rounded clip (no sliced cards/text), spring-driven shell/mixer states, and panel-only partial
+  invalidation; measured open/close cycle jank dropped from ~30% to ~0.4% with zero slow bitmap uploads on
+  steady cycles (BENCHMARKS Session 52). Measured impact and methodology are in `BENCHMARKS.md` Session 49.
 - **Tablet orientation sync**: `Orientation` message 109 drives `applyTabletOrientation()` -> `applyDisplayTransition()`
   on the host UI thread: stops the video worker, switches the VDD between landscape and portrait at the selected
   resolution (balanced `1920x1200 <-> 1200x1920`, max `2560x1600 <-> 1600x2560` at `1920,0`) via `ChangeDisplaySettingsEx`
@@ -315,18 +320,28 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (`retrigger`) share the frozen snapshot and are handled sequentially. Elevated windows on a non-active display may
   be protected from restore by UIPI (logged `WARNING nonActiveLeftMinimized=...`); graceful host exit restores all
   windows hidden by our per-display state.
-- Island (Session 44 liquid-glass compact redesign): Android overlay view; state
-  `HIDDEN -> ARMED(hover 250 ms) -> EXPANDED -> COLLAPSING`; compact glass pill (214x44 design px) expands with
-  one Choreographer animator into an **860x312-design-px** panel (mixer expands to 486) - much smaller than the
-  previous 1320x470 surface. Custom Canvas liquid glass: layered soft shadow, smoked translucent base gradient,
-  slowly drifting specular/caustic light blobs (white + burgundy + faint cool prism tint, 14 s cycle, 70 ms ticker),
-  frosted top sheet, moving gradient rim + inner specular line, and translucent glass sub-cards/tiles with active
-  accent glass states. Content: slim header (brand + live FPS/latency/battery or transient result), **two-tab glass
-  mode switch DISPLAY / DECK** (the only mode switcher on the tablet), two compact glass slider cards (Master Volume
-  with mute disc + MIX toggle, wired to the real Windows endpoint via `set_volume`/`set_mute` + `AudioLevel` 17;
-  Tablet Brightness local fullscreen window brightness 5-100% persisted), both using the shared iPhone
-  Control Center-style capsule slider (dark glass track, white filled capsule, inline icon; Session 51), six compact quick tiles (LOCK, SHOT, CAM,
-  AUDIO, TELEPORT, IMMERSIVE with real state) and expandable 2x2 glass App Audio Mixer (4 visible apps of up to 12,
+- Island (Session 44 liquid-glass compact redesign, Session 52 smooth transitions): Android overlay view;
+  state `HIDDEN -> ARMED(hover 250 ms) -> EXPANDED -> COLLAPSING/EXPANDED <-> EXPANDED+mixer`; compact glass
+  pill (214x44 design px) morphs with retargetable near-critically damped spring integration (Choreographer
+  `frameTimeNanos`, 4 ms sub-steps, omega scaled from host `animMs`, ~22.5 rad/s at 220 ms) into an
+  **860x312-design-px** panel (mixer expands to 486) - much smaller than the previous 1320x470 surface.
+  Custom Canvas liquid glass: layered soft shadow, smoked translucent base gradient, slowly drifting
+  specular/caustic light blobs (white + burgundy + faint cool prism tint, 14 s cycle, 70 ms ticker), frosted
+  top sheet, moving gradient rim + inner specular line, and translucent glass sub-cards/tiles with active
+  accent glass states. Rendering is cache-backed: panel content is rendered into one 860x(312|486) ARGB bitmap
+  keyed by `contentSignature` (mode, slider values/drags, quick states, mixer apps), warmed while hover-armed
+  or lazily refreshed, and reused across collapse/hidden when unchanged; transitions draw it scaled uniformly
+  with smoothstep alpha inside the rounded panel clip (no sliced/clipped content), pill identity alpha is fused
+  with glass fade, and mixer toggles reveal cached full content through the growing rounded clip at 1:1. Live
+  header telemetry/result text and hover/pressed highlights are lightweight canvas overlays over the cached
+  bitmap (never forcing bitmap rebuilds), partial `invalidate(l,t,r,b)` damages only old+new panel bounds, and
+  the 70 ms ticker redraws only shell + cached content + live header. Content: slim header (brand + live
+  FPS/latency/battery or transient result), **two-tab glass mode switch DISPLAY / DECK** (the only mode
+  switcher on the tablet), two compact glass slider cards (Master Volume with mute disc + MIX toggle, wired to
+  the real Windows endpoint via `set_volume`/`set_mute` + `AudioLevel` 17; Tablet Brightness local fullscreen
+  window brightness 5-100% persisted), both using the shared iPhone Control Center-style capsule slider (dark
+  glass track, white filled capsule, inline icon; Session 51), six compact quick tiles (LOCK, SHOT, CAM, AUDIO,
+  TELEPORT, IMMERSIVE with real state) and expandable 2x2 glass App Audio Mixer (4 visible apps of up to 12,
   cached PNG icons, per-app slider + mute, `set_app_volume`/`set_app_mute`). Host knows activation zone + interactive
   rect (`IslandState`, re-sent via `onIslandGeometry` when the mixer toggles); while expanded the host installs
   `WH_MOUSE_LL` in every mode, swallows clicks inside the panel and captures left-button up outside it (slider drags
@@ -393,7 +408,7 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 8 / 0.3.6), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 9 / 0.3.7), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -410,12 +425,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 8, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 9, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.3.6 / versionCode 8; handshake appVersion string updated to 0.3.6.
+  app version is 0.3.7 / versionCode 9; handshake appVersion string updated to 0.3.7.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),

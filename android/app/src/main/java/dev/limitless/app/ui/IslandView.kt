@@ -20,6 +20,8 @@ import dev.limitless.app.core.AppState
 import dev.limitless.app.core.MixerApp
 import dev.limitless.app.core.PcTelemetryStore
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -64,18 +66,36 @@ class IslandView(context: Context) : View(context) {
     private val MIXER_H = 174f
     private val TOP = 20f
 
+    // Spring-driven transition state: expand = pill <-> panel, mixer = base <-> base + mixer.
     private var expand = 0f
-    private var expandFrom = 0f
-    private var expandTo = 0f
-    private var expandStart = 0L
-    private var expandDur = 220
+    private var expandVel = 0f
+    private var expandTarget = 0f
     private var mixer = 0f
-    private var mixerFrom = 0f
-    private var mixerTo = 0f
-    private var mixerStart = 0L
-    private var mixerDur = 220
+    private var mixerVel = 0f
     private var mixerTarget = false
+    private var mixerAnimating = false
     private var animating = false
+    private var lastFrameNs = 0L
+    private var springOmega = 22.5f
+    private var springK = 22.5f * 22.5f
+    private var springC = 2f * 0.88f * 22.5f
+
+    // Content is rendered once into a bitmap at the start of a transition and reused for every
+    // animation frame (the shell stays live) so the 120 Hz morph never re-records all card shaders.
+    private var snapBmp: Bitmap? = null
+    private var snapCanvas: Canvas? = null
+    private var snapW = 0
+    private var snapH = 0
+    private var snapValid = false
+    private var snapIncludesMixer = false
+    private var lastContentSig = 0L
+    private val contentPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    private val panelClip = Path()
+    private val glassClip = Path()
+    private val dstRect = RectF()
+    private val scratchRect = RectF()
+    private val dirtyRect = RectF()
+    private val drawnRect = RectF()
 
     private var dismissPending = false
     private var touchMode = false
@@ -113,8 +133,8 @@ class IslandView(context: Context) : View(context) {
     private val ticker = object : Runnable {
         override fun run() {
             if (state == St.EXPANDED) {
-                // Also animates the slow liquid-glass caustics while the panel is visible.
-                invalidate()
+                // Slow liquid-glass caustics while expanded; transition frames are driven by Choreographer.
+                if (!animating) redraw()
                 handler.postDelayed(this, 70)
             }
         }
@@ -146,8 +166,10 @@ class IslandView(context: Context) : View(context) {
         val pillW = PILL_W * uu
         val pillH = PILL_H * uu
         val top = TOP * uu
-        val curW = pillW + (pw - pillW) * expand
-        val curH = pillH + (BASE_H * uu - pillH) * expand + MIXER_H * uu * expand * mixer
+        val e = expand.coerceIn(0f, 1.02f)
+        val mx = mixer.coerceIn(0f, 1.02f)
+        val curW = pillW + (pw - pillW) * e
+        val curH = pillH + (BASE_H * uu - pillH) * e + MIXER_H * uu * e * mx
         val left = (w - curW) / 2f
         return RectF(left, top, left + curW, top + curH)
     }
@@ -296,19 +318,21 @@ class IslandView(context: Context) : View(context) {
         handler.removeCallbacks(dismissRunnable)
         dismissPending = false
         suppressHoverUntilExit = false
-        if (state == St.EXPANDED && expandTo == 1f) return
+        if (state == St.EXPANDED && expandTarget >= 1f && !animating &&
+            abs(mixer - (if (mixerTarget) 1f else 0f)) < 0.01f) return
+        val wasExpanded = state == St.EXPANDED
         state = St.EXPANDED
         hoverHit = null
-        suppressHoverUntilExit = false
-        expandFrom = expand
-        expandTo = 1f
-        expandStart = SystemClock.uptimeMillis()
-        expandDur = animMs.coerceAtLeast(80)
+        mixerAnimating = false
+        // Pre-rendered while hovering in ARMED; refresh only if content changed since then.
+        val baseSig = contentSignature(false)
+        if (!snapValid || baseSig != lastContentSig) captureAnimSnapshot(false)
+        expandTarget = 1f
         startAnim()
         listener?.onIslandExpanded(finalRect())
         handler.removeCallbacks(ticker)
         handler.postDelayed(ticker, 70)
-        invalidate()
+        redraw()
     }
 
     fun collapseNow() {
@@ -318,65 +342,192 @@ class IslandView(context: Context) : View(context) {
         handler.removeCallbacks(ticker)
         handler.removeCallbacks(autoCollapse)
         dismissPending = false
+        val wasCollapsing = state == St.COLLAPSING
+        if (!wasCollapsing) {
+            // Reuse the live content cache unless the visible content changed since its last render.
+            val includeMixerNow = mixer > 0.5f
+            if (!snapValid || contentSignature(includeMixerNow) != lastContentSig) {
+                captureAnimSnapshot(includeMixerNow)
+            }
+        } else if (!snapValid) {
+            captureAnimSnapshot(mixer > 0.5f)
+        }
         state = St.COLLAPSING
+        mixerAnimating = false
         touchMode = false
         hoverHit = null
         downHit = null
         endDragInternal(false)
-        if (mixerTarget || mixer > 0.001f) {
-            mixerTarget = false
-            mixerFrom = mixer
-            mixerTo = 0f
-            mixerStart = SystemClock.uptimeMillis()
-            mixerDur = animMs.coerceAtLeast(80)
-        }
-        expandFrom = expand
-        expandTo = 0f
-        expandStart = SystemClock.uptimeMillis()
-        expandDur = animMs.coerceAtLeast(80)
+        mixerTarget = false
+        expandTarget = 0f
         startAnim()
         listener?.onIslandCollapsed()
-        invalidate()
+        redraw()
     }
 
     private fun startAnim() {
         if (!animating) {
             animating = true
+            lastFrameNs = 0L
             Choreographer.getInstance().postFrameCallback(frameCb)
         }
     }
 
-    private val frameCb: Choreographer.FrameCallback = Choreographer.FrameCallback { _ ->
+    private val frameCb: Choreographer.FrameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         if (!animating) return@FrameCallback
-        val now = SystemClock.uptimeMillis()
-        var busy = false
-        if (expand != expandTo) {
-            val t = ((now - expandStart).toFloat() / expandDur.coerceAtLeast(1)).coerceIn(0f, 1f)
-            val e = if (expandTo > expandFrom) easeOutCubic(t) else easeInOutCubic(t)
-            expand = expandFrom + (expandTo - expandFrom) * e
-            if (t < 1f) busy = true else expand = expandTo
+        val dt = if (lastFrameNs == 0L) 1f / 120f else
+            ((frameTimeNanos - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.032f)
+        lastFrameNs = frameTimeNanos
+        val mTarget = if (mixerTarget) 1f else 0f
+        val mk = springK * 1.25f
+        val mc = springC * 1.12f
+        val steps = ceil(dt / 0.004f).toInt().coerceIn(1, 8)
+        val h = dt / steps
+        repeat(steps) {
+            expandVel += (springK * (expandTarget - expand) - springC * expandVel) * h
+            expand += expandVel * h
+            mixerVel += (mk * (mTarget - mixer) - mc * mixerVel) * h
+            mixer += mixerVel * h
         }
-        if (mixer != mixerTo) {
-            val t = ((now - mixerStart).toFloat() / mixerDur.coerceAtLeast(1)).coerceIn(0f, 1f)
-            mixer = mixerFrom + (mixerTo - mixerFrom) * easeOutCubic(t)
-            if (t < 1f) busy = true else mixer = mixerTo
-        }
+        if (expand < 0f && expandTarget <= 0f) { expand = 0f; expandVel = 0f }
+        if (expand > 1.03f) { expand = 1.03f; if (expandVel > 0f) expandVel = 0f }
+        if (mixer < 0f && !mixerTarget) { mixer = 0f; mixerVel = 0f }
+        if (mixer > 1.03f) { mixer = 1.03f; if (mixerVel > 0f) mixerVel = 0f }
+        val eDone = abs(expand - expandTarget) < 0.0008f && abs(expandVel) < 0.012f
+        if (eDone) { expand = expandTarget; expandVel = 0f }
+        val mDone = abs(mixer - mTarget) < 0.0008f && abs(mixerVel) < 0.012f
+        if (mDone) { mixer = mTarget; mixerVel = 0f; mixerAnimating = false }
+        val busy = !eDone || !mDone
         if (!busy) {
             animating = false
-            if (expand <= 0.0001f) state = St.HIDDEN
+            lastFrameNs = 0L
+            if (expandTarget <= 0f) state = St.HIDDEN
         } else {
             Choreographer.getInstance().postFrameCallback(frameCb)
         }
-        invalidate()
+        redraw()
     }
 
-    private fun easeOutCubic(t: Float): Float {
-        val x = 1f - t
-        return 1f - x * x * x
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        if (edge1 <= edge0) return if (x >= edge1) 1f else 0f
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 
-    private fun easeInOutCubic(t: Float): Float =
-        if (t < 0.5f) 4f * t * t * t else 1f - ((-2f * t + 2f).let { it * it * it }) / 2f
+    /** Render the expanded panel's base content once per real data change; transitions reuse the bitmap. */
+    private fun captureAnimSnapshot(includeMixer: Boolean) {
+        if (width == 0) return
+        val uu = u()
+        val p = finalRect()
+        val fullH = (BASE_H + if (includeMixer) MIXER_H else 0f) * uu
+        val w = ceil(p.width()).toInt().coerceAtLeast(1)
+        val h = ceil(fullH).toInt().coerceAtLeast(1)
+        val bmp: Bitmap
+        if (snapBmp == null || snapW != w || snapH != h) {
+            snapBmp?.recycle()
+            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            snapBmp = bmp
+            snapCanvas = Canvas(bmp)
+        } else {
+            bmp = snapBmp!!
+        }
+        bmp.eraseColor(Color.TRANSPARENT)
+        val cv = snapCanvas ?: Canvas(bmp).also { snapCanvas = it }
+        cv.save()
+        cv.translate(-p.left, -p.top)
+        // Hover/down feedback is drawn as a lightweight live overlay over this canonical cache.
+        val savedHover = hoverHit
+        val savedDown = downHit
+        hoverHit = null
+        downHit = null
+        drawPanelContent(cv, Geo(), uu, includeMixer)
+        hoverHit = savedHover
+        downHit = savedDown
+        cv.restore()
+        snapW = w
+        snapH = h
+        snapValid = true
+        snapIncludesMixer = includeMixer
+        lastContentSig = contentSignature(includeMixer)
+    }
+
+    /** Cheap hash of everything drawn in the panel so the bitmap is only re-rendered on real changes. */
+    private fun contentSignature(includeMixer: Boolean): Long {
+        val now = SystemClock.uptimeMillis()
+        var h = 17L
+        fun mix(v: Long) { h = h * 31 + v }
+        fun mixS(s: String?) { mix((s ?: "").hashCode().toLong()) }
+        mix(modeProvider().toLong())
+        mix((if (dragKind == H_MASTER) dragVal else AppState.masterVolume).toLong())
+        mix(if (AppState.masterMuted) 1L else 0L)
+        mix(if (AppState.masterKnown || dragKind == H_MASTER) 1L else 0L)
+        mix((if (dragKind == H_BRIGHT) dragVal else AppState.tabletBrightness).toLong())
+        mix(if (AppState.displayLockActive) 1L else 0L)
+        mix(if (AppState.cameraOverride) 1L else 0L)
+        mix(if (AppState.audioToTablet) 1L else 0L)
+        mix(if (AppState.immersive) 1L else 0L)
+        mix(if (mixerTarget) 1L else 0L)
+        mix(dragKind.toLong())
+        mix(dragPid.toLong())
+        mix(dragVal.toLong())
+        if (includeMixer) {
+            val apps = mixerApps().take(4)
+            mix(apps.size.toLong())
+            for (app in apps) {
+                mix(app.pid.toLong())
+                mixS(app.name)
+                val vol = when {
+                    dragKind == H_APP && dragPid == app.pid -> dragVal
+                    appOverridePid == app.pid && now < appOverrideUntil -> appOverrideVal
+                    else -> app.vol
+                }
+                mix(vol.toLong())
+                mix(if (app.muted) 1L else 0L)
+                mix(if (app.active) 1L else 0L)
+                mixS(app.icon)
+            }
+        }
+        return h
+    }
+
+    private fun drawSnapshotAtOneToOne(c: Canvas, cur: RectF, rad: Float, uu: Float) {
+        val bmp = snapBmp ?: return
+        if (snapW <= 0 || snapH <= 0) return
+        panelClip.reset()
+        panelClip.addRoundRect(cur, rad, rad, Path.Direction.CW)
+        c.save()
+        c.clipPath(panelClip)
+        val left = (width.toFloat() - PANEL_W * uu) / 2f
+        val top = TOP * uu
+        dstRect.set(left, top, left + snapW.toFloat(), top + snapH.toFloat())
+        contentPaint.alpha = 255
+        c.drawBitmap(bmp, null, dstRect, contentPaint)
+        c.restore()
+    }
+
+    /** Partial invalidation: only the island bounds (old + new) are damaged during animation. */
+    private fun redraw() {
+        if (width == 0) { invalidate(); return }
+        val uu = u()
+        dirtyRect.set(drawnRect)
+        if (expand > 0.0005f) {
+            val cur = currentRect()
+            val l = cur.left - 8f * uu
+            val t = cur.top - 8f * uu
+            val r = cur.right + 8f * uu
+            val b = cur.bottom + 30f * uu
+            if (dirtyRect.isEmpty) dirtyRect.set(l, t, r, b) else dirtyRect.union(l, t, r, b)
+        }
+        if (dirtyRect.isEmpty) {
+            invalidate()
+            return
+        }
+        val l = dirtyRect.left.toInt().coerceAtLeast(0)
+        val t = dirtyRect.top.toInt().coerceAtLeast(0)
+        val r = ceil(dirtyRect.right).toInt().coerceAtMost(width)
+        val b = ceil(dirtyRect.bottom).toInt().coerceAtMost(height)
+        if (r > l && b > t) invalidate(l, t, r, b) else invalidate()
+    }
 
     /** Called with cursor coordinates in view (screen) pixels. */
     fun onHostCursor(x: Float, y: Float, visible: Boolean) {
@@ -388,9 +539,11 @@ class IslandView(context: Context) : View(context) {
         if (suppressHoverUntilExit && !inZone && !inPanel) suppressHoverUntilExit = false
         when (state) {
             St.HIDDEN -> {
-                if (hoverHit != null) { hoverHit = null; invalidate() }
+                if (hoverHit != null) { hoverHit = null; redraw() }
                 if (inZone && !suppressHoverUntilExit) {
                     state = St.ARMED
+                    // Warm/refresh the content bitmap while hover dwell counts down so expansion starts jank-free.
+                    if (!snapValid || contentSignature(false) != lastContentSig) captureAnimSnapshot(false)
                     handler.removeCallbacks(hoverRunnable)
                     handler.postDelayed(hoverRunnable, hoverMs.toLong())
                 }
@@ -410,7 +563,7 @@ class IslandView(context: Context) : View(context) {
                 val h = if (inPanel && expand > 0.85f) hitTest(x, y) else null
                 if (!sameHit(h, hoverHit)) {
                     hoverHit = h
-                    invalidate()
+                    redraw()
                 }
                 if (over) {
                     dismissPending = false
@@ -421,7 +574,7 @@ class IslandView(context: Context) : View(context) {
                 }
             }
             St.COLLAPSING -> {
-                if (hoverHit != null) { hoverHit = null; invalidate() }
+                if (hoverHit != null) { hoverHit = null; redraw() }
             }
         }
     }
@@ -433,13 +586,16 @@ class IslandView(context: Context) : View(context) {
         if (h in 30..3000) hoverMs = h
         if (d in 30..5000) dismissMs = d
         if (a in 60..1500) animMs = a
+        springOmega = 22.5f * (220f / animMs.coerceIn(100, 1200).toFloat())
+        springK = springOmega * springOmega
+        springC = 2f * 0.88f * springOmega
     }
 
     fun onDeckResult(ok: Boolean, msg: String) {
         resultOk = ok
         resultText = msg
         resultUntil = SystemClock.uptimeMillis() + 3200
-        invalidate()
+        redraw()
     }
 
     // ------------------------------------------------------------------ touch / pointer / wheel
@@ -450,7 +606,7 @@ class IslandView(context: Context) : View(context) {
             collapseNow()
             return false
         }
-        if (state == St.HIDDEN || state == St.COLLAPSING) {
+        if (state == St.HIDDEN || state == St.COLLAPSING || state == St.ARMED) {
             if (event.actionMasked == MotionEvent.ACTION_DOWN && zoneRect().contains(x, y)) {
                 if (state == St.COLLAPSING) {
                     handler.removeCallbacks(dismissRunnable)
@@ -516,7 +672,7 @@ class IslandView(context: Context) : View(context) {
                 }
             }
         }
-        invalidate()
+        redraw()
     }
 
     fun pointerMove(x: Float, y: Float) {
@@ -528,7 +684,7 @@ class IslandView(context: Context) : View(context) {
         val h = hitTest(x, y)
         if (!sameHit(h, hoverHit)) {
             hoverHit = h
-            invalidate()
+            redraw()
         }
     }
 
@@ -538,20 +694,20 @@ class IslandView(context: Context) : View(context) {
             updateDragAt(x, false)
             endDragInternal(true)
             if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
-            invalidate()
+            redraw()
             return
         }
         val d = downHit
         downHit = null
         val h = hitTest(x, y)
         if (h != null && sameHit(h, d)) activate(h)
-        invalidate()
+        redraw()
     }
 
     private fun cancelPointer() {
         downHit = null
         endDragInternal(false)
-        invalidate()
+        redraw()
     }
 
     private fun endDragInternal(sendFinal: Boolean) {
@@ -589,7 +745,7 @@ class IslandView(context: Context) : View(context) {
                 if (v != dragVal) {
                     dragVal = v
                     AppState.masterVolume = v
-                    invalidate()
+                    redraw()
                 }
                 sendVolume(v, force)
             }
@@ -598,7 +754,7 @@ class IslandView(context: Context) : View(context) {
                 if (v != dragVal) {
                     dragVal = v
                     AppState.tabletBrightness = v
-                    invalidate()
+                    redraw()
                 }
                 if (force || now - lastBrightMs >= 30) {
                     lastBrightMs = now
@@ -614,7 +770,7 @@ class IslandView(context: Context) : View(context) {
                 val v = sliderValue(track, x)
                 if (v != dragVal) {
                     dragVal = v
-                    invalidate()
+                    redraw()
                 }
                 if (force || now - lastRpcMs >= 45) sendAppVolume(dragPid, v, force)
             }
@@ -655,14 +811,14 @@ class IslandView(context: Context) : View(context) {
             val v = (AppState.masterVolume + delta).coerceIn(0, 100)
             AppState.masterVolume = v
             sendVolume(v, true)
-            invalidate()
+            redraw()
             return
         }
         if (g.brightCard.contains(x, y)) {
             val v = (AppState.tabletBrightness + delta).coerceIn(5, 100)
             AppState.tabletBrightness = v
             listener?.onTabletBrightness(v)
-            invalidate()
+            redraw()
             return
         }
         if (mixer > 0.5f) {
@@ -677,7 +833,7 @@ class IslandView(context: Context) : View(context) {
                     appOverrideVal = v
                     appOverrideUntil = SystemClock.uptimeMillis() + 1200
                     sendAppVolume(app.pid, v, true)
-                    invalidate()
+                    redraw()
                     return
                 }
             }
@@ -709,13 +865,13 @@ class IslandView(context: Context) : View(context) {
 
     private fun toggleMixer() {
         mixerTarget = !mixerTarget
-        mixerFrom = mixer
-        mixerTo = if (mixerTarget) 1f else 0f
-        mixerStart = SystemClock.uptimeMillis()
-        mixerDur = animMs.coerceAtLeast(80)
+        mixerAnimating = true
+        captureAnimSnapshot(true)
+        // After the transition the live cache signature reflects the new mixer open/closed state.
+        lastContentSig = contentSignature(mixerTarget)
         startAnim()
         listener?.onIslandGeometry(finalRect())
-        invalidate()
+        redraw()
     }
 
     // ------------------------------------------------------------------ liquid glass rendering
@@ -734,9 +890,9 @@ class IslandView(context: Context) : View(context) {
             c.drawRoundRect(rect, rad, rad, fillPaint)
             fillPaint.shader = null
             c.save()
-            val clip = Path()
-            clip.addRoundRect(rect, rad, rad, Path.Direction.CW)
-            c.clipPath(clip)
+            glassClip.reset()
+            glassClip.addRoundRect(rect, rad, rad, Path.Direction.CW)
+            c.clipPath(glassClip)
             fillPaint.shader = LinearGradient(rect.left, rect.top, rect.left, rect.bottom,
                 intArrayOf(withAlpha(0x66FFFFFF, alpha), withAlpha(0x0AFFFFFF, alpha), 0x00FFFFFF),
                 floatArrayOf(0f, 0.42f, 1f), Shader.TileMode.CLAMP)
@@ -767,7 +923,8 @@ class IslandView(context: Context) : View(context) {
             val grow = (i * 0.9f + 0.4f) * uu
             fillPaint.alpha = 255
             fillPaint.color = Color.argb(((34 - i * 9) * alpha).toInt(), 0, 0, 0)
-            c.drawRoundRect(RectF(cur.left - grow, cur.top + (6f + i * 4f) * uu, cur.right + grow, cur.bottom + (10f + i * 5f) * uu), rad + grow, rad + grow, fillPaint)
+            scratchRect.set(cur.left - grow, cur.top + (6f + i * 4f) * uu, cur.right + grow, cur.bottom + (10f + i * 5f) * uu)
+            c.drawRoundRect(scratchRect, rad + grow, rad + grow, fillPaint)
         }
         // smoked glass body
         bgPaint.shader = LinearGradient(cur.left, cur.top, cur.right, cur.bottom,
@@ -780,10 +937,10 @@ class IslandView(context: Context) : View(context) {
         c.drawRoundRect(cur, rad, rad, bgPaint)
         bgPaint.shader = null
 
+        panelClip.reset()
+        panelClip.addRoundRect(cur, rad, rad, Path.Direction.CW)
         c.save()
-        val clip = Path()
-        clip.addRoundRect(cur, rad, rad, Path.Direction.CW)
-        c.clipPath(clip)
+        c.clipPath(panelClip)
 
         // slowly drifting liquid-light caustics
         val phase = (SystemClock.uptimeMillis() % 14000L) / 14000f * 6.2831855f
@@ -828,13 +985,15 @@ class IslandView(context: Context) : View(context) {
                 Color.argb((20 * alpha).toInt(), 255, 255, 255), Color.argb((104 * alpha).toInt(), 255, 255, 255)),
             floatArrayOf(0f, 0.32f, 0.58f, 1f), Shader.TileMode.CLAMP)
         borderPaint.strokeWidth = 1.5f * uu
-        c.drawRoundRect(RectF(cur.left + 0.75f * uu, cur.top + 0.75f * uu, cur.right - 0.75f * uu, cur.bottom - 0.75f * uu), rad, rad, borderPaint)
+        scratchRect.set(cur.left + 0.75f * uu, cur.top + 0.75f * uu, cur.right - 0.75f * uu, cur.bottom - 0.75f * uu)
+        c.drawRoundRect(scratchRect, rad, rad, borderPaint)
         borderPaint.shader = LinearGradient(cur.left, cur.top, cur.right, cur.top,
             intArrayOf(Color.argb((150 * alpha).toInt(), 255, 255, 255), Color.argb((20 * alpha).toInt(), 255, 255, 255)),
             floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
         borderPaint.strokeWidth = 1.0f * uu
         val inset = 4f * uu
-        c.drawRoundRect(RectF(cur.left + inset, cur.top + inset, cur.right - inset, cur.bottom - inset), (rad - inset).coerceAtLeast(2f), (rad - inset).coerceAtLeast(2f), borderPaint)
+        scratchRect.set(cur.left + inset, cur.top + inset, cur.right - inset, cur.bottom - inset)
+        c.drawRoundRect(scratchRect, (rad - inset).coerceAtLeast(2f), (rad - inset).coerceAtLeast(2f), borderPaint)
         borderPaint.shader = null
     }
 
@@ -851,17 +1010,19 @@ class IslandView(context: Context) : View(context) {
     override fun onDraw(c: Canvas) {
         super.onDraw(c)
         if (width == 0) return
-        val t = expand
-        if (t <= 0.001f) return
+        val ep = expand
+        if (ep <= 0.001f) { drawnRect.setEmpty(); return }
         val uu = u()
         val cur = currentRect()
-        val rad = PILL_H * uu / 2f + (30f * uu - PILL_H * uu / 2f) * easeOutCubic(t.coerceIn(0f, 1f))
-        val a = min(1f, t * 2.6f)
+        drawnRect.set(cur.left - 8f * uu, cur.top - 8f * uu, cur.right + 8f * uu, cur.bottom + 30f * uu)
+        val p = ep.coerceIn(0f, 1f)
+        val rad = PILL_H * uu / 2f + (30f * uu - PILL_H * uu / 2f) * smoothstep(0.04f, 0.94f, p)
+        val a = smoothstep(0f, 0.26f, p)
 
         drawLiquidPanel(c, cur, rad, uu, a)
 
-        // collapsed pill identity
-        val pillA = (1f - t / 0.44f).coerceIn(0f, 1f)
+        // collapsed pill identity: fused with the glass fade so text never pops ahead of the shell
+        val pillA = a * (1f - smoothstep(0.03f, 0.38f, p))
         if (pillA > 0.01f) {
             val cx = cur.centerX()
             val cy = cur.top + PILL_H * uu / 2f
@@ -871,37 +1032,88 @@ class IslandView(context: Context) : View(context) {
             if (AppState.controlConnected) Art.dot(c, cx + 77f * uu, cy, 2.2f * uu, withAlpha(Color.WHITE, 0.68f * pillA))
         }
 
-        val ca = ((t - 0.46f) / 0.38f).coerceIn(0f, 1f)
-        if (ca > 0.01f) {
-            c.save()
-            val clip = Path()
-            clip.addRoundRect(cur, rad, rad, Path.Direction.CW)
-            c.clipPath(clip)
-            c.saveLayerAlpha(cur, (ca * 255).toInt())
-            drawPanelContent(c, Geo(), uu)
-            c.restore()
-            c.restore()
+        if (animating && snapValid) {
+            drawTransitionContent(c, cur, rad, uu, p)
+        } else if (p > 0.02f) {
+            val includeMixer = mixerTarget && mixer > 0.5f
+            val sig = contentSignature(includeMixer)
+            if (!snapValid || sig != lastContentSig || (includeMixer && !snapIncludesMixer)) {
+                captureAnimSnapshot(includeMixer)
+            }
+            drawSnapshotAtOneToOne(c, cur, rad, uu)
+            val g = Geo()
+            drawHeaderStatus(c, g, uu)
+            if (hoverHit != null || downHit != null) {
+                c.save()
+                panelClip.reset()
+                panelClip.addRoundRect(cur, rad, rad, Path.Direction.CW)
+                c.clipPath(panelClip)
+                drawHoverOverlay(c, g, uu)
+                c.restore()
+            }
         }
-        if (state == St.EXPANDED && t > 0.9f) rebuildHits()
+        if (state == St.EXPANDED && p > 0.9f) rebuildHits()
     }
 
-    private fun drawPanelContent(c: Canvas, g: Geo, uu: Float) {
+    /** Draw the cached panel content during open/close/mixer transitions without slicing text. */
+    private fun drawTransitionContent(c: Canvas, cur: RectF, rad: Float, uu: Float, p: Float) {
+        val bmp = snapBmp ?: return
+        val sw = snapW.toFloat()
+        val sh = snapH.toFloat()
+        if (sw <= 0f || sh <= 0f) return
+        panelClip.reset()
+        panelClip.addRoundRect(cur, rad, rad, Path.Direction.CW)
+        if (mixerAnimating && state == St.EXPANDED && expand > 0.985f) {
+            // Mixer toggle: base panel is settled at 1:1; the growing rounded clip reveals the mixer.
+            drawSnapshotAtOneToOne(c, cur, rad, uu)
+            c.save()
+            c.clipPath(panelClip)
+            drawHeaderStatus(c, Geo(), uu)
+            c.restore()
+            return
+        }
+        val alpha = smoothstep(0.18f, 0.78f, p)
+        if (alpha <= 0.005f) return
+        val logicalH = (BASE_H + if (mixer > 0.5f) MIXER_H else 0f) * uu
+        val s = min(cur.width() / sw, cur.height() / logicalH).coerceIn(0f, 1f)
+        if (s <= 0.01f) return
+        val dw = sw * s
+        val dh = sh * s
+        val left = cur.centerX() - dw / 2f
+        val top = cur.top + (cur.height() - logicalH * s) * 0.5f
+        dstRect.set(left, top, left + dw, top + dh)
+        c.save()
+        c.clipPath(panelClip)
+        contentPaint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+        c.drawBitmap(bmp, null, dstRect, contentPaint)
+        // Keep live status riding along with the scaled/faded content during open/close.
+        val contentLeft = (width.toFloat() - PANEL_W * uu) / 2f
+        val contentTop = TOP * uu
+        c.save()
+        c.translate(left, top)
+        c.scale(s, s)
+        c.translate(-contentLeft, -contentTop)
+        drawHeaderStatus(c, Geo(), uu, alpha)
+        c.restore()
+        c.restore()
+        contentPaint.alpha = 255
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        snapValid = false
+        drawnRect.setEmpty()
+        if (expand <= 0.001f) invalidate()
+    }
+
+    private fun drawPanelContent(c: Canvas, g: Geo, uu: Float, includeMixer: Boolean = mixer > 0.001f) {
         val p = g.p
         val mode = modeProvider()
 
-        // header: brand + live status
+        // header: brand (live status is drawn over the cached bitmap so telemetry never re-renders it)
         val hy = g.headerCy
         Art.mark(c, g.innerL, hy - 9f * uu, 18f * uu, Palette.ACCENT_BRIGHT, 2.0f * uu)
         Art.textC(c, "LIMITLESS", g.innerL + 26f * uu, hy, 15.5f * uu, Palette.TEXT, Fonts.semi, spacing = 0.12f)
-        val resultFresh = SystemClock.uptimeMillis() < resultUntil && resultText.isNotEmpty()
-        val status = if (resultFresh) resultText.uppercase(Locale.US) else statusLine()
-        val statusCol = if (resultFresh) (if (resultOk) Palette.PINK else Palette.ERROR) else Palette.TEXT_DIM
-        val maxStatusW = g.innerW - 190f * uu
-        val shown = Art.fit(status, 9.8f * uu, Fonts.mono, 0.08f, maxStatusW)
-        val sw = Art.measure(shown, 9.8f * uu, Fonts.mono, 0.08f)
-        val live = AppState.controlConnected
-        Art.dot(c, g.innerR - sw - 12f * uu, hy, 3.2f * uu, if (live) Palette.PINK else Palette.TEXT_FAINT)
-        Art.textC(c, shown, g.innerR, hy, 9.8f * uu, statusCol, Fonts.mono, Paint.Align.RIGHT, 0.08f)
 
         // mode glass switch: DISPLAY / DECK (only switch location)
         val vals = modeValues()
@@ -1000,9 +1212,7 @@ class IslandView(context: Context) : View(context) {
         }
 
         // ---------------- expandable glass app mixer
-        if (mixer > 0.001f) {
-            val ma = mixer.coerceIn(0f, 1f)
-            c.saveLayerAlpha(RectF(p.left, g.dividerY - 4f * uu, p.right, p.top + (BASE_H + MIXER_H) * uu), (ma * 255).toInt())
+        if (includeMixer) {
             Art.hr(c, g.innerL, g.innerR, g.dividerY, 0x33FFFFFF, 1.0f * uu)
             Art.textC(c, "APP AUDIO", g.innerL + 4f * uu, g.mixerHeaderCy, 10.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
             val apps = mixerApps()
@@ -1020,8 +1230,122 @@ class IslandView(context: Context) : View(context) {
                     drawMixerCell(c, g, g.appCellRect(idx), app, uu, now)
                 }
             }
-            c.restore()
         }
+    }
+
+    /** Live header status/result; kept out of the content cache so 1 Hz telemetry never recaptures it. */
+    private fun drawHeaderStatus(c: Canvas, g: Geo, uu: Float, alpha: Float = 1f) {
+        if (alpha <= 0.01f) return
+        val hy = g.headerCy
+        val resultFresh = SystemClock.uptimeMillis() < resultUntil && resultText.isNotEmpty()
+        val status = if (resultFresh) resultText.uppercase(Locale.US) else statusLine()
+        val statusCol = if (resultFresh) (if (resultOk) Palette.PINK else Palette.ERROR) else Palette.TEXT_DIM
+        val maxStatusW = g.innerW - 190f * uu
+        val shown = Art.fit(status, 9.8f * uu, Fonts.mono, 0.08f, maxStatusW)
+        val sw = Art.measure(shown, 9.8f * uu, Fonts.mono, 0.08f)
+        val live = AppState.controlConnected
+        Art.dot(c, g.innerR - sw - 12f * uu, hy, 3.2f * uu, withAlpha(if (live) Palette.PINK else Palette.TEXT_FAINT, alpha))
+        Art.textC(c, shown, g.innerR, hy, 9.8f * uu, withAlpha(statusCol, alpha), Fonts.mono, Paint.Align.RIGHT, 0.08f)
+    }
+
+    /** Lightweight hover/press overlay drawn live over the cached base bitmap (no bitmap rebuild). */
+    private fun drawHoverOverlay(c: Canvas, g: Geo, uu: Float) {
+        val down = downHit
+        val h = down ?: hoverHit ?: return
+        when (h.kind) {
+            H_QUICK -> {
+                val idx = h.value.toIntOrNull() ?: return
+                val q = quickItems().getOrNull(idx) ?: return
+                val r = g.quickRect(idx)
+                val active = q.activeKind == 1
+                drawHotHighlight(c, r, 18f * uu, uu)
+                Icons.draw(c, q.icon, r.centerX(), r.top + 26f * uu, 21f * uu,
+                    if (active || down != null) Palette.ON_GRADIENT else Palette.TEXT, 1.85f * uu)
+                Art.textC(c, q.label, r.centerX(), r.top + 51f * uu, 9.4f * uu,
+                    if (active || down != null) Palette.ON_GRADIENT else Palette.TEXT,
+                    Fonts.monoMedium, Paint.Align.CENTER, 0.05f)
+            }
+            H_MODE -> {
+                val vals = modeValues()
+                val labels = modeLabels()
+                val v = h.value.toIntOrNull() ?: return
+                if (v == modeProvider()) return
+                val i = vals.indexOf(v)
+                if (i !in labels.indices) return
+                val segW = g.tabR.width() / 2f
+                val r = RectF(g.tabR.left + i * segW + 3f * uu, g.tabR.top + 3f * uu,
+                    g.tabR.left + (i + 1) * segW - 3f * uu, g.tabR.bottom - 3f * uu)
+                drawHotHighlight(c, r, r.height() / 2f, uu)
+                Art.textC(c, labels[i], r.centerX(), r.centerY(), 12.2f * uu, Palette.TEXT,
+                    Fonts.mono, Paint.Align.CENTER, 0.14f)
+            }
+            H_MASTER -> if (dragKind == 0) drawHotHighlight(c, g.masterCard, 22f * uu, uu)
+            H_BRIGHT -> if (dragKind == 0) drawHotHighlight(c, g.brightCard, 22f * uu, uu)
+            H_MUTE_MASTER -> {
+                val muted = AppState.masterMuted
+                fillPaint.shader = null
+                fillPaint.alpha = 255
+                fillPaint.color = if (muted) 0x40FFFFFF else 0xFF3D2B34.toInt()
+                c.drawCircle(g.muteCx, g.muteCy, g.muteR, fillPaint)
+                borderPaint.shader = null
+                borderPaint.color = 0x88FFFFFF.toInt()
+                borderPaint.strokeWidth = 1.0f * uu
+                c.drawCircle(g.muteCx, g.muteCy, g.muteR, borderPaint)
+                Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, g.muteCx, g.muteCy, 15f * uu, Palette.TEXT, 1.8f * uu)
+            }
+            H_MIXER_TOGGLE -> {
+                drawHotHighlight(c, g.mixerBtn, g.mixerBtn.height() / 2f, uu)
+                Art.textC(c, "MIX", g.mixerBtn.left + 14f * uu, g.mixerBtn.centerY(), 9.6f * uu,
+                    if (mixerTarget) Palette.ON_GRADIENT else Palette.TEXT, Fonts.monoMedium, spacing = 0.1f)
+                val chevCx = g.mixerBtn.right - 14f * uu
+                c.save()
+                c.rotate(180f * mixer.coerceIn(0f, 1f), chevCx, g.mixerBtn.centerY())
+                Icons.draw(c, Icons.CHEVRON, chevCx, g.mixerBtn.centerY(), 12f * uu,
+                    if (mixerTarget) Palette.ON_GRADIENT else Palette.TEXT, 1.9f * uu)
+                c.restore()
+            }
+            H_APP -> if (mixer > 0.5f && dragKind == 0) {
+                val pid = h.value.toIntOrNull() ?: return
+                val idx = mixerApps().take(4).indexOfFirst { it.pid == pid }
+                if (idx >= 0) drawHotHighlight(c, g.appCellRect(idx), 20f * uu, uu)
+            }
+            H_APP_MUTE -> if (mixer > 0.5f) {
+                val pid = h.value.toIntOrNull() ?: return
+                val apps = mixerApps().take(4)
+                val idx = apps.indexOfFirst { it.pid == pid }
+                if (idx < 0) return
+                val app = apps[idx]
+                val cell = g.appCellRect(idx)
+                val mcx = cell.right - 24f * uu
+                val mcy = cell.top + 19f * uu
+                val mr = 12.5f * uu
+                fillPaint.shader = null
+                fillPaint.alpha = 255
+                fillPaint.color = if (app.muted) 0x40FFFFFF else 0xFF3D2B34.toInt()
+                c.drawCircle(mcx, mcy, mr, fillPaint)
+                borderPaint.shader = null
+                borderPaint.color = 0x88FFFFFF.toInt()
+                borderPaint.strokeWidth = 1.0f * uu
+                c.drawCircle(mcx, mcy, mr, borderPaint)
+                Icons.draw(c, if (app.muted) Icons.MUTE else Icons.VOLUME, mcx, mcy, 13.5f * uu, Palette.TEXT, 1.7f * uu)
+            }
+        }
+    }
+
+    private fun drawHotHighlight(c: Canvas, r: RectF, rad: Float, uu: Float) {
+        fillPaint.shader = LinearGradient(r.left, r.top, r.right, r.bottom,
+            intArrayOf(0x3AFFFFFF, 0x14FFFFFF, 0x22FFFFFF),
+            floatArrayOf(0f, 0.48f, 1f), Shader.TileMode.CLAMP)
+        fillPaint.alpha = 255
+        c.drawRoundRect(r, rad, rad, fillPaint)
+        fillPaint.shader = null
+        borderPaint.pathEffect = null
+        borderPaint.shader = LinearGradient(r.left, r.top, r.right, r.bottom,
+            intArrayOf(0x80FFFFFF.toInt(), 0x20FFFFFF, 0x44FFFFFF),
+            floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+        borderPaint.strokeWidth = 1.05f * uu
+        c.drawRoundRect(r, rad, rad, borderPaint)
+        borderPaint.shader = null
     }
 
     private fun drawMixerCell(c: Canvas, g: Geo, cell: RectF, app: MixerApp, uu: Float, now: Long) {
@@ -1073,9 +1397,9 @@ class IslandView(context: Context) : View(context) {
         c.drawRoundRect(dst, 7f * uu, 7f * uu, fillPaint)
         if (bmp != null) {
             c.save()
-            val path = Path()
-            path.addRoundRect(dst, 7f * uu, 7f * uu, Path.Direction.CW)
-            c.clipPath(path)
+            glassClip.reset()
+            glassClip.addRoundRect(dst, 7f * uu, 7f * uu, Path.Direction.CW)
+            c.clipPath(glassClip)
             c.drawBitmap(bmp, null, dst, iconPaint)
             c.restore()
         } else {
