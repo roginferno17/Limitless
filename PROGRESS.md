@@ -2204,3 +2204,34 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 
 ### Notes
 - No wire protocol layout change. Touch input uses documented Win32 APIs only (`CreateSyntheticPointerDevice`, `InjectSyntheticPointerInput`, `SendInput` for right-click/keyboard custom gestures); no hooks/game injection, root, package changes or system settings. Legacy wheel/edge engine remains available only as logged fallback.
+
+## 2026-12-17 - Session 68 (Fix transient upside-down video flip on launch/reconnect)
+
+### Request
+- "why the hell do u flip the screen? whats this new bug huh?" (screen/video appeared upside down again; same user-visible symptom as Session 65).
+
+### Root cause
+- Android logcat on fresh launches showed `LimitlessGl: video transform: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0` (identity) on the first latched buffer, followed 1–3 ms later by the real Y-flip/crop matrix `..., -0.98519737, ..., 0.98601973, ...`.
+- Session 65 refreshed `getTransformMatrix()` per buffer, but still **committed and drew** the transient identity matrix. That drew the desktop vertically flipped (one or more frames, longer if the second buffer was delayed) on every startup/reconnect where the first latch raced the decoder's async output queue.
+- Verification while reproduced in Session 68: 3/3 consecutive app relaunches produced the identity first transform; each followed 1–3 ms later by the correct flip matrix.
+
+### Implementation
+- **`android/app/src/main/java/dev/limitless/app/ui/VideoGlView.kt`**:
+  - Added `fetchedMatrix` staging buffer and `isUsableTransform(m)`: rejects non-finite/degenerate matrices and all-identity matrices.
+  - `onDrawFrame` now fetches into `fetchedMatrix`; if unusable, it logs `LimitlessGl: deferred unready transform: ...` once, does **not** overwrite `stMatrix`, and does not set `hasFrame` until a usable transform arrives (so the first drawn frame already has the proper Y-flip/crop transform). If a valid frame was already displayed, an invalid transform is ignored and the previous upright frame/matrix stays on screen.
+  - Safety fallback: if no usable transform ever arrives for 750 ms after the first release (hypothetical decoder that truly emits identity), accepts it so video does not stay permanently black; does not trigger on the normal transient (valid arrives in ~1–3 ms).
+  - Valid transform logging retained (`video transform: ...` only when the usable matrix changes).
+- **Version**: Android `0.4.10` / `versionCode 22`, host `kTabletAppVersionCode=22`, handshake `"0.4.10"` (7-byte copy including NUL); no protocol/wire format changes.
+- Docs updated (`PROGRESS.md`, `BENCHMARKS.md`, `PIPELINE.md`, `ARCHITECTURE.md`, `README.md`, `protocol/protocol.md`).
+
+### Verified
+- **Reproduction/fix**: three consecutive `adb -s dd5697a0 shell am force-stop dev.limitless.app` + host auto-relaunch cycles (final/dev 0.4.10 APK) each logged:
+  `LimitlessGl: deferred unready transform: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0`
+  then 1–3 ms later
+  `LimitlessGl: video transform: 1.0,0.0,0.0,0.0,0.0,-0.98519737,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.98601973,0.0,1.0` — **no identity transform was ever logged as committed/drawn**.
+- Screen recording of relaunch + final 2560x1600 tablet screencap shows upright desktop/OpenCode, no flipped frame; all 3 relaunch logs clean.
+- **Package/build**: clean RelWithDebInfo host + Android `assembleDebug` + full `windows\package.ps1`; **`dist\Limitless.exe` 15,242,240 bytes (14.54 MB)** SHA-256 `105671991DD27C60730EBD227196C6A3ABB8E91EA72F79FD7BF1134CD8146A62`; **APK 3,432,446 bytes** (versionCode 22 / 0.4.10) SHA-256 `9e983185a8457bc68b6fdb26ed948c8c73ab19c95dd678605130d843850c75ad`; runtime extracted 12 files; device `base.apk`, runtime `limitless.apk` and built APK hashes all match; `dumpsys` versionCode=22 / versionName=0.4.10; packaged host PID 19732 running.
+- **Streaming**: final packaged host Display 1920x1200@120 NVENC HEVC `sentFps 119.8–120.0`, `devFps 119.9–120.0`, **0 drops**, inflight 6, E2E ~49.7–50.0 ms at sample; no errors/exceptions.
+
+### Final state
+- Packaged `dist\Limitless.exe` PID 19732 running, tablet 0.4.10/versionCode 22, OpenCode foreground; temp relaunch video/screenshot/test artifacts removed; cursor/clip and registry left intact (`3200,900`, clip `0,0–3840,1200`, audio FX BASS BOOST values unchanged).

@@ -80,6 +80,9 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         private var uSTMatrix = 0
         private var uTexture = 0
         private val stMatrix = FloatArray(16)
+        private val fetchedMatrix = FloatArray(16)
+        private var rejectedTransformLogged = false
+        private var firstReleasedNs = 0L
         private var bufferWidth = AppState.streamWidth.coerceAtLeast(100)
         private var bufferHeight = AppState.streamHeight.coerceAtLeast(100)
         private var hasFrame = false
@@ -172,6 +175,25 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             val vy = (viewH.toFloat() - viewportY - viewportH).roundToInt()
             GLES20.glViewport(vx, vy, vwPx, vhPx)
             viewportDirty = false
+        }
+
+        /**
+         * Rejects an all-identity/degenerate SurfaceTexture matrix. Right after a decoder start,
+         * reconnect or surface change the SurfaceTexture can report identity for the first latch;
+         * committing that matrix flips the whole desktop upside down. Valid MediaCodec output on
+         * this pipeline always carries a Y-flip (and crop/rotation) transform.
+         */
+        private fun isUsableTransform(m: FloatArray): Boolean {
+            for (v in m) if (!v.isFinite()) return false
+            val det = m[0] * m[5] - m[1] * m[4]
+            if (kotlin.math.abs(det) < 0.25f) return false
+            val identity = kotlin.math.abs(m[0] - 1f) < 1e-4f && kotlin.math.abs(m[5] - 1f) < 1e-4f &&
+                kotlin.math.abs(m[10] - 1f) < 1e-4f && kotlin.math.abs(m[15] - 1f) < 1e-4f &&
+                kotlin.math.abs(m[1]) < 1e-4f && kotlin.math.abs(m[2]) < 1e-4f && kotlin.math.abs(m[3]) < 1e-4f &&
+                kotlin.math.abs(m[4]) < 1e-4f && kotlin.math.abs(m[6]) < 1e-4f && kotlin.math.abs(m[7]) < 1e-4f &&
+                kotlin.math.abs(m[8]) < 1e-4f && kotlin.math.abs(m[9]) < 1e-4f && kotlin.math.abs(m[11]) < 1e-4f &&
+                kotlin.math.abs(m[12]) < 1e-4f && kotlin.math.abs(m[13]) < 1e-4f && kotlin.math.abs(m[14]) < 1e-4f
+            return !identity
         }
 
         /** Restores the video program/attributes after a cursor overlay pass. */
@@ -358,19 +380,37 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                 try {
                     st.updateTexImage()
                     // Always refresh the transform with the latched buffer: the first decoded
-                    // buffer after startup/reconnect can publish a different Y-flip/orientation
-                    // matrix than later buffers, and caching the first one left the video upside
-                    // down for the whole session on some launches.
-                    st.getTransformMatrix(stMatrix)
-                    var changed = false
-                    for (i in 0 until 16) {
-                        if (stMatrix[i] != loggedTransform[i]) { changed = true; break }
+                    // buffer after startup/reconnect can publish identity before the real Y-flip/
+                    // crop matrix arrives. Never commit that identity matrix (it flips the desktop);
+                    // keep the last good matrix, or wait for the first usable transform.
+                    st.getTransformMatrix(fetchedMatrix)
+                    var usable = isUsableTransform(fetchedMatrix)
+                    if (!usable) {
+                        if (!hasFrame) {
+                            val now = System.nanoTime()
+                            if (firstReleasedNs == 0L) firstReleasedNs = now
+                            // Safety valve for a hypothetical decoder that never sets a transform.
+                            if (now - firstReleasedNs > 750_000_000L) usable = true
+                        }
+                        if (!rejectedTransformLogged) {
+                            rejectedTransformLogged = true
+                            Log.i("LimitlessGl", "deferred unready transform: " + fetchedMatrix.joinToString(","))
+                        }
                     }
-                    if (changed) {
-                        for (i in 0 until 16) loggedTransform[i] = stMatrix[i]
-                        Log.i("LimitlessGl", "video transform: " + stMatrix.joinToString(","))
+                    if (usable) {
+                        var changed = false
+                        for (i in 0 until 16) {
+                            if (fetchedMatrix[i] != loggedTransform[i]) { changed = true; break }
+                        }
+                        if (changed) {
+                            for (i in 0 until 16) {
+                                stMatrix[i] = fetchedMatrix[i]
+                                loggedTransform[i] = fetchedMatrix[i]
+                            }
+                            Log.i("LimitlessGl", "video transform: " + stMatrix.joinToString(","))
+                        }
+                        hasFrame = true
                     }
-                    hasFrame = true
                 } catch (_: Throwable) {
                 }
             }
