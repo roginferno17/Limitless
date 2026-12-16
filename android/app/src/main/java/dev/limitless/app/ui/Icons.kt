@@ -9,9 +9,6 @@ import android.graphics.RectF
 object Icons {
     const val SHOT = 1
     const val CURSOR_LOCK = 2
-    const val PAUSE = 3
-    const val NEXT = 4
-    const val PREV = 5
     const val MUTE = 6
     const val COMBINED_SHOT = 7
     const val CAMERA = 8
@@ -22,7 +19,6 @@ object Icons {
     const val MONITOR = 15
     const val CHEVRON = 16
     const val SPARK = 17
-    const val PLAY = 18
 
     private val stLocal = ThreadLocal.withInitial {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -63,27 +59,6 @@ object Icons {
                 c.drawLine(2.6f, 12f, 5.8f, 12f, st)
                 c.drawLine(18.2f, 12f, 21.4f, 12f, st)
                 c.drawCircle(12f, 12f, 1.3f, fl)
-            }
-            PAUSE -> {
-                c.drawLine(9f, 5.5f, 9f, 18.5f, st)
-                c.drawLine(15f, 5.5f, 15f, 18.5f, st)
-            }
-            PLAY -> {
-                val t = Path()
-                t.moveTo(8f, 4.8f); t.lineTo(19.2f, 12f); t.lineTo(8f, 19.2f); t.close()
-                c.drawPath(t, fl)
-            }
-            NEXT -> {
-                val t = Path()
-                t.moveTo(7f, 5.6f); t.lineTo(15.8f, 12f); t.lineTo(7f, 18.4f); t.close()
-                c.drawPath(t, fl)
-                c.drawLine(18f, 5.6f, 18f, 18.4f, st)
-            }
-            PREV -> {
-                val t = Path()
-                t.moveTo(17f, 5.6f); t.lineTo(8.2f, 12f); t.lineTo(17f, 18.4f); t.close()
-                c.drawPath(t, fl)
-                c.drawLine(6f, 5.6f, 6f, 18.4f, st)
             }
             MUTE -> {
                 val sp = Path()

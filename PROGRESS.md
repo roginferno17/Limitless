@@ -1940,3 +1940,22 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 ### Notes
 - Vanilla Windows now owns window placement, taskbar activation, Show Desktop (Win+D), minimize/restore and cross-DPI transitions; Limitless no longer intercepts or moves windows. Display Lock, Immersive Mode, touch/multi-touch gestures, audio route, camera override, media player, themes, Auto Lite/Power Sync and all non-window features stay intact.
 - No new hooks, shell execution, permissions, driver or Android system changes; all metrics measured. Docs updated (`README.md`, `ARCHITECTURE.md`, `PIPELINE.md`, `protocol/protocol.md`, `PROGRESS.md`, `BENCHMARKS.md`).
+
+## 2026-12-16 - Session 58 (Remove the annoying music/media overlay)
+
+### Request
+- Remove the annoying music overlay.
+
+### Implementation
+- **Android Deck UI (`DashboardView.kt`)**: removed the entire bottom-right `MEDIA` panel (`DeckGeo.mediaPanel`, `drawDeckMedia`, `formatMediaTime`, `mediaSourceName`, `drawRotatedCard`, `drawMediaFace`, `mediaTrack`, `dragSeekMs`, `K_MEDIA_SEEK`, `seekMsFor`, `dragKind == 4` seek path and `onDeck("Media seek", "media_seek", ...)`). Media hit rectangles, album disc animation, now-playing text, progress/seek bar and fanned NEXT/PREV/PLAY-PAUSE cards are gone; the rest of the Deck (hero, rail, mixer, Master Audio/Display/Tablet cards) is unchanged. Removed media parsing from `PcTelemetry.kt` (`MediaInfo`, `PcTelemetry.media`, `mediaObj` parsing) and unused `Icons.PAUSE/PLAY/NEXT/PREV` constants/branches (`Icons.kt`).
+- **Windows host (`windows/src/app/limitless.cpp`, `windows/CMakeLists.txt`)**: removed C++/WinRT SMTC media metadata pipeline (`MediaSnapshot`, `ensureMediaManager`, `queryMedia`, `mediaSeekToMs`, WinRT headers, `windowsapp.lib` pragma, CMake cppwinrt include setup, telemetryThread SMTC init/uninit/query/log and `"media"` JSON field) and removed `media` + `media_seek` Deck RPC branches (unknown-op rejected). Audio routing/volume/mixer, camera, screenshots and other RPCs remain untouched.
+- **Version**: Android **0.4.2 / versionCode 14** (`build.gradle`, `Proto.kt`), host `kTabletAppVersionCode=14`, handshake `"0.4.2"`.
+
+### Verified
+- **Build/package**: RelWithDebInfo host clean; `android\gradlew.bat assembleDebug` clean; full `windows\package.ps1` clean -> **`dist\Limitless.exe` 15,181,312 bytes (14.48 MB)**, SHA-256 `3E46CD7D6E185373D1C051E4602878D59C91099BE9377322DEDE094549D5A9A8`; APK **3,473,566 bytes**, SHA-256 `5EA6D888DD23746914F5E1F1B4CE6AE6E4F1488E14005A39A80C9930FEDC9F42`; runtime prepared 12 embedded files; auto-update 13 -> 14 (`tablet app outdated (versionCode 13); installing bundled APK versionCode=14` -> `tablet app installed from bundled APK`); device `base.apk`, runtime `limitless.apk` and built APK SHA-256 match; `dumpsys package` versionCode=14/versionName=0.4.2; no SMTC `media:` logs at startup; keybind log still 4 shortcuts.
+- **UI**: Deck screenshot (`s58_deck`) shows the hero, rail, mixer and right Master Audio/Display/Tablet cards with **no music panel, no album disc, no progress bar and no transport cards**; Island remains 5 quick tiles; Deck -> Display switch resumed streaming with 0 drops. Host telemetry parses cleanly in the app (mixer/cards update normally).
+- **Streaming sanity (final packaged host + clean APK 14)**: Display 2560x1600@120 NVENC HEVC, sentFps ~108.7-112.7 / devFps ~108.6-113.5, **0 drops**, E2E ~34.2-36.1 ms, adaptive target 25 Mbps, no codec/fps fallback.
+- **Final state**: packaged `dist\Limitless.exe` running (PID 19576), tablet 0.4.2/versionCode 14 (device/runtime/built APK SHA-256 match `5EA6D888...EDC9F42`), Display mode streaming ~109-113 fps / 0 drops / target 25 Mbps / E2E ~34-36 ms; registry `islandTheme=0` (Obsidian), `resolutionMode=1` (2560x1600), `syncMode=0`, `autoLiteMode=0`, legacy `teleportHotkey` untouched/ignored; audio route off/backup empty, immersive OFF, test windows closed, cursor `3200,900`, clip `0,0-4480,1600`.
+
+### Notes
+- Only the music/media overlay and its dead pipeline were removed; audio mixer/SPEAKER OVERRIDE, camera, screenshots, touch gestures, Display Lock, Immersive Mode, themes, Auto Lite/Power Sync and vanilla window behavior remain. No new hooks/permissions/system changes; all measurements real. Docs updated (`README.md`, `ARCHITECTURE.md`, `PIPELINE.md`, `protocol/protocol.md`, `PROGRESS.md`, `BENCHMARKS.md`).

@@ -27,8 +27,7 @@ import kotlin.math.roundToInt
  * Rendered with hardware-accelerated Canvas using bundled Geist / Geist Mono; nothing is streamed.
  * Visual language: obsidian black, burgundy washes, signature crimson accents and clean white
  * instruments. The Control Deck follows the modular reference layout; mode switching happens only
- * through the Limitless Island (no mode header here). The bottom-right panel is a real media player
- * fed by host SMTC metadata with seekable progress and transport controls.
+ * through the Limitless Island (no mode header here).
  */
 class DashboardView(context: Context) : View(context) {
     interface Listener {
@@ -70,8 +69,6 @@ class DashboardView(context: Context) : View(context) {
     private val deckFrameCore = 0xFF0F0B0E.toInt()
     private val masterTrack = RectF()
     private val brightTrack = RectF()
-    private val mediaTrack = RectF()
-    private var dragSeekMs = 0L
     private val appTracks = HashMap<Int, RectF>()
 
     // smooth press feedback (Choreographer only while pressed)
@@ -130,7 +127,7 @@ class DashboardView(context: Context) : View(context) {
         override fun run() {
             if (visibility == VISIBLE && isAttachedToWindow) {
                 invalidate()
-                // Telemetry/media/battery arrive at 1 Hz; repainting at 4 Hz was wasted UI + RenderThread
+                // Telemetry/battery arrive at 1 Hz; repainting at 4 Hz was wasted UI + RenderThread
                 // work. Press animations and drags still invalidate immediately through Choreographer/input.
                 handler.postDelayed(this, 1000)
             }
@@ -227,7 +224,7 @@ class DashboardView(context: Context) : View(context) {
      * Control Deck layout mapped directly from the reference wireframe
      * (64b7d277f909aa5b5084805d0926f82f.jpg): outer casing, spark + vertical rail, large hero
      * with left notch button, inset bottom-right mixer cutout,
-     * right stacked cards (master audio / display / light tablet card) and bottom media fan panel.
+     * right stacked cards (master audio / display / light tablet card).
      */
     private inner class DeckGeo(val u: Float) {
         private val ox = 362f * u
@@ -250,7 +247,6 @@ class DashboardView(context: Context) : View(context) {
         val card1 = rect(507f, 189f, 620f, 330f)
         val card2 = rect(507f, 240f, 620f, 365f)
         val card3 = rect(507f, 290f, 620f, 377f)
-        val mediaPanel = rect(507f, 388f, 620f, 497f)
     }
 
     private fun drawDeck(c: Canvas, u: Float) {
@@ -600,7 +596,6 @@ class DashboardView(context: Context) : View(context) {
         drawDeckMaster(c, g, u)
         drawDeckDisplay(c, g, u)
         drawDeckTablet(c, g, u)
-        drawDeckMedia(c, g, u, pc)
     }
 
     private fun drawDeckKnob(c: Canvas, card: RectF, top: Float, h: Float, u: Float, lit: Boolean) {
@@ -776,171 +771,6 @@ class DashboardView(context: Context) : View(context) {
         }
     }
 
-    private fun formatMediaTime(ms: Long): String {
-        val total = (ms.coerceAtLeast(0L) / 1000L)
-        return String.format(Locale.US, "%d:%02d", total / 60L, total % 60L)
-    }
-
-    private fun mediaSourceName(raw: String): String {
-        val lower = raw.lowercase(Locale.US)
-        return when {
-            lower.contains("spotify") -> "SPOTIFY"
-            lower.contains("brave") -> "BRAVE"
-            lower.contains("msedge") || lower.contains("edge") -> "EDGE"
-            lower.contains("chrome") -> "CHROME"
-            lower.contains("firefox") -> "FIREFOX"
-            lower.contains("zunemusic") || lower.contains("mediaplayer") || lower.contains("wmplayer") -> "MEDIA PLAYER"
-            lower.contains("vlc") -> "VLC"
-            lower.contains("music") -> "MUSIC"
-            lower.contains("opera") -> "OPERA"
-            else -> {
-                val after = raw.substringAfterLast('!').substringAfterLast('\\').substringBefore('?')
-                after.substringBefore('_').substringBefore('.').ifEmpty { "MEDIA" }.uppercase(Locale.US)
-            }
-        }
-    }
-
-    private fun drawDeckMedia(c: Canvas, g: DeckGeo, u: Float, pc: PcTelemetry?) {
-        val r = g.mediaPanel
-        Art.panel(c, r, 50f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt())
-        val m = pc?.media
-        val hasMedia = m != null && (m.title.isNotEmpty() || m.artist.isNotEmpty())
-        val playing = m?.playing == true
-        val duration = m?.durationMs ?: 0L
-        val nowMs = SystemClock.uptimeMillis()
-        val rawPos = if (m == null) 0L else m.positionMs + if (m.playing) (nowMs - m.updatedAtMs).coerceAtLeast(0L) else 0L
-        val pos = if (dragKind == 4) dragSeekMs else rawPos.coerceIn(0L, if (duration > 0L) duration else Long.MAX_VALUE)
-
-        // source header pill
-        val hp = RectF(r.left + 26f * u, r.top + 24f * u, r.left + 206f * u, r.top + 66f * u)
-        Art.fill.shader = null
-        Art.fill.alpha = 255
-        Art.fill.color = deckCream
-        c.drawRoundRect(hp, hp.height() / 2f, hp.height() / 2f, Art.fill)
-        val src = if (m != null && m.source.isNotEmpty()) mediaSourceName(m.source) else "NOW PLAYING"
-        Art.textC(c, Art.fit(src, 11f * u, Fonts.monoMedium, 0.1f, hp.width() - 26f * u), hp.centerX(), hp.centerY(), 11f * u, deckInk, Fonts.monoMedium, Paint.Align.CENTER, 0.1f)
-
-        // album disc + play/pause quick toggle
-        val dcx = r.right - 52f * u
-        val dcy = r.top + 58f * u
-        val dr = 32f * u
-        val discKey = "media:playpause"
-        hits.add(Hit(K_BTN, discKey, RectF(dcx - dr - 8f * u, dcy - dr - 8f * u, dcx + dr + 8f * u, dcy + dr + 8f * u),
-            op = "media", args = "{\"key\":\"playpause\"}", label = "Play / Pause"))
-        val dp = pOf(discKey)
-        c.save()
-        val dsc = 1f - 0.06f * dp
-        c.scale(dsc, dsc, dcx, dcy)
-        Art.fill.shader = RadialGradient(dcx - dr * 0.3f, dcy - dr * 0.35f, dr * 1.25f,
-            intArrayOf(0xFF402B36.toInt(), 0xFF181217.toInt(), 0xFF0E0B10.toInt()), floatArrayOf(0f, 0.65f, 1f), Shader.TileMode.CLAMP)
-        Art.fill.alpha = 255
-        c.drawCircle(dcx, dcy, dr, Art.fill)
-        Art.fill.shader = null
-        c.save()
-        c.rotate(((nowMs / 28L) % 360L).toFloat(), dcx, dcy)
-        Art.stroke.pathEffect = null
-        Art.stroke.color = 0x30FFFFFF
-        Art.stroke.strokeWidth = 1.0f * u
-        c.drawCircle(dcx, dcy, dr * 0.78f, Art.stroke)
-        Art.stroke.color = 0x20FFFFFF
-        c.drawCircle(dcx, dcy, dr * 0.60f, Art.stroke)
-        Art.stroke.color = 0x14FFFFFF
-        c.drawCircle(dcx, dcy, dr * 0.42f, Art.stroke)
-        c.restore()
-        Art.fill.color = if (playing) deckCream else 0xFF2B1F26.toInt()
-        c.drawCircle(dcx, dcy, dr * 0.36f, Art.fill)
-        Icons.draw(c, if (playing) Icons.PAUSE else Icons.PLAY, dcx, dcy, dr * 0.62f, if (playing) deckInk else deckCream, 2.0f * u)
-        Art.stroke.pathEffect = null
-        Art.stroke.color = if (playing) 0x66FF3B66 else 0x44FFFFFF
-        Art.stroke.strokeWidth = 1.4f * u
-        c.drawCircle(dcx, dcy, dr, Art.stroke)
-        c.restore()
-
-        // now playing text
-        val tx = r.left + 26f * u
-        val tr = r.right - 26f * u
-        val title = if (hasMedia) m!!.title.ifEmpty { "UNKNOWN TITLE" } else "NOTHING PLAYING"
-        Art.text(c, Art.fit(title, 19f * u, Fonts.semi, -0.01f, tr - tx), tx, r.top + 100f * u, 19f * u,
-            if (hasMedia) Palette.TEXT else Palette.TEXT_FAINT, Fonts.semi, spacing = -0.01f)
-        val sub = if (!hasMedia) "OPEN A MEDIA APP ON THE PC" else
-            listOf(m!!.artist, m.album).filter { it.isNotEmpty() }.joinToString("  \u00B7  ").ifEmpty { "NOW PLAYING" }
-        Art.text(c, Art.fit(sub, 10.5f * u, Fonts.mono, 0.06f, tr - tx), tx, r.top + 122f * u, 10.5f * u,
-            if (hasMedia) Palette.TEXT_DIM else Palette.TEXT_FAINT, Fonts.mono, spacing = 0.06f)
-
-        // progress bar with seek drag
-        val track = RectF(tx, r.top + 140f * u, tr, r.top + 146f * u)
-        mediaTrack.set(track)
-        hits.add(Hit(K_MEDIA_SEEK, "media:seek", RectF(tx - 12f * u, r.top + 124f * u, tr + 12f * u, r.top + 164f * u)))
-        val frac = if (duration > 0L) (pos.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
-        Art.fill.shader = null
-        Art.fill.alpha = 255
-        Art.fill.color = 0xFF2B1E24.toInt()
-        c.drawRoundRect(track, track.height() / 2f, track.height() / 2f, Art.fill)
-        if (frac > 0f) {
-            val fillR = RectF(track.left, track.top, track.left + maxOf(track.width() * frac, track.height()), track.bottom)
-            Art.fill.shader = LinearGradient(track.left, track.centerY(), track.right, track.centerY(),
-                intArrayOf(Palette.ACCENT, Palette.ACCENT_BRIGHT, Palette.BURGUNDY_BRIGHT),
-                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
-            c.drawRoundRect(fillR, track.height() / 2f, track.height() / 2f, Art.fill)
-            Art.fill.shader = null
-        }
-        if (duration > 0L) {
-            val kx = track.left + track.width() * frac
-            Art.fill.color = if (dragKind == 4) Palette.PINK else Palette.TEXT
-            c.drawCircle(kx, track.centerY(), 5.2f * u, Art.fill)
-        }
-        Art.textC(c, formatMediaTime(if (duration > 0L) pos else 0L), tx, r.top + 160f * u, 9.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.LEFT, 0.04f)
-        Art.textC(c, if (duration > 0L) formatMediaTime(duration) else "--:--", tr, r.top + 160f * u, 9.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.04f)
-
-        // fanned media controls
-        c.save()
-        val clip = Path()
-        clip.addRoundRect(r, 50f * u, 50f * u, Path.Direction.CW)
-        c.clipPath(clip)
-        drawRotatedCard(c, RectF(r.left + 8f * u, r.top + 214f * u, r.left + 162f * u, r.bottom + 12f * u), -18f, 0xFF3B2530.toInt(), u)
-        drawRotatedCard(c, RectF(r.left + 68f * u, r.top + 200f * u, r.left + 240f * u, r.bottom + 12f * u), -10f, 0xFF6E4A58.toInt(), u)
-        drawRotatedCard(c, RectF(r.left + 160f * u, r.top + 188f * u, r.right + 10f * u, r.bottom + 8f * u), -4f, deckCream, u)
-        c.restore()
-        val nextCx = r.left + 55f * u
-        val prevCx = r.left + 150f * u
-        val playCx = r.left + 300f * u
-        val cy = r.bottom - 102f * u
-        hits.add(Hit(K_BTN, "media:next", RectF(r.left + 8f * u, r.top + 186f * u, r.left + 102f * u, r.bottom - 6f * u),
-            op = "media", args = "{\"key\":\"next\"}", label = "Next"))
-        hits.add(Hit(K_BTN, "media:prev", RectF(r.left + 102f * u, r.top + 186f * u, r.left + 208f * u, r.bottom - 6f * u),
-            op = "media", args = "{\"key\":\"prev\"}", label = "Previous"))
-        hits.add(Hit(K_BTN, "media:playpause", RectF(r.left + 208f * u, r.top + 186f * u, r.right - 8f * u, r.bottom - 6f * u),
-            op = "media", args = "{\"key\":\"playpause\"}", label = "Play / Pause"))
-        drawMediaFace(c, nextCx, cy, 21f * u, Icons.NEXT, "NEXT", Palette.TEXT_DIM, pOf("media:next"), u)
-        drawMediaFace(c, prevCx, cy, 21f * u, Icons.PREV, "PREV", Palette.TEXT, pOf("media:prev"), u)
-        drawMediaFace(c, playCx, cy, 30f * u, if (playing) Icons.PAUSE else Icons.PLAY, "PLAY / PAUSE", deckInk, pOf("media:playpause"), u)
-    }
-
-    private fun drawRotatedCard(c: Canvas, rect: RectF, angle: Float, color: Int, u: Float) {
-        c.save()
-        c.rotate(angle, rect.centerX(), rect.centerY())
-        Art.fill.shader = null
-        Art.fill.alpha = 255
-        Art.fill.color = 0x33000000
-        c.drawRoundRect(RectF(rect.left, rect.top + 6f * u, rect.right, rect.bottom + 6f * u), 26f * u, 26f * u, Art.fill)
-        Art.fill.color = color
-        c.drawRoundRect(rect, 26f * u, 26f * u, Art.fill)
-        Art.stroke.pathEffect = null
-        Art.stroke.color = 0x22000000
-        Art.stroke.strokeWidth = 1.0f * u
-        c.drawRoundRect(rect, 26f * u, 26f * u, Art.stroke)
-        c.restore()
-    }
-
-    private fun drawMediaFace(c: Canvas, cx: Float, cy: Float, iconSize: Float, icon: Int, label: String, color: Int, p: Float, u: Float) {
-        c.save()
-        val sc = 1f - 0.07f * p
-        c.scale(sc, sc, cx, cy)
-        Icons.draw(c, icon, cx, cy, iconSize, color, 2.1f * u)
-        c.restore()
-        Art.textC(c, label, cx, cy + 32f * u, 9.5f * u, color, Fonts.monoMedium, Paint.Align.CENTER, 0.1f)
-    }
-
     // ------------------------------------------------------------------ entry points / input
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -996,11 +826,6 @@ class DashboardView(context: Context) : View(context) {
                         K_MASTER_SLIDER -> beginDrag(1, -1, AppState.masterVolume, x)
                         K_BRIGHT_SLIDER -> beginDrag(2, -1, AppState.tabletBrightness, x)
                         K_APP_SLIDER -> pendingAppPid = h.pid // tap = mute, horizontal drag = volume
-                        K_MEDIA_SEEK -> {
-                            dragKind = 4
-                            dragSeekMs = seekMsFor(x)
-                            invalidate()
-                        }
                     }
                 }
                 startAnim()
@@ -1086,12 +911,6 @@ class DashboardView(context: Context) : View(context) {
         return (((x - track.left) / track.width()).coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
     }
 
-    private fun seekMsFor(x: Float): Long {
-        val dur = PcTelemetryStore.latest?.media?.durationMs ?: 0L
-        if (dur <= 0L || mediaTrack.width() <= 1f) return 0L
-        val frac = ((x - mediaTrack.left) / mediaTrack.width()).coerceIn(0f, 1f)
-        return (dur * frac).toLong()
-    }
 
     private fun updateDrag(x: Float, force: Boolean) {
         val now = SystemClock.uptimeMillis()
@@ -1126,13 +945,7 @@ class DashboardView(context: Context) : View(context) {
                 }
                 sendApp(dragPid, v, force)
             }
-            4 -> {
-                val v = seekMsFor(x)
-                if (v != dragSeekMs) {
-                    dragSeekMs = v
-                    invalidate()
-                }
-            }
+
         }
     }
 
@@ -1170,7 +983,6 @@ class DashboardView(context: Context) : View(context) {
                     appOverrideUntil = SystemClock.uptimeMillis() + 1600
                     sendApp(dragPid, dragVal, true)
                 }
-                4 -> listener?.onDeck("Media seek", "media_seek", "{\"positionMs\":$dragSeekMs}")
             }
         }
         dragKind = 0
@@ -1194,6 +1006,5 @@ class DashboardView(context: Context) : View(context) {
         private const val K_BRIGHT_SLIDER = 3
         private const val K_APP_SLIDER = 4
         private const val K_MASTER_MUTE = 5
-        private const val K_MEDIA_SEEK = 6
     }
 }

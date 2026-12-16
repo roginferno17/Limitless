@@ -30,7 +30,7 @@
 | Mode | Video | Native UI | Notes |
 |---|---|---|---|
 | Display (mode 0) | live HEVC stream | none | default; cursor overlay + Island |
-| Control Deck (mode 2) | **suspended** (0 encode/decode) | Control Deck canvas | full native deck with media player |
+| Control Deck (mode 2) | **suspended** (0 encode/decode) | Control Deck canvas | full native deck |
 
 The old Performance tab (mode 1) was removed completely in Session 44 (it showed misleading stream FPS
 as "PC FPS" and is gone from protocol, host console, Island, Android UI and telemetry labels). Hybrid
@@ -154,7 +154,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.4.1 (versionCode 13; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.4.2 (versionCode 14; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms) and `GetCursorInfo` only when connected; telemetry caches friendly exe names (icons already cached); host console repaints 1 Hz only while visible;
@@ -165,7 +165,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   transform, clears/sets viewport only when letterboxing or geometry changes, and only calls updateTexImage/draw/swap
   when the decoder released a frame at the previous vsync (still releasing one decoded buffer per vsync; identical
   displayed-frame timing, skips empty vsyncs at <120 fps); `VideoDecoder` reuses its pump runnable; `VideoServer`
-  reuses its header ByteBuffer; `DashboardView` ticks at 1 Hz (matching 1 Hz telemetry/media/battery), stops when
+  reuses its header ByteBuffer; `DashboardView` ticks at 1 Hz (matching 1 Hz telemetry/battery), stops when
   GONE/detached and caches Art background gradient shaders; MainActivity coalesces host cursor packets into one
   pending UI update (freshest sample wins). Sync/Desktop Host threads are named via `SetThreadDescription` for
   Task Manager/ETW diagnostics. **Session 52 (Island transitions)**: `IslandView` replaced per-frame full
@@ -275,7 +275,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   per-display current tracking, Island `TELEPORT`, `window_teleport`/`move_window` RPCs and Deck `move_window`
   are gone). Windows owns placement, minimize/restore, Show Desktop and DPI transitions natively; the touch
   gesture engine still sends standard `Win+D` on 3-finger swipe down. Display Lock, Immersive Mode, audio,
-  camera, media, themes, Auto Lite/Power Sync and touch gestures are unchanged.
+  camera, themes, Auto Lite/Power Sync and touch gestures are unchanged.
 - **Immersive Mode (Session 50 full work-area fix)**: host `immersive {}` hides every `Shell_SecondaryTrayWnd` on the
   Tablet/VDD monitor AND expands that monitor's work area to the full monitor rect via
   `SystemParametersInfoW(SPI_SETWORKAREA, 0, &monitorRect, 0)` (no SENDCHANGE so Explorer does not re-assert the
@@ -344,34 +344,24 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 - Pointer Bridge (video suspended): PC pointer events over the confirmed Tablet/VDD display are forwarded as
   schema-fixed `Touch` packets into the Control Deck view (`DashboardView.remoteTouch`); no extra hook is installed.
 
-## 8. Telemetry & media session (Performance tab removed)
+## 8. Telemetry session (Performance tab and media overlay removed)
 
 The host telemetry thread still samples CPU/RAM/battery/ping/NVML GPU/stream/audio/displayLock/immersive
 into the 1 Hz JSON envelope (host console board uses its own atomics). After the Session 44 removal of the
 Performance tab, the tablet parser (`PcTelemetryStore`) keeps only what the native UI consumes: `stream.live`,
 `stream.sendFps`, `stream.latencyMs`, `activeApp`, `audio.master/muted/mixer` (also mirrored into `AppState`),
-`immersive`, `displayLock.{active,target}` and `media`; the unused GPU/CPU/RAM/FPS-history fields and
+`immersive` and `displayLock.{active,target}`; the unused GPU/CPU/RAM/FPS-history fields and
 Performance charts were deleted from Android. `DashboardView` no longer contains any FPS/Performance dashboard.
 
-**Media player (Session 44)**: the host owns a C++/WinRT `Windows.Media.Control.GlobalSystemMediaTransportControls
-SessionManager` (created on the MTA telemetry thread), queries the current SMTC session each second (title, artist,
-album artist fallback, album, source AUMID, playback status, position/duration timeline, can-play/next/prev/seek
-controls) and emits a `"media": { ... }` object (or `null` when no session) in PC telemetry. Tablet `DashboardView`
-renders it in the Deck's bottom-right **MEDIA** panel: source pill (`mediaSourceName` maps AUMID to BRAVE/SPOTIFY/
-EDGE/CHROME/...), spinning album disc showing play/pause state + play/pause toggle, now-playing title and
-artist/album line, live-extrapolated progress bar with drag-to-seek (`media_seek {"positionMs":n}`), elapsed/total
-times, and the fanned NEXT / PREV / PLAY-PAUSE cards. `media_seek` validates one non-negative millisecond value
-(<= 7 days), clamps to the current session duration and calls `TryChangePlaybackPositionAsync`; transport keys keep
-using `SendInput` media VKs (`media`). No media data is fabricated: no active session shows NOTHING PLAYING.
+**Media overlay removed (Session 58)**: the Deck bottom-right MEDIA panel (source pill, album disc, progress bar/seek drag, fanned NEXT/PREV/PLAY-PAUSE transport cards), host C++/WinRT SMTC metadata polling (`Windows.Media.Control`), telemetry `media`, `media`/`media_seek` RPCs, Android `MediaInfo`/media parsing and the unused PAUSE/PLAY/NEXT/PREV icons were removed. Telemetry now omits `media`; the host no longer includes WinRT projections or links `windowsapp.lib`.
 
 ## 9. Control Deck
 
 - RPC over control channel: `{id, op, args}` -> `{id, ok, error}`; whitelist ops only, strict flat JSON schemas.
 - Ops: launch app, open URL/folder, master volume `volume` / `set_volume` / `set_mute` / `mute_toggle` via
   `IAudioEndpointVolume`, `set_app_volume` / `set_app_mute` via `ISimpleAudioVolume`, `audio_to_tablet`,
-  `immersive`, media keys (`media`: prev/playpause/next/stop), `media_seek`
-  (`{"positionMs":0..604800000}` via SMTC `TryChangePlaybackPositionAsync`), screenshot (`screenshot` cursor display,
-  `screenshot_combined` virtual desktop; WIC PNG), task_manager, display_lock, power_profile,
+  `immersive`, screenshot (`screenshot` cursor display, `screenshot_combined` virtual desktop; WIC PNG),
+  task_manager, display_lock, power_profile,
   sleep/restart/shutdown (explicit `{"confirm":true}`), stream_stop/start, mic_mute/asus_profile (N/A).
   Nothing is passed to a shell.
 - Deck (mode 2, reference layout `64b7d277f909aa5b5084805d0926f82f.jpg`, updated Session 44): no mode header/tabs -
@@ -386,8 +376,7 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
   - right column: link pill; overlapping stacked cards = **MASTER AUDIO** (volume %, mute disc, iPhone-style
     white-fill capsule slider with inline volume/mute icon, knob capsule),
     **DISPLAY** (compact LOCK + IMMERSIVE glass toggle buttons), light cream **TABLET** card (36-px-tall brightness
-    capsule slider with sun icon, battery/charging, temp/current/refresh/stream rows); bottom-right **MEDIA** player (album disc, source pill,
-    title/artist/album, seekable progress, fanned NEXT/PREV/PLAY-PAUSE cards);
+    capsule slider with sun icon, battery/charging, temp/current/refresh/stream rows);
   - footer echoes link state / action results / `EXPAND BEYOND THE LIMITS.`
 - All deck/tile/card controls are touch-interactive and PC-mouse-interactive; action results echo in the footer.
   Tablet brightness is device-local via fullscreen `LayoutParams.screenBrightness` (5-100%, persisted in
@@ -397,12 +386,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 13 / 0.4.1), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 14 / 0.4.2), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
   (Release, static MSVC CRT via `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`, only Windows system DLL imports).
-  Output: `dist\Limitless.exe` (~14.5 MB; links `windowsapp.lib` for C++/WinRT SMTC media metadata) + Desktop shortcut `Limitless.lnk`.
+  Output: `dist\Limitless.exe` (~14.5 MB) + Desktop shortcut `Limitless.lnk`.
 - **Runtime extraction**: `prepareRuntimePayload()` runs before anything else on startup, compares the embedded
   stamp resource with `%LOCALAPPDATA%\Limitless\runtime\.stamp` (or checks file sizes), and writes the payload to
   `runtime\` (`fonts\*`, `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `limitless.apk`, `limitless_camtool.exe`,
@@ -414,12 +403,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 13 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 14 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.4.1 / versionCode 13; handshake appVersion string updated to 0.4.1.
+  app version is 0.4.2 / versionCode 14; handshake appVersion string updated to 0.4.2.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
@@ -458,7 +447,7 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   no separate knob, adaptive dark/white inline icon, press glow) used by Deck master/brightness, Island
   master/brightness and Island app mixer (Session 51); `Art.switch()` draws pill switches; `Art.mark()` is the infinity loop. Used
   across `DashboardView` (Deck) and `IslandView` (liquid-glass panel/tiles/cards). `AppIcons` decodes/caches host-sent mixer PNG icons.
-  `Icons` keeps only the icons actually drawn (PLAY added for the media player; dead branches removed in Session 42).
+  `Icons` keeps only the icons actually drawn (media and teleport icons removed in Sessions 57-58; dead branches removed in Session 42).
 - **Windows host (`limitless.cpp`)**: Direct2D console recolored to match: obsidian background with a subdued
   burgundy header wave, dark DWM caption (`RGB 13,10,12`), dark panels with dark hairlines, white capsule CTA with dark
   ink + crimson trailing circle, gradient crimson->burgundy benchmark hero, dark active pills, white status text and

@@ -1,6 +1,5 @@
 package dev.limitless.app.core
 
-import android.os.SystemClock
 import org.json.JSONObject
 
 data class MixerApp(
@@ -13,30 +12,12 @@ data class MixerApp(
     val icon: String?
 )
 
-data class MediaInfo(
-    val title: String,
-    val artist: String,
-    val album: String,
-    val source: String,
-    val status: String,
-    val positionMs: Long,
-    val durationMs: Long,
-    val canPlayPause: Boolean,
-    val canNext: Boolean,
-    val canPrev: Boolean,
-    val canSeek: Boolean,
-    val updatedAtMs: Long = SystemClock.uptimeMillis()
-) {
-    val playing: Boolean get() = status == "playing" || status == "changing"
-}
-
 data class PcTelemetry(
     val sendFps: Double?,
     val streamLatencyMs: Double?,
     val activeApp: String?,
     val streamLive: Boolean = false,
-    val mixer: List<MixerApp> = emptyList(),
-    val media: MediaInfo? = null
+    val mixer: List<MixerApp> = emptyList()
 )
 
 object PcTelemetryStore {
@@ -114,28 +95,13 @@ object PcTelemetryStore {
             val immersive = o.bool("immersive") ?: false
             val lockActive = lock?.bool("active") ?: false
             val lockTarget = lock?.str("target")
-            val mediaObj = o.optJSONObject("media")
-            val mediaStatus = mediaObj?.str("status") ?: "none"
-            val media = if (mediaObj == null || mediaStatus == "none" || mediaStatus == "closed") null else MediaInfo(
-                title = mediaObj.str("title") ?: "",
-                artist = mediaObj.str("artist") ?: "",
-                album = mediaObj.str("album") ?: "",
-                source = mediaObj.str("source") ?: "",
-                status = mediaStatus,
-                positionMs = (mediaObj.num("positionMs") ?: 0.0).toLong().coerceAtLeast(0L),
-                durationMs = (mediaObj.num("durationMs") ?: 0.0).toLong().coerceAtLeast(0L),
-                canPlayPause = mediaObj.bool("canPlayPause") ?: true,
-                canNext = mediaObj.bool("canNext") ?: false,
-                canPrev = mediaObj.bool("canPrev") ?: false,
-                canSeek = mediaObj.bool("canSeek") ?: false
-            )
+
             latest = PcTelemetry(
                 sendFps = if (live) stream?.num("sendFps") else null,
                 streamLatencyMs = if (live) stream?.num("latencyMs") else null,
                 activeApp = o.str("activeApp"),
                 streamLive = live,
-                mixer = mixer,
-                media = media
+                mixer = mixer
             )
             if (audioMaster != null) {
                 AppState.masterVolume = audioMaster.coerceIn(0, 100)

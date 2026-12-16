@@ -40,8 +40,6 @@
 #include <mmreg.h>
 #include <ksmedia.h>
 #include <wrl/client.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Media.Control.h>
 
 #include "vcam/cam_shared.h"
 
@@ -86,11 +84,9 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "uuid.lib")
-#pragma comment(lib, "windowsapp.lib")
 
 using Microsoft::WRL::ComPtr;
 
-static bool mediaSeekToMs(double positionMs, std::string& msg);
 
 // ============================================================================ globals
 static const char* kSerial = "dd5697a0";
@@ -152,7 +148,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 13; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 14; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -303,7 +299,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.4.1", 5);
+            memcpy(hs + 12, "0.4.2", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -5105,25 +5101,6 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
                 msg = ok ? (muted ? "muted" : "unmuted") : "mute failed";
             }
         }
-    } else if (op == "media") {
-        std::string k;
-        if (!needStr("key", k) || (k != "prev" && k != "playpause" && k != "next" && k != "stop")) {
-            msg = "media blocked: invalid key";
-        } else {
-            WORD vk = VK_MEDIA_PLAY_PAUSE;
-            if (k == "next") vk = VK_MEDIA_NEXT_TRACK;
-            else if (k == "prev") vk = VK_MEDIA_PREV_TRACK;
-            else if (k == "stop") vk = VK_MEDIA_STOP;
-            ok = keyTap(vk);
-            msg = ok ? ("media " + k) : "media failed (SendInput blocked)";
-        }
-    } else if (op == "media_seek") {
-        double posMs = 0;
-        if (!needNum("positionMs", posMs) || posMs < 0 || posMs > 604800000.0) {
-            msg = "media_seek blocked: invalid args";
-        } else {
-            ok = mediaSeekToMs(posMs, msg);
-        }
     } else if (op == "task_manager") {
         if (!noArgs()) msg = "task_manager blocked: invalid args";
         else {
@@ -7561,108 +7538,6 @@ static std::string jsonEscape(const std::string& s) {
     return o;
 }
 
-// ============================================================================ media session metadata (SMTC)
-struct MediaSnapshot {
-    bool valid = false;
-    std::string title, artist, album, source, status = "none";
-    long long positionMs = 0, durationMs = 0;
-    bool canPlayPause = false, canNext = false, canPrev = false, canSeek = false;
-};
-
-static bool ensureMediaManager(winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager& mgr) {
-    if (mgr) return true;
-    try {
-        mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-        return static_cast<bool>(mgr);
-    } catch (const winrt::hresult_error& e) {
-        static bool logged = false;
-        if (!logged) { logged = true; llog("media: SMTC manager failed: " + winrt::to_string(e.message())); }
-        mgr = nullptr;
-        return false;
-    } catch (...) {
-        static bool logged = false;
-        if (!logged) { logged = true; llog("media: SMTC manager failed: unknown exception"); }
-        mgr = nullptr;
-        return false;
-    }
-}
-
-static MediaSnapshot queryMedia(winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager& mgr) {
-    MediaSnapshot m;
-    try {
-        if (!ensureMediaManager(mgr)) return m;
-        auto session = mgr.GetCurrentSession();
-        if (!session) return m;
-        auto props = session.TryGetMediaPropertiesAsync().get();
-        auto pb = session.GetPlaybackInfo();
-        auto tl = session.GetTimelineProperties();
-        auto controls = pb.Controls();
-        m.title = winrt::to_string(props.Title());
-        m.artist = winrt::to_string(props.Artist());
-        if (m.artist.empty()) m.artist = winrt::to_string(props.AlbumArtist());
-        m.album = winrt::to_string(props.AlbumTitle());
-        m.source = winrt::to_string(session.SourceAppUserModelId());
-        using St = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
-        auto st = pb.PlaybackStatus();
-        if (st == St::Playing) m.status = "playing";
-        else if (st == St::Paused) m.status = "paused";
-        else if (st == St::Changing) m.status = "changing";
-        else if (st == St::Stopped) m.status = "stopped";
-        else if (st == St::Opened) m.status = "opened";
-        else m.status = "closed";
-        auto posTicks = (tl.Position() - tl.StartTime()).count();
-        auto durTicks = (tl.EndTime() - tl.StartTime()).count();
-        m.positionMs = posTicks > 0 ? posTicks / 10000 : 0;
-        m.durationMs = durTicks > 0 ? durTicks / 10000 : 0;
-        if (m.durationMs > 0 && m.positionMs > m.durationMs) m.positionMs = m.durationMs;
-        try {
-            m.canPlayPause = controls.IsPlayPauseToggleEnabled() || controls.IsPlayEnabled() || controls.IsPauseEnabled();
-            m.canNext = controls.IsNextEnabled();
-            m.canPrev = controls.IsPreviousEnabled();
-            m.canSeek = controls.IsPlaybackPositionEnabled();
-        } catch (...) {
-            m.canPlayPause = true;
-        }
-        m.valid = true;
-    } catch (const winrt::hresult_error& e) {
-        static bool logged = false;
-        if (!logged) { logged = true; llog("media: SMTC query failed: " + winrt::to_string(e.message())); }
-        m = MediaSnapshot{};
-    } catch (...) {
-        static bool logged = false;
-        if (!logged) { logged = true; llog("media: SMTC query failed: unknown exception"); }
-        m = MediaSnapshot{};
-    }
-    return m;
-}
-
-static bool mediaSeekToMs(double positionMs, std::string& msg) {
-    bool inited = false;
-    bool ok = false;
-    try {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        inited = true;
-        auto mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-        auto session = mgr ? mgr.GetCurrentSession() : nullptr;
-        if (session) {
-            auto tl = session.GetTimelineProperties();
-            auto start = tl.StartTime();
-            auto durTicks = (tl.EndTime() - start).count();
-            long long targetTicks = (long long)(positionMs * 10000.0);
-            if (durTicks > 0 && targetTicks > durTicks) targetTicks = durTicks;
-            if (targetTicks < 0) targetTicks = 0;
-            ok = session.TryChangePlaybackPositionAsync(targetTicks).get();
-        }
-    } catch (...) {
-        ok = false;
-    }
-    if (inited) {
-        try { winrt::uninit_apartment(); } catch (...) {}
-    }
-    msg = ok ? ("media seek " + std::to_string((long long)positionMs) + " ms") : "media seek unavailable";
-    return ok;
-}
-
 static std::string foregroundProcessName() {
     HWND fg = GetForegroundWindow();
     if (!fg) return "";
@@ -7688,14 +7563,6 @@ static std::string foregroundProcessName() {
 static void telemetryThread() {
 
     setCurrentThreadName(L"Telemetry");    g_nvml.load();
-    bool winrtInited = false;
-    try {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        winrtInited = true;
-    } catch (...) {
-    }
-    winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager mediaMgr{nullptr};
-    std::string lastMediaLog;
     ULARGE_INTEGER prevIdle{}, prevKernel{}, prevUser{};
     GetSystemTimes((FILETIME*)&prevIdle, (FILETIME*)&prevKernel, (FILETIME*)&prevUser);
     while (g_app.running.load() && !g_telStop.load()) {
@@ -7843,26 +7710,6 @@ static void telemetryThread() {
         json += ",\"immersive\":" + std::string(g_immersive.load() ? "true" : "false");
         json += ",\"displayLock\":{\"active\":" + std::string(dlActive ? "true" : "false") + ",\"target\":\"" + jsonEscape(lockTarget) + "\"}";
 
-        MediaSnapshot media = queryMedia(mediaMgr);
-        {
-            std::string key = media.valid ? (media.title + " | " + media.artist + " | " + media.status) : std::string("none");
-            if (key != lastMediaLog) {
-                lastMediaLog = key;
-                llog("media: " + key + (media.valid ? (" pos=" + std::to_string(media.positionMs) + "/" + std::to_string(media.durationMs)) : ""));
-            }
-        }
-        if (media.valid) {
-            json += ",\"media\":{\"title\":\"" + jsonEscape(media.title) + "\",\"artist\":\"" + jsonEscape(media.artist) +
-                    "\",\"album\":\"" + jsonEscape(media.album) + "\",\"source\":\"" + jsonEscape(media.source) +
-                    "\",\"status\":\"" + media.status + "\",\"positionMs\":" + std::to_string(media.positionMs) +
-                    ",\"durationMs\":" + std::to_string(media.durationMs) +
-                    ",\"canPlayPause\":" + (media.canPlayPause ? "true" : "false") +
-                    ",\"canNext\":" + (media.canNext ? "true" : "false") +
-                    ",\"canPrev\":" + (media.canPrev ? "true" : "false") +
-                    ",\"canSeek\":" + (media.canSeek ? "true" : "false") + "}";
-        } else {
-            json += ",\"media\":null";
-        }
         json += "}";
         sendTelemetry(json);
         int pollTick = 0;
@@ -7875,9 +7722,7 @@ static void telemetryThread() {
             if ((++pollTick % 2) == 0) sendAudioLevel(false);
         }
     }
-    if (winrtInited) {
-        try { winrt::uninit_apartment(); } catch (...) {}
-    }
+
 }
 
 // ============================================================================ connection management (UI thread)
