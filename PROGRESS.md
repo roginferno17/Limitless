@@ -2235,3 +2235,28 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 
 ### Final state
 - Packaged `dist\Limitless.exe` PID 19732 running, tablet 0.4.10/versionCode 22, OpenCode foreground; temp relaunch video/screenshot/test artifacts removed; cursor/clip and registry left intact (`3200,900`, clip `0,0–3840,1200`, audio FX BASS BOOST values unchanged).
+
+## 2026-12-17 - Session 69 (Fix double cursor while dragging windows from PC to tablet)
+
+### Request
+- "while dragging the window from pc to tablet, onto the tablet screen i can still see 2 cursors at a time".
+
+### Root cause
+- The tablet cursor overlay (GL cursor inside `VideoGlView`) is low-latency and normally the only cursor on the tablet because DXGI desktop capture of the VDD excludes the pointer.
+- While Windows is in a native window move/size loop, however, DWM/IddCx composites the pointer into the captured VDD desktop surface itself (confirmed by host-overlay-disabled experiments: cursor absent in tablet capture when left button is up over the same title bar, present in the captured video while the left button is held on the title bar / dragging, and absent on client-area button hold). With the GL overlay still enabled, the tablet showed both the captured move-loop cursor and the host GL overlay cursor at slightly different positions during the drag.
+
+### Implementation (`windows/src/app/limitless.cpp`)
+- Added `foregroundWindowUsesCapturedCursor(pt, ldown)` using documented Win32 polling only (`GetForegroundWindow`, `GetWindowThreadProcessId`, `GetGUIThreadInfo` flags `GUI_INMOVESIZE` / `hwndMoveSize`, plus classic titlebar pending-drag detection via `hwndCapture` + `GetTitleBarInfo` rect while left button down). No hooks, no UIA, no new privileges.
+- Cursor thread computes this only while connected, cursor shown, and pointer on tablet; when true it suppresses the GL cursor overlay (`visible=false` in `CursorState`) so only the captured video cursor remains, moving in lockstep with the dragged window. After the loop ends, overlay restoration is held for a 70 ms drain grace so already-captured frames containing the composited cursor clear the video pipeline before the GL cursor returns.
+- Transition logs: `cursor: window move/size loop on tablet -> overlay suppressed (video cursor only)` / `cursor: window move/size loop ended -> overlay restored`.
+- Version bump: Android `0.4.11` / `versionCode 23`, host `kTabletAppVersionCode=23`, handshake `"0.4.11"`; no wire protocol changes. Android code unchanged.
+
+### Verified
+- **Root-cause experiment (dev host overlay disabled via temporary source patch, reverted)**: tablet `screencap` with cursor over test WinForms window showed zero overlay/captured cursor with button up; one cursor embedded in captured video while left button held on titlebar (`GetGUIThreadInfo` shows `hwndCapture`, then `GUI_INMOVESIZE`/`hwndMoveSize` once dragging); no cursor in capture for client-area button hold with `SetCapture`.
+- **Before fix (drag4 screen recording, 108 fps)**: dragging a temporary topmost `Limitless Drag Test` window from laptop (300,250) to tablet via relative mouse moves produced **two cursor arrows** on the tablet title bar from frame 172 onward (captured video cursor + GL overlay), confirmed in cropped frame 180 and multi-frame montage.
+- **After fix (drag6/drag7 tests with final logic)**: host logged `cursor: window move/size loop on tablet -> overlay suppressed (video cursor only)` at drag start and `cursor: window move/size loop ended -> overlay restored` after release; 108 fps tablet screen-recording frames during the full drag (frames 140-280) show **a single cursor** on the title bar throughout (no second arrow), and hold/post-release 2560x1600 screenshots show one crisp cursor during the drag (captured video cursor) and one crisp cursor after release (GL overlay restored). Temporary test window/scripts/recordings removed.
+- **Package/build**: clean RelWithDebInfo host, Android `assembleDebug`, full `windows\package.ps1`; **`dist\Limitless.exe` 15,243,264 bytes (14.54 MB)** SHA-256 `CAE4A6912A4D27B008C3AFA95F8122D88B0D8AB5F14A68146D5E78D218B4DE48`; **APK 3,432,446 bytes** (versionCode 23 / 0.4.11) SHA-256 `cc43b43b558df5fa5cc0933ba530c45f41c0cf183938d2eaeb11829e416b7459`; runtime extracted 12 files; device `base.apk`, runtime `limitless.apk`, built APK hashes all match; `dumpsys` versionCode=23 / versionName=0.4.11; packaged host PID 17988 running.
+- **Streaming**: final packaged host Display 1920x1200@120 NVENC HEVC `sentFps 119.7-119.9`, `devFps 119.9-120.1`, **0 drops**, inflight 5, E2E ~35.8-42.4 ms at sampled stats; no errors/exceptions.
+
+### Final state
+- Packaged `dist\Limitless.exe` (PID 17988) running, tablet 0.4.11/versionCode 23, Display streaming ~120 fps / 0 drops; temp drag test window/scripts/recordings/screenshots removed; cursor `3200,900`, clip `0,0-3840,1200`; registry audio FX BASS BOOST values and other settings unchanged; OpenCode foreground restored.

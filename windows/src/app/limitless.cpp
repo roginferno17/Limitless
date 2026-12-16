@@ -149,7 +149,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 22; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 23; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -300,7 +300,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.4.10", 7);
+            memcpy(hs + 12, "0.4.11", 7);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -7406,6 +7406,32 @@ static uint8_t cursorShapeCode(HCURSOR h, const StdCursors& s) {
     if (h == s.no) return 12;
     return 0; // arrow / unknown custom cursor / wait & app-starting (stay arrow)
 }
+
+// Windows composites the pointer into the VDD desktop capture while the foreground window is in a
+// native move/size loop (or has captured the mouse on its classic title bar before the move
+// threshold). Drawing the low-latency GL overlay during that loop shows two cursors on the tablet;
+// suppress the overlay there so the single captured cursor moves in lockstep with the dragged window.
+static bool foregroundWindowUsesCapturedCursor(const POINT& pt, bool ldown) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+    if (!tid) return false;
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (!GetGUIThreadInfo(tid, &gti)) return false;
+    if ((gti.flags & GUI_INMOVESIZE) != 0 || gti.hwndMoveSize != nullptr) return true;
+    if (!ldown || !gti.hwndCapture) return false;
+    HWND root = GetAncestor(fg, GA_ROOT);
+    if (!root) root = fg;
+    HWND capRoot = GetAncestor(gti.hwndCapture, GA_ROOT);
+    if (gti.hwndCapture != root && gti.hwndCapture != fg && capRoot != root) return false;
+    TITLEBARINFO tbi{};
+    tbi.cbSize = sizeof(tbi);
+    if (!GetTitleBarInfo(root, &tbi)) return false;
+    if ((tbi.rgstate[0] & STATE_SYSTEM_INVISIBLE) != 0) return false;
+    if (tbi.rcTitleBar.left >= tbi.rcTitleBar.right || tbi.rcTitleBar.top >= tbi.rcTitleBar.bottom) return false;
+    return PtInRect(&tbi.rcTitleBar, pt) != FALSE;
+}
 static std::atomic<HWND> g_tabletPromotedZ{nullptr};
 
 static void demoteTabletPromotedZ() {
@@ -7468,6 +7494,8 @@ static void cursorSenderThread() {
     HWND lastSeenFg = GetForegroundWindow();
     bool prevCursorShown = true;
     bool prevBracketChord = false;
+    bool prevCapturedMoveCursor = false;
+    uint64_t capturedMoveCursorUntilMs = 0;
     bool nativeMouseDown = false;
     int nativeLastX = -1, nativeLastY = -1;
     int lastUiMode = -1;
@@ -7547,6 +7575,21 @@ static void cursorSenderThread() {
         };
         bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         bool rdown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        bool capturedMoveCursorNow = false;
+        if (connectedNow && cursorShown && havePt && onTabletPt)
+            capturedMoveCursorNow = foregroundWindowUsesCapturedCursor(pt, ldown);
+        // Keep the overlay suppressed briefly after the loop ends so video frames already captured
+        // with the composited move-loop cursor have drained before the GL cursor returns.
+        if (capturedMoveCursorNow) capturedMoveCursorUntilMs = tickNow + 70ULL;
+        bool capturedMoveCursor = capturedMoveCursorNow || tickNow < capturedMoveCursorUntilMs;
+        if (capturedMoveCursor != prevCapturedMoveCursor) {
+            prevCapturedMoveCursor = capturedMoveCursor;
+            if (havePt && onTabletPt) {
+                llog(capturedMoveCursor
+                     ? "cursor: window move/size loop on tablet -> overlay suppressed (video cursor only)"
+                     : "cursor: window move/size loop ended -> overlay restored");
+            }
+        }
         const bool islandOpenNow = g_app.islandExpanded.load();
         if ((ldown && !prevLButton) || (rdown && !prevRButton)) {
             g_tbInputEpoch.fetch_add(1, std::memory_order_acq_rel);
@@ -7698,7 +7741,7 @@ static void cursorSenderThread() {
         if (havePt && connectedNow) {
             int sx, sy;
             screenToStream(pt.x, pt.y, sx, sy);
-            bool visible = cursorShown && pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();
+            bool visible = cursorShown && pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load() && !capturedMoveCursor;
             if (sx != g_lastCursorX.load() || sy != g_lastCursorY.load() || (int)visible != g_lastCursorVis.load() || (int)cursorShape != g_lastCursorShape.load()) {
                 uint8_t p[8] = {};
                 putU16(p, (uint16_t)(int16_t)sx);
