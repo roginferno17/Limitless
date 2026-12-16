@@ -46,11 +46,16 @@ class VideoDecoder(
     private var configData: ByteArray? = null
     private var configDirty: Boolean = false
     private val pending = ArrayDeque<Frame>()
-    private class OutBuf(val index: Int, val seq: Long)
-    private val outQueue = ArrayDeque<OutBuf>()
     private var inFlight = 0 // frames submitted to codec but not yet released to the display
-    private val frameMap = HashMap<Long, Long>() // seq -> captureUs
-    private val queuedMap = HashMap<Long, Long>() // seq -> queue time (device us)
+    // Primitive rings (seq/presentation order is FIFO): no per-frame OutBuf/Long boxing/HashMap churn.
+    private val captureRing = LongArray(64)
+    private val captureSeq = LongArray(64) { Long.MIN_VALUE }
+    private val queueTimeRing = LongArray(64)
+    private val queueSeq = LongArray(64) { Long.MIN_VALUE }
+    private val outIndexRing = IntArray(64)
+    private val outSeqRing = LongArray(64)
+    private var outHead = 0
+    private var outCount = 0
     @Volatile private var stopped = false
     private var pendingReset = false // set from codec callbacks; applied on the video thread to avoid callback-thread deadlocks
     private val pumpRunnable = Runnable { synchronized(lock) { pumpLocked() } }
@@ -78,8 +83,16 @@ class VideoDecoder(
                 // (releaseNextFrame). That keeps SurfaceTexture single-frame in flight, in sequence, at
                 // the panel cadence with no async drops/reordering.
                 stats.decoded = stats.decoded + 1
-                outQueue.addLast(OutBuf(index, info.presentationTimeUs))
-                lock.notifyAll()
+                if (outCount >= 64) {
+                    // Should never happen with small credit/in-flight caps; keep codec healthy if it does.
+                    try { mc.releaseOutputBuffer(index, false) } catch (_: Throwable) {}
+                } else {
+                    val slot = (outHead + outCount) and 63
+                    outIndexRing[slot] = index
+                    outSeqRing[slot] = info.presentationTimeUs
+                    outCount++
+                    lock.notifyAll()
+                }
             }
         }
 
@@ -270,8 +283,11 @@ class VideoDecoder(
                 if (stats.awaitKey) stats.awaitKey = false
                 c.queueInputBuffer(idx, 0, f.size, f.seq, flags)
                 inFlight++
-                frameMap[f.seq] = f.captureUs
-                queuedMap[f.seq] = now
+                val slot = (f.seq and 63L).toInt()
+                captureRing[slot] = f.captureUs
+                captureSeq[slot] = f.seq
+                queueTimeRing[slot] = now
+                queueSeq[slot] = f.seq
                 releaseFrame(f)
                 synchronized(lock) { lock.notifyAll() }
             } catch (t: Throwable) {
@@ -315,10 +331,11 @@ class VideoDecoder(
         val c = codec
         codec = null
         inputIdx = -1
-        outQueue.clear()
+        outHead = 0
+        outCount = 0
         inFlight = 0
-        frameMap.clear()
-        queuedMap.clear()
+        captureSeq.fill(Long.MIN_VALUE)
+        queueSeq.fill(Long.MIN_VALUE)
         if (c != null) {
             try {
                 c.stop()
@@ -334,43 +351,57 @@ class VideoDecoder(
     /** Release the next decoded frame (FIFO) to the SurfaceTexture. Called once per display vsync. */
     fun releaseNextFrame(): Boolean {
         val mc: MediaCodec
-        val ob: OutBuf
+        val obIndex: Int
+        val obSeq: Long
         var needPump = false
         synchronized(lock) {
             if (stopped || pendingReset) return false
             mc = codec ?: return false
-            ob = outQueue.pollFirst() ?: return false
+            if (outCount <= 0) return false
+            obIndex = outIndexRing[outHead]
+            obSeq = outSeqRing[outHead]
+            outHead = (outHead + 1) and 63
+            outCount--
             inFlight = (inFlight - 1).coerceAtLeast(0)
             needPump = pending.isNotEmpty() && inFlight < MAX_IN_FLIGHT && !pendingReset
         }
         try {
-            mc.releaseOutputBuffer(ob.index, true)
+            mc.releaseOutputBuffer(obIndex, true)
         } catch (t: Throwable) {
             Log.w(TAG, "releaseOutputBuffer: $t")
             if (needPump) handler.post(pumpRunnable)
             return false
         }
         if (needPump) handler.post(pumpRunnable)
-        synchronized(lock) {
-            val nowDev = AppState.nowUs()
-            stats.presented = stats.presented + 1
-            stats.lastPresentedUs = nowDev
-            val seq = ob.seq
-            stats.renderedSeq = seq
-            val q = queuedMap.remove(seq)
-            if (q != null) {
-                val d = nowDev - q
-                if (d in 0..5_000_000) {
-                    stats.decodeAvgUs = if (stats.decodeAvgUs == 0L) d else (stats.decodeAvgUs * 15 + d) / 16
-                }
+        val nowDev = AppState.nowUs()
+        stats.presented = stats.presented + 1
+        stats.lastPresentedUs = nowDev
+        val seq = obSeq
+        stats.renderedSeq = seq
+        val slot = (seq and 63L).toInt()
+        if (queueSeq[slot] == seq) {
+            val q = queueTimeRing[slot]
+            queueSeq[slot] = Long.MIN_VALUE
+            val d = nowDev - q
+            if (d in 0..5_000_000) {
+                stats.decodeAvgUs = if (stats.decodeAvgUs == 0L) d else (stats.decodeAvgUs * 15 + d) / 16
             }
-            val captureUs = frameMap.remove(seq)
-            if (captureUs != null && captureUs > 0 && AppState.clockValid) {
+        }
+        if (captureSeq[slot] == seq) {
+            val captureUs = captureRing[slot]
+            captureSeq[slot] = Long.MIN_VALUE
+            if (captureUs > 0 && AppState.clockValid) {
                 val lat = nowDev + AppState.clockOffsetUs - captureUs
                 if (lat in 0..2_000_000) {
                     stats.e2eAvgUs = if (stats.e2eAvgUs == 0L) lat else (stats.e2eAvgUs * 15 + lat) / 16
                 }
             }
+        }
+        // Wake the control stats thread immediately so the host credit limiter receives fresh
+        // renderedSeq feedback (~120 Hz, one VStats packet per released frame) for low latency.
+        try {
+            AppState.onFrameRendered?.invoke()
+        } catch (_: Throwable) {
         }
         return true
     }

@@ -32,12 +32,14 @@
 #include <mmsystem.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audioclientactivationparams.h>
 #include <audiopolicy.h>
 #include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmreg.h>
 #include <ksmedia.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include "vcam/cam_shared.h"
 #include "audio_fx.h"
@@ -147,7 +149,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 19; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 20; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -298,7 +300,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.4.7", 5);
+            memcpy(hs + 12, "0.4.8", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -320,13 +322,20 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
 static void sendCtrl(uint16_t type, const void* payload, uint32_t len) {
     SOCKET s = g_ctrlSock.load();
     if (s == INVALID_SOCKET) return;
-    std::vector<uint8_t> pkt(8 + len);
-    putU16(pkt.data(), type);
-    putU16(pkt.data() + 2, 0);
-    putU32(pkt.data() + 4, len);
-    if (len) memcpy(pkt.data() + 8, payload, len);
+    uint8_t stackBuf[160];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* pkt = stackBuf;
+    size_t total = 8 + (size_t)len;
+    if (total > sizeof(stackBuf)) {
+        heapBuf.resize(total);
+        pkt = heapBuf.data();
+    }
+    putU16(pkt, type);
+    putU16(pkt + 2, 0);
+    putU32(pkt + 4, len);
+    if (len) memcpy(pkt + 8, payload, len);
     std::lock_guard<std::mutex> lk(g_ctrlWriteMu);
-    sendAll(s, pkt.data(), pkt.size());
+    sendAll(s, pkt, total);
 }
 
 
@@ -2713,16 +2722,163 @@ static bool audioParseFormat(const WAVEFORMATEX* wf, bool& isFloat, std::string&
     return true;
 }
 
+// FTM-aggregated (agile) completion handler: ActivateAudioInterfaceAsync rejects a plain COM
+// handler with E_ILLEGAL_METHOD_CALL (0x8000000E) when it cannot marshal the callback.
+class AudioActivateHandler final
+    : public Microsoft::WRL::RuntimeClass<
+          Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+          Microsoft::WRL::FtmBase, IActivateAudioInterfaceCompletionHandler> {
+public:
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HRESULT hrResult = E_FAIL;
+    IUnknown* result = nullptr; // owned reference returned through GetActivateResult
+
+    ~AudioActivateHandler() {
+        if (done) CloseHandle(done);
+        if (result) result->Release();
+    }
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
+        HRESULT hrActivate = E_FAIL;
+        IUnknown* unk = nullptr;
+        HRESULT hrCall = op ? op->GetActivateResult(&hrActivate, &unk) : E_FAIL;
+        if (FAILED(hrCall)) {
+            hrResult = hrCall;
+            if (unk) { unk->Release(); unk = nullptr; }
+        } else if (FAILED(hrActivate)) {
+            hrResult = hrActivate;
+            if (unk) { unk->Release(); unk = nullptr; }
+        } else if (!unk) {
+            hrResult = E_UNEXPECTED;
+        } else {
+            hrResult = S_OK;
+        }
+        result = unk;
+        if (done) SetEvent(done);
+        return S_OK;
+    }
+};
+
+// System-wide loopback upstream of the render endpoint mute via Windows 11 / Win10 20348+
+// process loopback: EXCLUDE only this host process tree, capturing every other app/system
+// stream regardless of output device (fixes Bluetooth endpoints whose loopback goes silent when
+// the endpoint is muted).
+static bool audioOpenProcessLoopback(AudioCap& cap, std::string& err) {
+    AUDIOCLIENT_ACTIVATION_PARAMS params{};
+    params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    params.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
+    params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+    PROPVARIANT pv{};
+    pv.vt = VT_BLOB;
+    pv.blob.cbSize = sizeof(params);
+    pv.blob.pBlobData = (BYTE*)&params;
+
+    auto handler = Microsoft::WRL::Make<AudioActivateHandler>();
+    if (!handler || !handler->done) {
+        err = "process loopback event create failed";
+        return false;
+    }
+    ComPtr<IActivateAudioInterfaceAsyncOperation> op;
+    HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient),
+                                             &pv, handler.Get(), &op);
+    if (FAILED(hr)) {
+        err = "process loopback activation failed (" + std::to_string((int)hr) + ")";
+        return false;
+    }
+    DWORD wait = WaitForSingleObject(handler->done, 4000);
+    if (wait != WAIT_OBJECT_0) {
+        err = "process loopback activation timeout";
+        return false;
+    }
+    HRESULT ar = handler->hrResult;
+    ComPtr<IUnknown> unk;
+    unk.Attach(handler->result);
+    handler->result = nullptr;
+    if (FAILED(ar) || !unk) {
+        err = "process loopback activate failed (0x" + std::to_string((unsigned)ar) + ")";
+        return false;
+    }
+    ComPtr<IAudioClient> client;
+    if (FAILED(unk.As(&client)) || !client) {
+        err = "process loopback IAudioClient unavailable";
+        return false;
+    }
+    cap.mix = (WAVEFORMATEX*)CoTaskMemAlloc(sizeof(WAVEFORMATEX));
+    if (!cap.mix) {
+        err = "process loopback format alloc failed";
+        return false;
+    }
+    ZeroMemory(cap.mix, sizeof(WAVEFORMATEX));
+    cap.mix->wFormatTag = WAVE_FORMAT_PCM;
+    cap.mix->nChannels = 2;
+    cap.mix->nSamplesPerSec = 48000;
+    cap.mix->wBitsPerSample = 16;
+    cap.mix->nBlockAlign = 4;
+    cap.mix->nAvgBytesPerSec = 48000 * 4;
+    cap.mix->cbSize = 0;
+    cap.isFloat = false;
+    // The process-loopback virtual device does not implement GetMixFormat; pick our own format
+    // and let AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM convert from the engine mix format.
+    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                            300000, 0, cap.mix, nullptr);
+    if (FAILED(hr)) {
+        err = "process loopback init failed (" + std::to_string((int)hr) + ")";
+        cap.client = nullptr;
+        CoTaskMemFree(cap.mix);
+        cap.mix = nullptr;
+        return false;
+    }
+    ComPtr<IAudioCaptureClient> capture;
+    hr = client->GetService(IID_PPV_ARGS(&capture));
+    if (FAILED(hr) || !capture) {
+        err = "process loopback capture service failed (" + std::to_string((int)hr) + ")";
+        client->Release();
+        CoTaskMemFree(cap.mix);
+        cap.mix = nullptr;
+        return false;
+    }
+    cap.client = client.Detach();
+    cap.capture = capture.Detach();
+    return true;
+}
+
 static bool audioOpenEndpoint(IMMDeviceEnumerator* en, AudioCap& cap, std::string& err) {
     IMMDevice* dev = nullptr;
     HRESULT hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
     if (FAILED(hr) || !dev) { err = "no PC audio output device"; return false; }
     cap.dev = dev;
-    hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&cap.client);
-    if (FAILED(hr) || !cap.client) { err = "WASAPI client failed"; return false; }
-    hr = cap.client->GetMixFormat(&cap.mix);
-    if (FAILED(hr) || !cap.mix) { err = "WASAPI mix format failed"; return false; }
-    if (!audioParseFormat(cap.mix, cap.isFloat, err)) return false;
+    LPWSTR idStr = nullptr;
+    if (SUCCEEDED(dev->GetId(&idStr)) && idStr) {
+        cap.deviceId = idStr;
+        CoTaskMemFree(idStr);
+    }
+    hr = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&cap.vol);
+    if (FAILED(hr) || !cap.vol) { err = "endpoint volume failed"; return false; }
+    BOOL wasMuted = FALSE;
+    if (FAILED(cap.vol->GetMute(&wasMuted))) { err = "endpoint mute query failed"; return false; }
+    cap.originalMuted = wasMuted != FALSE;
+
+    bool processLoop = audioOpenProcessLoopback(cap, err);
+    if (!processLoop) {
+        llog("audio: process loopback unavailable (" + err + "); falling back to endpoint loopback");
+        err.clear();
+        ComPtr<IAudioClient> client;
+        hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client);
+        if (FAILED(hr) || !client) { err = "WASAPI client failed"; return false; }
+        WAVEFORMATEX* mix = nullptr;
+        hr = client->GetMixFormat(&mix);
+        if (FAILED(hr) || !mix) { err = "WASAPI mix format failed"; return false; }
+        cap.mix = mix;
+        if (!audioParseFormat(cap.mix, cap.isFloat, err)) return false;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 300000, 0, cap.mix, nullptr);
+        if (FAILED(hr)) { err = "WASAPI loopback init failed (" + std::to_string((int)hr) + ")"; return false; }
+        ComPtr<IAudioCaptureClient> capture;
+        hr = client->GetService(IID_PPV_ARGS(&capture));
+        if (FAILED(hr) || !capture) { err = "WASAPI capture service failed"; return false; }
+        cap.client = client.Detach();
+        cap.capture = capture.Detach();
+    }
     cap.fx = std::make_unique<AudioFx::Engine>(cap.mix->nSamplesPerSec);
     {
         AudioFx::Config fxc = audioFxSnapshot();
@@ -2730,25 +2886,14 @@ static bool audioOpenEndpoint(IMMDeviceEnumerator* en, AudioCap& cap, std::strin
         cap.fxRev = g_audioFxRevision.load();
         audioFxLog("route start", fxc);
     }
-    hr = cap.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 300000, 0, cap.mix, nullptr);
-    if (FAILED(hr)) { err = "WASAPI loopback init failed (" + std::to_string((int)hr) + ")"; return false; }
-    hr = cap.client->GetService(IID_PPV_ARGS(&cap.capture));
-    if (FAILED(hr) || !cap.capture) { err = "WASAPI capture service failed"; return false; }
-    hr = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&cap.vol);
-    if (FAILED(hr) || !cap.vol) { err = "endpoint volume failed"; return false; }
-    BOOL wasMuted = FALSE;
-    if (FAILED(cap.vol->GetMute(&wasMuted))) { err = "endpoint mute query failed"; return false; }
-    cap.originalMuted = wasMuted != FALSE;
+    // Mute only after the loopback capture client is initialized; process loopback taps the
+    // streams upstream of this endpoint mute, so Bluetooth/wired output stays silent on the PC
+    // while the tablet receives audio.
     if (FAILED(cap.vol->SetMute(TRUE, nullptr))) { err = "PC output mute failed"; return false; }
     cap.mutedByUs = true;
-    LPWSTR idStr = nullptr;
-    if (SUCCEEDED(dev->GetId(&idStr)) && idStr) {
-        cap.deviceId = idStr;
-        CoTaskMemFree(idStr);
-    }
     audioWriteBackupAll(cap);
     audioSyncBluetoothMutes(en, cap);
-    if (FAILED(cap.client->Start())) { err = "WASAPI loopback start failed"; return false; }
+    if (FAILED(cap.client->Start())) { err = "loopback start failed"; return false; }
     uint8_t cfg[16] = {};
     putU32(cfg + 0, 0x4C445541u); // "AUDL"
     putU32(cfg + 4, cap.mix->nSamplesPerSec);
@@ -2757,6 +2902,7 @@ static bool audioOpenEndpoint(IMMDeviceEnumerator* en, AudioCap& cap, std::strin
     if (!sendAll(cap.sock, cfg, sizeof(cfg))) { err = "tablet audio config write failed"; return false; }
     llog("audio: PC output -> tablet: " + wideToUtf8Small(cap.deviceId.c_str()) + " " + std::to_string(cap.mix->nSamplesPerSec) + "Hz/" +
          std::to_string(cap.mix->nChannels) + "ch/" + std::to_string(cap.mix->wBitsPerSample) + (cap.isFloat ? "f" : "i") +
+         (processLoop ? " [process loopback]" : " [endpoint loopback]") +
          " -> tablet stereo PCM16; PC endpoint muted" +
          (cap.extraMutes.empty() ? std::string() : "; Bluetooth endpoints muted=" + std::to_string(cap.extraMutes.size())));
     return true;
@@ -3564,6 +3710,7 @@ static TouchEngineState g_touchEngine;
 static std::mutex g_touchQueueMu;
 static std::deque<TouchFrame> g_touchQueue;
 static HANDLE g_touchWakeEvent = nullptr;
+static HANDLE g_creditWake = nullptr;
 static std::atomic<bool> g_touchDown{false};
 
 // Tablet taskbar activation handoff from the touch thread (display-locked synthetic pointer path).
@@ -4506,7 +4653,7 @@ static void enqueueTouchFrame(TouchFrame&& frame) {
 
 static void touchThread() {
     setCurrentThreadName(L"Touch");
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     while (g_app.running.load()) {
         std::deque<TouchFrame> frames;
         {
@@ -5617,7 +5764,9 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
 // ============================================================================ control channel reader
 static void controlReaderThread() {
 
-    setCurrentThreadName(L"Control");    std::vector<uint8_t> payload;
+    setCurrentThreadName(L"Control");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    std::vector<uint8_t> payload;
     uint8_t hdr[8];
     const SOCKET cs = g_ctrlSock.load();
     while (cs != INVALID_SOCKET && !g_ctrlStop.load()) {
@@ -5645,6 +5794,7 @@ static void controlReaderThread() {
                 uint32_t rs = getU32(payload.data() + 40);
                 g_app.renderedSeq.store(rs == 0xFFFFFFFFu ? -1 : (int64_t)rs);
             }
+            if (g_creditWake) SetEvent(g_creditWake);
         } else if (type == 104) {
             g_app.idrRequests.fetch_add(1);
             g_app.forceIdr.store(true);
@@ -6050,9 +6200,17 @@ struct Capture {
         return true;
     }
 
-    /** Dequeue the oldest captured BGRA frame, convert to NV12 into nv12Tex (registered with NVENC). */
+    /** Dequeue the newest captured BGRA frame, convert to NV12 into nv12Tex (registered with NVENC).
+     *  If the jitter ring accumulated more than one frame, stale older captures are skipped so the
+     *  encoded frame is always the freshest desktop capture (lowest glass-to-glass latency). */
     bool takeGpu(uint64_t& capUs) {
         if (ringCount <= 0) return false;
+        if (ringCount > 1) {
+            int dropped = ringCount - 1;
+            ringRead = (ringWrite - 1 + kCapRing) % kCapRing;
+            ringCount = 1;
+            ringDropped += (uint32_t)dropped;
+        }
         int slot = ringRead;
         ringRead = (ringRead + 1) % kCapRing;
         ringCount--;
@@ -6517,11 +6675,52 @@ static uint8_t cursorShapeCode(HCURSOR h, const StdCursors& s) {
     if (h == s.no) return 12;
     return 0; // arrow / unknown custom cursor / wait & app-starting (stay arrow)
 }
+static std::atomic<HWND> g_tabletPromotedZ{nullptr};
+
+static void demoteTabletPromotedZ() {
+    HWND h = g_tabletPromotedZ.exchange(nullptr, std::memory_order_acq_rel);
+    if (h && IsWindow(h)) {
+        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+static HWND tabletTopOwner(HWND h) {
+    if (!h) return nullptr;
+    HWND cur = h;
+    for (int i = 0; i < 8; i++) {
+        HWND o = GetWindow(cur, GW_OWNER);
+        if (!o) break;
+        cur = o;
+    }
+    HWND root = GetAncestor(cur, GA_ROOT);
+    return root ? root : cur;
+}
+
+// Is there a visible, normal topmost app window overlapping both fgRect and the Tablet monitor?
+// We walk z-order from the top and stop at the first non-topmost window (the topmost band).
+static bool tabletHasTopmostConflict(HWND fg, const RECT& fgRect, const RECT& tabletRect) {
+    for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT)) {
+        LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        if (!(ex & WS_EX_TOPMOST)) break;
+        if (w == fg || w == g_hwnd || !IsWindowVisible(w) || IsIconic(w)) continue;
+        if (!isTaskbarAppCandidate(w)) continue;
+        RECT wr{};
+        if (!GetWindowRect(w, &wr)) continue;
+        RECT i1{}, i2{};
+        if (!IntersectRect(&i1, &wr, &tabletRect) || !IntersectRect(&i2, &wr, &fgRect)) continue;
+        LONG area = (i2.right - i2.left) * (i2.bottom - i2.top);
+        if (area >= 4000) return true;
+    }
+    return false;
+}
+
 static void cursorSenderThread() {
     setCurrentThreadName(L"Cursor");
-    // Stream cursor coordinates at 125 Hz (8 ms waitable timer, matching the 120 Hz panel) while
-    // connected so the tablet draws the pointer at the freshest position on every vsync. Only
-    // changed coordinates/shape are transmitted.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    // Stream cursor coordinates at 250 Hz (4 ms high-resolution waitable timer) while connected so
+    // every 120 Hz tablet vsync gets a fresh pointer sample (avoids 125 Hz vs 120 Hz beat judder).
+    // Only changed coordinates/shape are transmitted.
     // Cursor visibility also follows the real Windows cursor state: apps/games that hide the system
     // cursor (ShowCursor(FALSE), SetCursor(NULL), GLFW cursor-disabled/raw-mouse FPS style, fullscreen
     // video, etc.) make GetCursorInfo report no CURSOR_SHOWING / null hCursor, so the tablet overlay
@@ -6544,6 +6743,19 @@ static void cursorSenderThread() {
     bool haveTabletRect = false;
     RECT tabletRect{};
     uint64_t lastTabletRectMs = 0;
+    HWND zPromoted = nullptr;
+    HWND zLastFg = nullptr;
+    uint64_t zLastCheckMs = 0;
+    uint64_t zLastLogMs = 0;
+    auto restorePromotedZ = [&]() {
+        if (!zPromoted) return;
+        g_tabletPromotedZ.store(nullptr, std::memory_order_release);
+        if (IsWindow(zPromoted)) {
+            SetWindowPos(zPromoted, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        zPromoted = nullptr;
+    };
     while (g_app.running.load()) {
         displayLockEnforce();
         const int uiMode = g_app.mode.load();
@@ -6705,6 +6917,53 @@ static void cursorSenderThread() {
                 nativeMouseDown = false;
             }
         }
+        // Tablet foreground z-order: if the focused app window is on the Tablet display but a
+        // pinned/always-on-top app window (e.g. an Electron window with WS_EX_TOPMOST) covers it,
+        // temporarily promote the focused app above that pinned window. Restores the original
+        // non-topmost state as soon as focus leaves it / moves off the Tablet / mode changes so
+        // other apps' own always-on-top state is never permanently altered. Documented Win32
+        // polling + SetWindowPos only (no hooks/UIA).
+        HWND zFgCur = GetForegroundWindow();
+        HWND zFgApp = zFgCur ? tabletTopOwner(zFgCur) : nullptr;
+        if (zFgApp && (!IsWindow(zFgApp) || IsIconic(zFgApp) || !isTaskbarAppCandidate(zFgApp))) zFgApp = nullptr;
+        if (zFgApp != zLastFg || tickNow - zLastCheckMs >= 120ULL) {
+            zLastFg = zFgApp;
+            zLastCheckMs = tickNow;
+            if (!g_app.running.load() || !connectedNow || uiMode != 0 || !haveTabletRect || !zFgApp) {
+                restorePromotedZ();
+            } else {
+                HMONITOR tabHm = MonitorFromPoint(
+                    POINT{(tabletRect.left + tabletRect.right) / 2, (tabletRect.top + tabletRect.bottom) / 2},
+                    MONITOR_DEFAULTTONEAREST);
+                RECT fr{};
+                bool haveRect = GetWindowRect(zFgApp, &fr) != FALSE;
+                POINT fc{(fr.left + fr.right) / 2, (fr.top + fr.bottom) / 2};
+                HMONITOR fgHm = haveRect ? MonitorFromPoint(fc, MONITOR_DEFAULTTONEAREST) : nullptr;
+                bool onTablet = haveRect && tabHm && fgHm == tabHm;
+                bool fgTopmost = (GetWindowLongPtrW(zFgApp, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+                if (zPromoted == zFgApp && !fgTopmost) zPromoted = nullptr; // lost externally
+                if (zPromoted && zPromoted != zFgApp) restorePromotedZ();
+                if (!onTablet) {
+                    restorePromotedZ();
+                } else if (zPromoted == zFgApp) {
+                    // Still focused + on Tablet + topmost from our promotion: keep it above.
+                } else if (fgTopmost) {
+                    restorePromotedZ(); // already topmost on its own
+                } else if (tabletHasTopmostConflict(zFgApp, fr, tabletRect)) {
+                    // Promote within the topmost band so it is genuinely above the conflicting
+                    // pinned window; remember to demote as soon as it stops being the focused
+                    // Tablet window.
+                    SetWindowPos(zFgApp, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                    zPromoted = zFgApp;
+                    g_tabletPromotedZ.store(zPromoted, std::memory_order_release);
+                    if (tickNow - zLastLogMs >= 1200ULL) {
+                        zLastLogMs = tickNow;
+                        llog("tablet z-order: raised focused Tablet window above pinned topmost window");
+                    }
+                }
+            }
+        }
         if (havePt && connectedNow) {
             int sx, sy;
             screenToStream(pt.x, pt.y, sx, sy);
@@ -6725,15 +6984,15 @@ static void cursorSenderThread() {
         lastSeenFg = GetForegroundWindow();
         if (hTimer) {
             LARGE_INTEGER due;
-            // Waitable-timer units are 100 ns: -80000 = 8 ms (125 Hz, matching the 120 Hz panel;
-            // the old -4000 value was 0.4 ms and woke this thread ~2500 times/s needlessly).
-            due.QuadPart = -80000;
+            // Waitable-timer units are 100 ns: -40000 = 4 ms (250 Hz) for fresh 120 Hz pointer samples.
+            due.QuadPart = -40000;
             if (SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(hTimer, 20);
-            else Sleep(8);
+            else Sleep(4);
         } else {
-            Sleep(8);
+            Sleep(4);
         }
     }
+    restorePromotedZ();
     if (hTimer) CloseHandle(hTimer);
 }
 
@@ -7202,20 +7461,23 @@ static void streamWorkerThread() {
     uint32_t capInSec = 0, encInSec = 0, sendInSec = 0;
     uint32_t skipsInSec = 0;
     bool resetStats = true;
-    int64_t kCreditCap = 12; // max frames sent but not yet rendered on the tablet after startup (env LIMITLESS_CREDIT overrides)
-    const int64_t kPrimeCap = 6; // bounded startup/prime depth: keeps latency low while filling the pipeline once
+    int64_t kCreditCap = 5; // base frames sent but not yet rendered on the tablet; adaptively stretches to 8 under jitter (env LIMITLESS_CREDIT overrides base)
+    const int64_t kMaxCreditCap = 8; // hard cap: only real device overload beyond this skips a slot
+    int64_t activeCreditCap = kCreditCap;
+    uint64_t lastCreditStretchMs = 0;
+    uint64_t lastCreditDecayMs = 0;
+    const int64_t kPrimeCap = 6; // bounded startup/prime depth before the first rendered frame
     bool creditOverride = false;
     {
         wchar_t cb[16];
         if (GetEnvironmentVariableW(L"LIMITLESS_CREDIT", cb, 16) > 0) {
             int v = _wtoi(cb);
-            if (v >= 1 && v <= 16) { kCreditCap = v; creditOverride = true; }
+            if (v >= 1 && v <= 16) { kCreditCap = v; activeCreditCap = v; creditOverride = true; }
         }
     }
-    // At 2560x1600 the tablet decoder sustains ~115 fps at the 120 Hz slot grid; keep the in-flight
-    // window tight (6 frames ~= 52 ms) so the slower decode rate does not turn into a ~100 ms queue
-    // and extra latency while bitrate adapts. 1920x1200 keeps the tuned cap of 12.
-    if (!creditOverride && (int64_t)streamW * streamH >= 2560LL * 1600) kCreditCap = 6;
+    // At 2560x1600 the tablet decoder is slower than 1920x1200; start from a slightly wider window,
+    // still adaptively bounded by kMaxCreditCap so occasional jitter never skips a frame slot.
+    if (!creditOverride && (int64_t)streamW * streamH >= 2560LL * 1600) { kCreditCap = 5; activeCreditCap = kCreditCap; }
     g_app.renderedSeq.store(-1);
     g_app.creditSkips.store(0);
     g_app.effectiveBitrateMbps.store(curBitrate);
@@ -7416,13 +7678,42 @@ static void streamWorkerThread() {
             // Frames sent but not yet released to the display: nextSeq frames sent (0..nextSeq-1); r=-1 => none rendered.
             int64_t outstanding = (int64_t)nextSeq - 1 - r;
             if (outstanding < 0) outstanding = 0;
-            int64_t capNow = (r < 0) ? std::min(kCreditCap, kPrimeCap) : kCreditCap;
+            int64_t capNow = (r < 0) ? std::min(activeCreditCap, kPrimeCap) : activeCreditCap;
             if (outstanding >= capNow) {
-                skipsInSec++;
-                g_app.creditSkips.fetch_add(1);
-                g_app.inFlight.store((uint32_t)outstanding);
-                advanceSchedule();
-                continue;
+                // Brief event-driven grace (~3 ms) so VStats feedback arriving right after the
+                // pacing slot boundary returns credit and keeps the 120 Hz grid smooth.
+                if (g_creditWake) {
+                    uint64_t graceEnd = nowUs() + 4500ULL;
+                    while (outstanding >= capNow && nowUs() < graceEnd) {
+                        int64_t remUs = (int64_t)graceEnd - (int64_t)nowUs();
+                        DWORD waitMs = (DWORD)((remUs + 999) / 1000);
+                        if (waitMs < 1) waitMs = 1;
+                        WaitForSingleObject(g_creditWake, waitMs);
+                        r = g_app.renderedSeq.load();
+                        int64_t out2 = (int64_t)nextSeq - 1 - r;
+                        if (out2 < 0) out2 = 0;
+                        outstanding = out2;
+                    }
+                }
+            }
+            if (outstanding >= capNow) {
+                if (!creditOverride && r >= 0 && outstanding < kMaxCreditCap) {
+                    // Absorb transient decode/feedback lag instead of skipping a 120 Hz slot:
+                    // widen the in-flight window by one; it decays back after a calm period.
+                    int64_t newCap = std::max(activeCreditCap, outstanding + 1);
+                    if (newCap > kMaxCreditCap) newCap = kMaxCreditCap;
+                    if (newCap > activeCreditCap) {
+                        activeCreditCap = newCap;
+                        lastCreditStretchMs = GetTickCount64();
+                        llog("credit window " + std::to_string(activeCreditCap) + " (in-flight " + std::to_string(outstanding) + " absorbed, no slot skipped)");
+                    }
+                } else {
+                    skipsInSec++;
+                    g_app.creditSkips.fetch_add(1);
+                    g_app.inFlight.store((uint32_t)outstanding);
+                    advanceSchedule();
+                    continue;
+                }
             }
             now = nowUs();
         }
@@ -7572,6 +7863,15 @@ static void streamWorkerThread() {
             bytes = 0; capInSec = encInSec = sendInSec = 0; lastSecond = now;
             int secSkips = (int)skipsInSec;
             skipsInSec = 0;
+            // Gradually return the adaptive credit window to its low-latency base after a short
+            // calm period (6 s, one step per 0.4 s) so transient jitter is absorbed without
+            // leaving streaming latency elevated for long.
+            if (activeCreditCap > kCreditCap && GetTickCount64() - lastCreditStretchMs > 6000 &&
+                GetTickCount64() - lastCreditDecayMs > 400) {
+                activeCreditCap--;
+                lastCreditDecayMs = GetTickCount64();
+                llog("credit window " + std::to_string(activeCreditCap) + " (decayed after calm)");
+            }
             if (g_dbgFrames > 0) {
                 FILE* lf = nullptr;
                 char lp[MAX_PATH];
@@ -9643,6 +9943,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             removeTrayIcon();
             g_app.running.store(false);
+            demoteTabletPromotedZ();
             disconnectAll();
             if (g_acNotify) { UnregisterPowerSettingNotification(g_acNotify); g_acNotify = nullptr; }
             unregisterKeybindIds(hwnd);
@@ -9761,6 +10062,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
 
     g_touchWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_creditWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::thread([]() { cursorSenderThread(); }).detach();
     std::thread([]() { touchThread(); }).detach();
 
@@ -9770,6 +10072,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         DispatchMessageW(&m);
     }
     g_app.running.store(false);
+    demoteTabletPromotedZ();
     immersiveReset("app exit");
     releaseDisplayLock("app exit");
     unregisterKeybindIds(g_hwnd);

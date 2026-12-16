@@ -96,6 +96,12 @@ class IslandView(context: Context) : View(context) {
     private val scratchRect = RectF()
     private val dirtyRect = RectF()
     private val drawnRect = RectF()
+    private val animRect = RectF()
+    private var geoCache: Geo? = null
+    private var geoCacheW = -1
+    private var geoCacheMixer = false
+    private var statusCacheText = ""
+    private var statusCacheAt = 0L
 
     private var dismissPending = false
     private var touchMode = false
@@ -178,7 +184,7 @@ class IslandView(context: Context) : View(context) {
         return RectF(left, TOP * uu, left + pw, TOP * uu + ph)
     }
 
-    private fun currentRect(): RectF {
+    private fun currentRectInto(out: RectF): RectF {
         val uu = u()
         val w = width.toFloat()
         val pw = PANEL_W * uu
@@ -190,7 +196,20 @@ class IslandView(context: Context) : View(context) {
         val curW = pillW + (pw - pillW) * e
         val curH = pillH + (BASE_H * uu - pillH) * e + MIXER_H * uu * e * mx
         val left = (w - curW) / 2f
-        return RectF(left, top, left + curW, top + curH)
+        out.set(left, top, left + curW, top + curH)
+        return out
+    }
+
+    private fun cachedGeo(): Geo {
+        val w = width
+        var g = geoCache
+        if (g == null || geoCacheW != w || geoCacheMixer != mixerTarget) {
+            g = Geo()
+            geoCache = g
+            geoCacheW = w
+            geoCacheMixer = mixerTarget
+        }
+        return g
     }
 
     private fun zoneRect(): RectF {
@@ -528,11 +547,11 @@ class IslandView(context: Context) : View(context) {
         val uu = u()
         dirtyRect.set(drawnRect)
         if (expand > 0.0005f) {
-            val cur = currentRect()
-            val l = cur.left - 8f * uu
-            val t = cur.top - 8f * uu
-            val r = cur.right + 8f * uu
-            val b = cur.bottom + 30f * uu
+            currentRectInto(animRect)
+            val l = animRect.left - 8f * uu
+            val t = animRect.top - 8f * uu
+            val r = animRect.right + 8f * uu
+            val b = animRect.bottom + 30f * uu
             if (dirtyRect.isEmpty) dirtyRect.set(l, t, r, b) else dirtyRect.union(l, t, r, b)
         }
         if (dirtyRect.isEmpty) {
@@ -934,6 +953,28 @@ class IslandView(context: Context) : View(context) {
     }
 
     private fun drawLiquidPanel(c: Canvas, cur: RectF, rad: Float, uu: Float, alpha: Float) {
+        if (animating) {
+            // Lightweight 120 Hz transition shell: solid translucent body + simple shadow + solid
+            // rim (3 solid draws, zero gradient shaders, zero clip paths). Full liquid-glass caustics
+            // and layered gradients return as soon as the spring settles.
+            fillPaint.shader = null
+            fillPaint.alpha = 255
+            fillPaint.color = Color.argb((44 * alpha).toInt(), 0, 0, 0)
+            scratchRect.set(cur.left - 1f * uu, cur.top + 6f * uu, cur.right + 1f * uu, cur.bottom + 10f * uu)
+            c.drawRoundRect(scratchRect, rad + 1f * uu, rad + 1f * uu, fillPaint)
+            fillPaint.color = Color.argb((218 * alpha).toInt(), 19, 15, 24)
+            c.drawRoundRect(cur, rad, rad, fillPaint)
+            fillPaint.color = Color.argb(((92 * alpha).toInt()), 255, 255, 255)
+            scratchRect.set(cur.left + 18f * uu, cur.top + 1.4f * uu, cur.right - 18f * uu, cur.top + 2.6f * uu)
+            c.drawRoundRect(scratchRect, 0.6f * uu, 0.6f * uu, fillPaint)
+            borderPaint.pathEffect = null
+            borderPaint.shader = null
+            borderPaint.color = Color.argb((150 * alpha).toInt(), 255, 255, 255)
+            borderPaint.strokeWidth = 1.3f * uu
+            scratchRect.set(cur.left + 0.75f * uu, cur.top + 0.75f * uu, cur.right - 0.75f * uu, cur.bottom - 0.75f * uu)
+            c.drawRoundRect(scratchRect, rad, rad, borderPaint)
+            return
+        }
         // soft layered shadow
         fillPaint.shader = null
         for (i in 0..2) {
@@ -1030,8 +1071,8 @@ class IslandView(context: Context) : View(context) {
         val ep = expand
         if (ep <= 0.001f) { drawnRect.setEmpty(); return }
         val uu = u()
-        val cur = currentRect()
-        val g = Geo()
+        val cur = currentRectInto(animRect)
+        val g = cachedGeo()
         drawnRect.set(cur.left - 8f * uu, cur.top - 8f * uu, cur.right + 8f * uu, cur.bottom + 30f * uu)
         val p = ep.coerceIn(0f, 1f)
         val rad = PILL_H * uu / 2f + (30f * uu - PILL_H * uu / 2f) * smoothstep(0.04f, 0.94f, p)
@@ -1099,9 +1140,9 @@ class IslandView(context: Context) : View(context) {
         val left = cur.centerX() - dw / 2f
         val top = cur.top + (cur.height() - logicalH * s) * 0.5f
         dstRect.set(left, top, left + dw, top + dh)
-        c.save()
-        c.clipPath(panelClip)
         contentPaint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+        // The uniform-fit snapshot already stays inside the panel bounds; skip the per-frame
+        // rounded clipPath during morph so 120 Hz transitions avoid stencil/mask GPU cost.
         c.drawBitmap(bmp, null, dstRect, contentPaint)
         // Keep live status riding along with the scaled/faded content during open/close.
         val contentLeft = (width.toFloat() - PANEL_W * uu) / 2f
@@ -1111,7 +1152,6 @@ class IslandView(context: Context) : View(context) {
         c.scale(s, s)
         c.translate(-contentLeft, -contentTop)
         drawHeaderStatus(c, g, uu, alpha)
-        c.restore()
         c.restore()
         contentPaint.alpha = 255
     }
@@ -1254,8 +1294,16 @@ class IslandView(context: Context) : View(context) {
     private fun drawHeaderStatus(c: Canvas, g: Geo, uu: Float, alpha: Float = 1f) {
         if (alpha <= 0.01f) return
         val hy = g.headerCy
-        val resultFresh = SystemClock.uptimeMillis() < resultUntil && resultText.isNotEmpty()
-        val status = if (resultFresh) resultText.uppercase(Locale.US) else statusLine()
+        val nowMs = SystemClock.uptimeMillis()
+        val resultFresh = nowMs < resultUntil && resultText.isNotEmpty()
+        if (resultFresh) {
+            statusCacheText = resultText.uppercase(Locale.US)
+            statusCacheAt = 0L
+        } else if (statusCacheAt == 0L || nowMs - statusCacheAt >= 90L) {
+            statusCacheText = statusLine()
+            statusCacheAt = nowMs
+        }
+        val status = statusCacheText
         val statusCol = if (resultFresh) (if (resultOk) Palette.PINK else Palette.ERROR) else Palette.TEXT_DIM
         val maxStatusW = g.innerW - 190f * uu
         val shown = Art.fit(status, 9.8f * uu, Fonts.mono, 0.08f, maxStatusW)

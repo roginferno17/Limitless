@@ -160,3 +160,14 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
     stored per-user in `HKCU\Software\Limitless\immersiveBackup` while active and restored/deleted on toggle-off,
     disconnect, control loss, host exit or next-startup crash recovery. Primary taskbar, other displays and cursor are
     untouched.
+
+20. **Session 65 process-loopback audio + focused-tablet z-order**: the TABLET AUDIO route uses Windows process
+    loopback (`ActivateAudioInterfaceAsync` / `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`, exclude only the Limitless
+    process tree) to capture shared-mode system audio upstream of the endpoint mute; it only mutes/restores the
+    current default render endpoint and active Bluetooth render endpoints via documented `IAudioEndpointVolume`
+    (backed up in `HKCU\Software\Limitless\audioMuteBackup`, restored on stop/disconnect/exit/crash recovery). To
+    keep a focused app visible on the Tablet when a pinned `WS_EX_TOPMOST` app overlaps it, the cursor thread polls
+    documented `GetForegroundWindow`/`GetWindowRect`/`GetWindowLongPtr` state and temporarily promotes only the
+    focused foreground window with `SetWindowPos(HWND_TOPMOST, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER)`,
+    restoring `HWND_NOTOPMOST` on focus loss, moving off the Tablet, minimize, mode disconnect or host exit (no new
+    hooks, no UIA, no shell injection, no privilege changes); other apps' topmost state is never left modified.

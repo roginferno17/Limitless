@@ -34,6 +34,9 @@ object AppState {
     /** Lockstep presentation hook: the video renderer calls this once per display vsync to release
      *  the next decoded frame into the SurfaceTexture (ordered, one frame per vsync, no drops). */
     @Volatile var releaseNextDecoded: (() -> Boolean)? = null
+    /** Credit-feedback wake: called on the GL thread right after a frame seq is handed to the display
+     *  so the control stats thread can send VStats immediately (120 Hz) instead of polling. */
+    @Volatile var onFrameRendered: (() -> Unit)? = null
     /** hostUs = devUs + clockOffsetUs */
     @Volatile var clockOffsetUs: Long = 0
     @Volatile var clockValid: Boolean = false

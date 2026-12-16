@@ -44,6 +44,9 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     @Volatile private var server: ServerSocket? = null
     private val writeLock = Any()
     private val sendQueue = LinkedBlockingQueue<ByteArray>()
+    private val vstatsLock = java.util.concurrent.locks.ReentrantLock()
+    private val vstatsCond = vstatsLock.newCondition()
+    private var vstatsDirty = false
     @Volatile private var writerStarted = false
     // Reused 52-byte VStats packet (8-byte envelope + 44-byte payload); written under writeLock.
     private val vstatsPacket = ByteArray(8 + 44)
@@ -60,6 +63,10 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     }
 
     private fun writerLoop() {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        } catch (_: Throwable) {
+        }
         while (true) {
             val pkt = try {
                 sendQueue.take()
@@ -117,6 +124,10 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     }
 
     private fun handle(s: Socket) {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        } catch (_: Throwable) {
+        }
         val prev = current
         current = s
         out = s.getOutputStream()
@@ -131,15 +142,27 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         thread(name = "LimitlessCtlStat", isDaemon = true) { statsLoop(s) }
         sendAdvertised()
         sendCurrentMode()
+        val hdr = ByteArray(8)
+        val hdrBB = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+        var p = ByteArray(256)
+        var bb = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
         try {
             while (true) {
-                val msg = Net.readMsg(input) ?: break
-                val p = msg.payload
-                val bb = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
-                when (msg.type) {
+                if (!Net.readFully(input, hdr)) break
+                hdrBB.position(0)
+                val type = hdrBB.short.toInt() and 0xFFFF
+                hdrBB.short // flags
+                val len = hdrBB.int
+                if (len < 0 || len > 16 * 1024 * 1024) break
+                if (p.size < len) {
+                    p = ByteArray(len)
+                    bb = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
+                }
+                if (len > 0 && !Net.readFully(input, p, 0, len)) break
+                when (type) {
                     Proto.T_PING -> onPing(p)
                     Proto.T_SET_MODE -> {
-                        if (p.isNotEmpty()) {
+                        if (len > 0) {
                             var mode = p[0].toInt() and 0xFF
                             if (mode != Proto.MODE_DECK) mode = Proto.MODE_SECONDARY
                             AppState.mode = mode
@@ -148,20 +171,20 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         }
                     }
                     Proto.T_REQUEST_STATS -> sendVStats()
-                    Proto.T_CURSOR -> if (p.size >= 6) {
+                    Proto.T_CURSOR -> if (len >= 6) {
                         val x = bb.getShort(0).toInt()
                         val y = bb.getShort(2).toInt()
                         val vis = (bb.get(4).toInt() and 0xFF) != 0
                         val shape = bb.get(5).toInt() and 0xFF
                         listener?.onCursor(x, y, vis, shape)
                     }
-                    Proto.T_TOUCH -> if (p.size >= 8) {
+                    Proto.T_TOUCH -> if (len >= 8) {
                         val action = bb.get(0).toInt() and 0xFF
                         val x = bb.getShort(4).toInt()
                         val y = bb.getShort(6).toInt()
                         listener?.onHostTouch(action, x, y)
                     }
-                    Proto.T_ISLAND_CONFIG -> if (p.size >= 12) {
+                    Proto.T_ISLAND_CONFIG -> if (len >= 12) {
                         listener?.onIslandConfig(
                             bb.getShort(0).toInt() and 0xFFFF,
                             bb.getShort(2).toInt() and 0xFFFF,
@@ -171,32 +194,32 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                             bb.getShort(10).toInt() and 0xFFFF
                         )
                     }
-                    Proto.T_DECK_RESULT -> if (p.size >= 8) {
+                    Proto.T_DECK_RESULT -> if (len >= 8) {
                         val reqId = bb.getInt(0)
                         val ok = (bb.get(4).toInt() and 0xFF) != 0
-                        val len = bb.getShort(6).toInt() and 0xFFFF
-                        val msgLen = minOf(len, p.size - 8)
+                        val msgLen0 = bb.getShort(6).toInt() and 0xFFFF
+                        val msgLen = minOf(msgLen0, len - 8)
                         val msg = String(p, 8, msgLen, Charsets.UTF_8)
                         listener?.onDeckResult(reqId, ok, msg)
                     }
-                    Proto.T_HOTKEY -> if (p.size >= 2) {
+                    Proto.T_HOTKEY -> if (len >= 2) {
                         listener?.onHotkey(bb.getShort(0).toInt() and 0xFFFF)
                     }
-                    Proto.T_DISPLAY_INFO -> if (p.size >= 12) {
+                    Proto.T_DISPLAY_INFO -> if (len >= 12) {
                         val w = bb.getShort(0).toInt() and 0xFFFF
                         val h = bb.getShort(2).toInt() and 0xFFFF
                         val hz = bb.getShort(4).toInt() and 0xFFFF
                         if (hz == 60 || hz == 120) listener?.onDisplayInfo(w, h, hz)
                     }
-                    Proto.T_AUDIO_STATE -> if (p.isNotEmpty()) {
+                    Proto.T_AUDIO_STATE -> if (len > 0) {
                         listener?.onAudioState((p[0].toInt() and 0xFF) != 0)
                     }
-                    Proto.T_CAMERA_STATE -> if (p.isNotEmpty()) {
+                    Proto.T_CAMERA_STATE -> if (len > 0) {
                         listener?.onCameraState((p[0].toInt() and 0xFF) != 0)
                     }
                     Proto.T_CAMERA_REQ -> listener?.onCameraPermissionRequest()
                     Proto.T_ISLAND_DISMISS -> listener?.onIslandDismiss()
-                    Proto.T_AUDIO_LEVEL -> if (p.size >= 2) {
+                    Proto.T_AUDIO_LEVEL -> if (len >= 2) {
                         val master = (p[0].toInt() and 0xFF).coerceIn(0, 100)
                         val muted = (p[1].toInt() and 0xFF) != 0
                         AppState.masterVolume = master
@@ -204,21 +227,21 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         AppState.masterKnown = true
                         listener?.onAudioLevel(master, muted)
                     }
-                    Proto.T_IMMERSIVE_STATE -> if (p.isNotEmpty()) {
+                    Proto.T_IMMERSIVE_STATE -> if (len > 0) {
                         val active = (p[0].toInt() and 0xFF) != 0
                         AppState.immersive = active
                         listener?.onImmersiveState(active)
                     }
-                    Proto.T_ISLAND_SCROLL -> if (p.size >= 2) {
+                    Proto.T_ISLAND_SCROLL -> if (len >= 2) {
                         listener?.onIslandScroll(bb.getShort(0).toInt())
                     }
-                    Proto.T_AUDIO_FX_STATE -> if (p.size >= 8) {
+                    Proto.T_AUDIO_FX_STATE -> if (len >= 8) {
                         val fxEnabled = (p[0].toInt() and 0xFF) != 0
                         val fxProfile = p[1].toInt() and 0xFF
                         val fxValues = IntArray(5) { i -> (p[2 + i].toInt() and 0xFF).coerceIn(0, 100) }
                         listener?.onAudioFxState(fxEnabled, fxProfile, fxValues)
                     }
-                    else -> Log.d(TAG, "control msg type=${msg.type} len=${p.size}")
+                    else -> Log.d(TAG, "control msg type=$type len=$len")
                 }
             }
         } catch (t: Throwable) {
@@ -240,12 +263,24 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         }
     }
 
-    private fun statsLoop(s: Socket) {
-        // VStats v1.1: 44 bytes, sent at ~200 Hz (direct write, no queue hop) so the host's renderedSeq
-        // credit limiter gets fresh feedback with minimal queue build-up. Rate/bitrate windows stay at
-        // 250 ms for stable displayed numbers.
+    /** Called from the GL thread when a decoded frame is handed to the display; wakes VStats immediately. */
+    fun wakeVStats() {
+        vstatsLock.lock()
         try {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+            vstatsDirty = true
+            vstatsCond.signalAll()
+        } finally {
+            vstatsLock.unlock()
+        }
+    }
+
+    private fun statsLoop(s: Socket) {
+        // VStats v1.1: 44 bytes written directly (no send-queue hop) as soon as each frame renders, so
+        // the host's renderedSeq credit feedback arrives within ~1 frame (~8 ms) at 120 Hz. The 24 ms
+        // fallback timeout still emits periodic stats if rendering pauses. Rate/bitrate windows stay
+        // on a 250 ms cadence for stable displayed numbers.
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
         } catch (_: Throwable) {
         }
         var prevPresented = AppState.stats.presented
@@ -260,12 +295,20 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         var winIdx = 0
         var winN = 0
         while (current === s) {
-            // Streaming (Display mode): 16 ms (~62 Hz) gives fresh renderedSeq credit feedback for the
-            // 120 fps pipeline (host credit cap absorbs ~2 frames) while halving VStats USB/tunnel
-            // traffic and wakeups vs the old 5 ms (200 Hz) loop. Deck / native mode has no video
-            // stream, so VStats is throttled to 200 ms (~5 Hz) and spends almost no CPU.
-            val streaming = AppState.mode == Proto.MODE_SECONDARY
-            Thread.sleep(if (streaming) 16 else 200)
+            if (AppState.mode == Proto.MODE_SECONDARY) {
+                vstatsLock.lock()
+                try {
+                    if (!vstatsDirty && current === s) vstatsCond.awaitNanos(24_000_000L)
+                } catch (_: InterruptedException) {
+                    break
+                } finally {
+                    vstatsDirty = false
+                    vstatsLock.unlock()
+                }
+            } else {
+                // Deck / native mode has no video stream; throttle VStats to 200 ms (~5 Hz).
+                Thread.sleep(200)
+            }
             if (current !== s) break
             val st = AppState.stats
             val now = AppState.nowUs()

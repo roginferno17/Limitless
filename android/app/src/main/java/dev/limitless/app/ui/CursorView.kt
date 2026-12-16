@@ -35,30 +35,46 @@ class CursorView(context: Context) : View(context) {
         out.set(x - 30f * u, y - 28f * u, x + 42f * u, y + 54f * u)
     }
 
-    @Suppress("DEPRECATION")
-    private fun invalidateRect(r: RectF) {
-        if (r.isEmpty) return
-        invalidate(
-            floor(r.left - 2f).toInt(), floor(r.top - 2f).toInt(),
-            ceil(r.right + 2f).toInt(), ceil(r.bottom + 2f).toInt()
-        )
-    }
-
     fun updateCursor(x: Float, y: Float, visible: Boolean, shape: Int) {
         if (width == 0) {
             cursorX = x; cursorY = y; cursorVisible = visible; cursorShape = shape
             return
         }
+        val changed = x != cursorX || y != cursorY || visible != cursorVisible || shape != cursorShape
+        if (!changed) return
         val u = width / 2560f
         if (cursorVisible) cursorBounds(cursorX, cursorY, u, prevRect) else prevRect.setEmpty()
-        val changed = x != cursorX || y != cursorY || visible != cursorVisible || shape != cursorShape
         cursorX = x
         cursorY = y
         cursorVisible = visible
         cursorShape = shape
         if (visible) cursorBounds(x, y, u, curRect) else curRect.setEmpty()
-        if (!prevRect.isEmpty) invalidateRect(prevRect)
-        if (changed && !curRect.isEmpty) invalidateRect(curRect)
+        // Invalidate one union rect covering both the previous and the new cursor position in a
+        // single pass. Two separate partial invalidations could redraw only the new rect and leave
+        // stale arrow pixels behind (visible as a second arrow / cursor trail) when the window
+        // surface is translucent over the GL video hole.
+        var l = Float.POSITIVE_INFINITY
+        var t = Float.POSITIVE_INFINITY
+        var r = Float.NEGATIVE_INFINITY
+        var b = Float.NEGATIVE_INFINITY
+        if (!prevRect.isEmpty) {
+            if (prevRect.left < l) l = prevRect.left
+            if (prevRect.top < t) t = prevRect.top
+            if (prevRect.right > r) r = prevRect.right
+            if (prevRect.bottom > b) b = prevRect.bottom
+        }
+        if (!curRect.isEmpty) {
+            if (curRect.left < l) l = curRect.left
+            if (curRect.top < t) t = curRect.top
+            if (curRect.right > r) r = curRect.right
+            if (curRect.bottom > b) b = curRect.bottom
+        }
+        if (l <= r && t <= b) {
+            invalidate(
+                floor(l - 2f).toInt(), floor(t - 2f).toInt(),
+                ceil(r + 2f).toInt(), ceil(b + 2f).toInt()
+            )
+        }
     }
 
     override fun onDraw(canvas: Canvas) {

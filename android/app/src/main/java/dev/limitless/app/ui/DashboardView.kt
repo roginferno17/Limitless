@@ -1,6 +1,7 @@
 package dev.limitless.app.ui
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
@@ -77,6 +78,59 @@ class DashboardView(context: Context) : View(context) {
     private val appTracks = HashMap<Int, RectF>()
     private val fxProfileNames = arrayOf("GENERAL", "MUSIC", "VOICE", "STREAMING", "GAMING", "MOVIES", "CLASSIC", "LIGHT", "BASS BOOST")
     private val fxLabels = arrayOf("CLARITY", "AMBIENCE", "SURROUND", "DYNAMIC", "BASS")
+    private val pctText = Array(101) { "$it%" }
+    private val fxValText = Array(101) { "${it / 10}.${it % 10}" }
+    private val railToolsStatic = arrayOf(
+        RailTool("shot", "SHOT", Icons.SHOT, "screenshot", "{}", false),
+        RailTool("both", "BOTH", Icons.COMBINED_SHOT, "screenshot_combined", "{}", false),
+        RailTool("lock", "LOCK", Icons.CURSOR_LOCK, "display_lock", "{}", true),
+        RailTool("full", "FULL", Icons.IMMERSIVE, "immersive", "{}", true)
+    )
+    private val photoGlyphPath = Path().apply {
+        moveTo(-0.44f, 0.21f)
+        quadTo(-0.44f, 0.32f, -0.32f, 0.32f)
+        lineTo(0.32f, 0.32f)
+        quadTo(0.44f, 0.32f, 0.44f, 0.21f)
+        lineTo(0.44f, -0.04f)
+        lineTo(0.16f, -0.31f)
+        quadTo(0.11f, -0.39f, 0.05f, -0.31f)
+        lineTo(-0.06f, -0.15f)
+        lineTo(-0.15f, -0.06f)
+        quadTo(-0.21f, -0.03f, -0.25f, 0.03f)
+        close()
+    }
+    private var hsLive = false
+    private var hsStream = false
+    private var hsFps = Double.NaN
+    private var hsLat = Double.NaN
+    private var hsText = "STANDBY"
+    private var heroAppInit = false
+    private var heroAppSrc: String? = null
+    private var heroAppMaxW = -1f
+    private var heroAppFit = ""
+    private var footFpsSrc = Double.NaN
+    private var footFpsStr = ""
+    private var footLatSrc = Double.NaN
+    private var footLatStr = ""
+    private var footResultSrc = ""
+    private var footResultAt = -1L
+    private var footResultFit = ""
+    private var tTempSrc = Float.NaN
+    private var tTempStr = "N/A"
+    private var tCurSrc = 0
+    private var tCurStr = "N/A"
+    private var tRefSrc = Float.NaN
+    private var tRefStr = "0 HZ"
+    private var tSwSrc = -1
+    private var tShSrc = -1
+    private var tStreamStr = "0 x 0"
+    private var mixMoreCount = -1
+    private var mixMoreText = ""
+    private var bgCache: Bitmap? = null
+    private var bgW = 0
+    private var bgH = 0
+    private var geoCache: DeckGeo? = null
+    private var geoCacheU = -1f
 
     // smooth press feedback (Choreographer only while pressed)
     private val press = HashMap<String, Float>()
@@ -89,7 +143,7 @@ class DashboardView(context: Context) : View(context) {
             val dt = if (lastFrameNs == 0L) 16f else ((frameTimeNanos - lastFrameNs) / 1_000_000f).coerceIn(4f, 40f)
             lastFrameNs = frameTimeNanos
             var active = false
-            for (k in pressGoal.keys.toList()) {
+            for (k in pressGoal.keys) {
                 val g = pressGoal[k] ?: 0f
                 val v = press.getOrPut(k) { 0f }
                 val nv = v + (g - v) * (dt / 58f).coerceAtMost(1f)
@@ -170,6 +224,9 @@ class DashboardView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         handler.removeCallbacks(ticker)
+        bgCache?.recycle()
+        bgCache = null
+        bgW = 0; bgH = 0
         super.onDetachedFromWindow()
     }
 
@@ -186,13 +243,30 @@ class DashboardView(context: Context) : View(context) {
         val cy = base - 6f * u
         Art.dot(c, m + 5f * u, cy, 4.5f * u, if (live) Palette.ACCENT_BRIGHT else Palette.TEXT_FAINT)
         var x = m + 22f * u
-        x += Art.text(c, if (live) "LINK ACTIVE" else "LINK STANDBY", x, base, 16f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.1f) + 28f * u
-        if (fps != null) x += Art.text(c, String.format(Locale.US, "%.1f FPS", fps), x, base, 16f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.06f) + 24f * u
-        if (lat != null) x += Art.text(c, String.format(Locale.US, "%.1f MS", lat), x, base, 16f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.06f) + 24f * u
-        val fresh = lastResult.isNotEmpty() && SystemClock.uptimeMillis() - lastResultAt < 6000
+        x += Art.textW(c, if (live) "LINK ACTIVE" else "LINK STANDBY", x, base, 16f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.1f) + 28f * u
+        if (fps != null) {
+            if (fps != footFpsSrc) {
+                footFpsSrc = fps
+                footFpsStr = String.format(Locale.US, "%.1f FPS", fps)
+            }
+            x += Art.textW(c, footFpsStr, x, base, 16f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.06f) + 24f * u
+        }
+        if (lat != null) {
+            if (lat != footLatSrc) {
+                footLatSrc = lat
+                footLatStr = String.format(Locale.US, "%.1f MS", lat)
+            }
+            x += Art.textW(c, footLatStr, x, base, 16f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.06f) + 24f * u
+        }
+        val nowUp = SystemClock.uptimeMillis()
+        val fresh = lastResult.isNotEmpty() && nowUp - lastResultAt < 6000
         if (fresh) {
-            val msg = Art.fit(lastResult.uppercase(Locale.US), 14f * u, Fonts.mono, 0.08f, w * 0.48f)
-            Art.text(c, msg, w - m, base, 14f * u, if (lastResultOk) Palette.TEXT_DIM else Palette.ERROR, Fonts.mono, Paint.Align.RIGHT, 0.08f)
+            if (lastResultAt != footResultAt || lastResult != footResultSrc) {
+                footResultAt = lastResultAt
+                footResultSrc = lastResult
+                footResultFit = Art.fit(lastResult.uppercase(Locale.US), 14f * u, Fonts.mono, 0.08f, w * 0.48f)
+            }
+            Art.text(c, footResultFit, w - m, base, 14f * u, if (lastResultOk) Palette.TEXT_DIM else Palette.ERROR, Fonts.mono, Paint.Align.RIGHT, 0.08f)
         } else {
             Art.text(c, "EXPAND BEYOND THE LIMITS.", w - m, base, 14f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.2f)
         }
@@ -200,13 +274,6 @@ class DashboardView(context: Context) : View(context) {
 
     // ------------------------------------------------------------------ CONTROL DECK
     private data class RailTool(val key: String, val label: String, val icon: Int, val op: String, val args: String, val active: Boolean)
-
-    private fun railTools(): List<RailTool> = listOf(
-        RailTool("shot", "SHOT", Icons.SHOT, "screenshot", "{}", false),
-        RailTool("both", "BOTH", Icons.COMBINED_SHOT, "screenshot_combined", "{}", false),
-        RailTool("lock", "LOCK", Icons.CURSOR_LOCK, "display_lock", "{}", AppState.displayLockActive),
-        RailTool("full", "FULL", Icons.IMMERSIVE, "immersive", "{}", AppState.immersive)
-    )
 
     /**
      * Control Deck layout mapped directly from the reference wireframe
@@ -223,40 +290,269 @@ class DashboardView(context: Context) : View(context) {
         fun my(y: Float): Float = oy + (y - 150f) * sy
         fun rect(l: Float, t: Float, r: Float, b: Float): RectF = RectF(mx(l), my(t), mx(r), my(b))
 
+        private fun panelShaderFor(r: RectF, core: Int): LinearGradient = LinearGradient(
+            r.left, r.top, r.right, r.bottom,
+            intArrayOf(Art.mix(core, 0xFFFFFFFF.toInt(), 0.07f), core, Art.mix(core, 0xFF000000.toInt(), 0.24f)),
+            floatArrayOf(0f, 0.46f, 1f), Shader.TileMode.CLAMP
+        )
+
+        private fun trackShaderFor(t: RectF, light: Boolean): LinearGradient = LinearGradient(
+            0f, t.top, 0f, t.bottom,
+            intArrayOf(if (light) 0xFF221C1F.toInt() else 0xFF211B1E.toInt(),
+                if (light) 0xFF3A3134.toInt() else 0xFF3B3236.toInt()),
+            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+
+        private fun fillShaderFor(t: RectF): LinearGradient = LinearGradient(
+            0f, t.top, 0f, t.bottom,
+            intArrayOf(0xFFFFFFFF.toInt(), 0xFFF7F6F8.toInt(), 0xFFE3E2E6.toInt()),
+            floatArrayOf(0f, 0.52f, 1f), Shader.TileMode.CLAMP
+        )
+
+        private fun switchShaderFor(r: RectF): LinearGradient = LinearGradient(
+            r.left, r.top, r.right, r.bottom,
+            intArrayOf(Palette.ACCENT, Palette.BURGUNDY), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+
+        private fun redGrad(r: RectF): LinearGradient = LinearGradient(
+            r.left, r.top, r.right, r.bottom,
+            intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+
         val frame = RectF(314f * u, 88f * u, 2246f * u, 1446f * u)
+        val frameShader = panelShaderFor(frame, deckFrameCore)
         val sparkCx = mx(140.5f)
         val sparkCy = my(171.5f)
         val rail = rect(121f, 201f, 160f, 497f)
+        private val railTileYs = floatArrayOf(my(232f), my(276f), my(320f), my(364f), my(445f))
+        val railTileBoxes = Array(5) { i ->
+            val cx = rail.centerX(); val cy = railTileYs[i]
+            RectF(cx - 24f * u, cy - 24f * u, cx + 24f * u, cy + 24f * u)
+        }
+        val railTileShaders = Array(5) { i -> redGrad(railTileBoxes[i]) }
+        val railTileHits = Array(5) { i ->
+            RectF(rail.left - 4f * u, railTileYs[i] - 46f * u, rail.right + 4f * u, railTileYs[i] + 50f * u)
+        }
+        val taskHit = RectF(
+            rail.centerX() - 62f * u, my(480f) - 60f * u,
+            rail.centerX() + 62f * u, min(rail.bottom, my(480f) + 58f * u)
+        )
         val hero = rect(171f, 151f, 496f, 497f)
+        val heroShader = LinearGradient(
+            hero.left, hero.top, hero.right, hero.bottom,
+            intArrayOf(Palette.ACCENT_BRIGHT, Palette.ACCENT, Palette.BURGUNDY, 0xFF230A11.toInt()),
+            floatArrayOf(0f, 0.32f, 0.74f, 1f), Shader.TileMode.CLAMP
+        )
         val notchCx = mx(181f)
         val notchCy = my(327f)
+        val cameraHit = RectF(
+            notchCx - 78f * u, notchCy - 78f * u, notchCx + 78f * u, notchCy + 78f * u
+        )
+        val cameraShader = redGrad(
+            RectF(notchCx - 58f * u, notchCy - 58f * u, notchCx + 58f * u, notchCy + 58f * u)
+        )
         val mixer = rect(331f, 397f, 496f, 497f)
+        val mixerShader = panelShaderFor(mixer, 0xFF151014.toInt())
+        val moat = RectF(
+            mixer.left - 44f * u, mixer.top - 44f * u,
+            hero.right + 60f * u, hero.bottom + 60f * u
+        )
+        val mixerPill = RectF(
+            mixer.left + 30f * u, mixer.top + 30f * u,
+            mixer.left + 244f * u, mixer.top + 76f * u
+        )
+        private val mixLeft = mixer.left + 30f * u
+        private val mixRight = mixer.right - 28f * u
+        private val mixTop = mixer.top + 94f * u
+        private val mixBottom = mixer.bottom - 42f * u
+        val mixerCells = Array(9) { idx ->
+            val cellW = (mixRight - mixLeft - 24f * u) / 3f
+            val cellH = (mixBottom - mixTop - 20f * u) / 3f
+            val col = idx % 3
+            val row = idx / 3
+            val l = mixLeft + col * (cellW + 12f * u)
+            val t = mixTop + row * (cellH + 10f * u)
+            RectF(l, t, l + cellW, t + cellH)
+        }
+        val mixerShaders = Array(9) { i ->
+            val cell = mixerCells[i]
+            LinearGradient(
+                cell.left, cell.top, cell.right, cell.bottom,
+                intArrayOf(0xFFEE0039.toInt(), 0xFFB3002B.toInt(), 0xFF54091B.toInt()),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+            )
+        }
+        val mixerEmpty = run {
+            val cx = mixLeft + (mixRight - mixLeft) / 2f
+            val cy = mixTop + (mixBottom - mixTop) / 2f
+            RectF(cx - 150f * u, cy - 24f * u, cx + 150f * u, cy + 24f * u)
+        }
+        val mixerDashes = Array(5) { i ->
+            val by = mixer.bottom - 21f * u
+            if (i == 0) RectF(mixer.left + 34f * u, by, mixer.left + 60f * u, by + 3f * u)
+            else {
+                val bx = mixer.left + 68f * u + (i - 1) * 20f * u
+                RectF(bx, by, bx + 13f * u, by + 3f * u)
+            }
+        }
         val linkPill = rect(507f, 151f, 620f, 180f)
         val card1 = rect(507f, 189f, 620f, 330f)
+        val card1Shader = panelShaderFor(card1, 0xFF1A1418.toInt())
+        val masterMuteCx = card1.right - 28f * u - 30f * u
+        val masterMuteCy = card1.top + 94f * u
+        val masterMuteHit = RectF(
+            masterMuteCx - 36f * u, masterMuteCy - 36f * u,
+            masterMuteCx + 36f * u, masterMuteCy + 36f * u
+        )
+        val masterKnob = RectF(
+            card1.left + 18f * u, card1.top + 54f * u,
+            card1.left + 56f * u, card1.top + 132f * u
+        )
+        val masterMuteShader = redGrad(
+            RectF(masterMuteCx - 28f * u, masterMuteCy - 28f * u, masterMuteCx + 28f * u, masterMuteCy + 28f * u)
+        )
+        val masterTrackR = RectF(
+            card1.left + 80f * u, card1.top + 128f * u,
+            card1.right - 28f * u, card1.top + 164f * u
+        )
+        val masterTrackShader = trackShaderFor(masterTrackR, false)
+        val masterFillShader = fillShaderFor(masterTrackR)
+        val masterSliderHit = RectF(
+            card1.left + 70f * u, card1.top + 112f * u,
+            card1.right - 18f * u, card1.top + 172f * u
+        )
         val card2 = rect(507f, 240f, 620f, 365f)
+        val card2Shader = panelShaderFor(card2, 0xFF1A1418.toInt())
+        private val dispX = card2.left + 80f * u
+        private val dispRight = card2.right - 28f * u
+        private val dispBw = (dispRight - dispX - 12f * u) / 2f
+        private val dispTop = card2.top + 56f * u
+        private val dispBottom = card2.top + 160f * u
+        val lockRect = RectF(dispX, dispTop, dispX + dispBw, dispBottom)
+        val immRect = RectF(dispX + dispBw + 12f * u, dispTop, dispRight, dispBottom)
+        val displayKnob = RectF(
+            card2.left + 18f * u, card2.top + 42f * u,
+            card2.left + 56f * u, card2.top + 114f * u
+        )
+        val lockSw = RectF(
+            lockRect.centerX() - 23f * u, lockRect.bottom - 36f * u,
+            lockRect.centerX() + 23f * u, lockRect.bottom - 14f * u
+        )
+        val immSw = RectF(
+            immRect.centerX() - 23f * u, immRect.bottom - 36f * u,
+            immRect.centerX() + 23f * u, immRect.bottom - 14f * u
+        )
+        val lockSwShader = switchShaderFor(lockSw)
+        val immSwShader = switchShaderFor(immSw)
         val card3 = rect(507f, 290f, 620f, 377f)
+        val card3Shadow = RectF(
+            card3.left - 2f * u, card3.top + 10f * u,
+            card3.right + 2f * u, card3.bottom + 16f * u
+        )
+        val card3Shader = LinearGradient(
+            card3.left, card3.top, card3.right, card3.bottom,
+            intArrayOf(0xFFF8F1F3.toInt(), deckCream, deckCreamDeep),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        val tabletKnob = RectF(
+            card3.left + 18f * u, card3.top + 66f * u,
+            card3.left + 56f * u, card3.top + 162f * u
+        )
+        val brightTrackR = RectF(
+            card3.left + 80f * u, card3.top + 122f * u,
+            card3.right - 28f * u, card3.top + 158f * u
+        )
+        val brightTrackShader = trackShaderFor(brightTrackR, true)
+        val brightFillShader = fillShaderFor(brightTrackR)
+        val brightSliderHit = RectF(
+            card3.left + 68f * u, card3.top + 106f * u,
+            card3.right - 16f * u, card3.top + 168f * u
+        )
         val fxPanel = rect(507f, 388f, 620f, 497f)
+        val fxShader = panelShaderFor(fxPanel, 0xFF1A1418.toInt())
+        private val fxLeft = fxPanel.left + 22f * u
+        private val fxRight = fxPanel.right - 22f * u
+        val fxToggleR = RectF(fxRight - 82f * u, fxPanel.top + 15f * u, fxRight, fxPanel.top + 43f * u)
+        val fxToggleHit = RectF(
+            fxToggleR.left - 6f * u, fxToggleR.top - 4f * u,
+            fxToggleR.right + 6f * u, fxToggleR.bottom + 4f * u
+        )
+        val fxToggleShader = redGrad(fxToggleR)
+        val fxProw = RectF(fxLeft, fxPanel.top + 52f * u, fxRight, fxPanel.top + 92f * u)
+        val fxPrevHit = RectF(fxProw.left, fxProw.top, fxProw.left + 40f * u, fxProw.bottom)
+        val fxNextHit = RectF(fxProw.right - 40f * u, fxProw.top, fxProw.right, fxProw.bottom)
+        val fxChevronLeft = Path().apply {
+            val cx = fxProw.left + 24f * u
+            val cy = fxProw.centerY()
+            moveTo(cx + 3.2f * u, cy - 6f * u)
+            lineTo(cx - 3.2f * u, cy)
+            lineTo(cx + 3.2f * u, cy + 6f * u)
+        }
+        val fxChevronRight = Path().apply {
+            val cx = fxProw.right - 24f * u
+            val cy = fxProw.centerY()
+            moveTo(cx - 3.2f * u, cy - 6f * u)
+            lineTo(cx + 3.2f * u, cy)
+            lineTo(cx - 3.2f * u, cy + 6f * u)
+        }
+        private val fxTop = fxProw.bottom + 9f * u
+        private val fxRowH = (fxPanel.bottom - 14f * u - fxTop) / 5f
+        val fxSliderHits = Array(5) { i ->
+            val y = fxTop + i * fxRowH
+            RectF(fxLeft - 4f * u, y, fxRight + 4f * u, y + fxRowH - 4f * u)
+        }
+        val fxTrackRs = Array(5) { i ->
+            val y = fxTop + i * fxRowH
+            RectF(fxLeft, y + 21f * u, fxRight, y + 32f * u)
+        }
+        val fxTrackShaders = Array(5) { i ->
+            val t = fxTrackRs[i]
+            LinearGradient(
+                t.left, t.centerY(), t.right, t.centerY(),
+                intArrayOf(Palette.ACCENT, Palette.ACCENT_BRIGHT, Palette.PINK),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+            )
+        }
+    }
+
+    private fun drawCachedBackground(c: Canvas) {
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return
+        var bmp = bgCache
+        if (bmp == null || bgW != w || bgH != h) {
+            bmp?.recycle()
+            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            Art.background(Canvas(bmp), w.toFloat(), h.toFloat())
+            bgCache = bmp
+            bgW = w
+            bgH = h
+        }
+        c.drawBitmap(bmp, 0f, 0f, null)
+    }
+
+    private fun cachedGeo(u: Float): DeckGeo {
+        val uu = width / 2560f
+        var g = geoCache
+        if (g == null || geoCacheU != uu) {
+            g = DeckGeo(uu)
+            geoCache = g
+            geoCacheU = uu
+            masterTrack.set(g.masterTrackR)
+            brightTrack.set(g.brightTrackR)
+            for (i in 0 until 5) fxTracks[i].set(g.fxTrackRs[i])
+        }
+        return g
     }
 
     private fun drawDeck(c: Canvas, u: Float) {
         val pc = PcTelemetryStore.latest
         appTracks.clear()
-        val g = DeckGeo(u)
+        val g = cachedGeo(u)
 
-        // Outer casing (wireframe rounded frame)
-        Art.panel(c, g.frame, 66f * u, u, 0xFF1E1418.toInt(), deckFrameCore)
-        c.save()
-        val fclip = Path()
-        fclip.addRoundRect(g.frame, 66f * u, 66f * u, Path.Direction.CW)
-        c.clipPath(fclip)
-        Art.fill.shader = RadialGradient(
-            g.frame.left + g.frame.width() * 0.80f, g.frame.top, g.frame.width() * 0.55f,
-            intArrayOf(0x2C54091B.toInt(), 0x00000000), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
-        )
-        Art.fill.alpha = 255
-        c.drawRect(g.frame, Art.fill)
-        Art.fill.shader = null
-        c.restore()
+        // Outer casing (cached gradient shader; zero clip paths/radials)
+        Art.panel(c, g.frame, 66f * u, u, 0xFF1E1418.toInt(), deckFrameCore, g.frameShader)
 
         drawDeckHero(c, g, u, pc)
         drawDeckRail(c, g, u)
@@ -268,44 +564,26 @@ class DashboardView(context: Context) : View(context) {
         Art.fill.shader = null
         Art.fill.alpha = 255
         Art.fill.color = color
-        val s = size
-        c.drawCircle(cx - s * 0.20f, cy - s * 0.30f, s * 0.115f, Art.fill)
-        val p = Path()
-        val l = cx - s * 0.44f
-        val r = cx + s * 0.44f
-        val b = cy + s * 0.32f
-        p.moveTo(l, b - s * 0.11f)
-        p.quadTo(l, b, l + s * 0.12f, b)
-        p.lineTo(r - s * 0.12f, b)
-        p.quadTo(r, b, r, b - s * 0.11f)
-        p.lineTo(r, cy - s * 0.04f)
-        p.lineTo(cx + s * 0.16f, cy - s * 0.31f)
-        p.quadTo(cx + s * 0.11f, cy - s * 0.39f, cx + s * 0.05f, cy - s * 0.31f)
-        p.lineTo(cx - s * 0.06f, cy - s * 0.15f)
-        p.lineTo(cx - s * 0.15f, cy - s * 0.06f)
-        p.quadTo(cx - s * 0.21f, cy - s * 0.03f, cx - s * 0.25f, cy + s * 0.03f)
-        p.close()
-        c.drawPath(p, Art.fill)
+        c.drawCircle(cx - size * 0.20f, cy - size * 0.30f, size * 0.115f, Art.fill)
+        c.save()
+        c.translate(cx, cy)
+        c.scale(size, size)
+        c.drawPath(photoGlyphPath, Art.fill)
+        c.restore()
     }
 
     private fun drawDeckHero(c: Canvas, g: DeckGeo, u: Float, pc: PcTelemetry?) {
         val hero = g.hero
-        Art.gradientPanel(c, hero, 82f * u, u)
-        val clip = Path()
-        clip.addRoundRect(hero, 82f * u, 82f * u, Path.Direction.CW)
-        c.save()
-        c.clipPath(clip)
+        Art.gradientPanel(c, hero, 82f * u, u, g.heroShader)
         // watermark mark in the upper right
         Art.mark(c, hero.right - 330f * u, hero.top + 66f * u, 250f * u, 0x16FFFFFF, 8f * u)
         // dark moat carving the mixer cutout out of the hero's bottom-right
-        val moat = RectF(g.mixer.left - 44f * u, g.mixer.top - 44f * u, hero.right + 60f * u, hero.bottom + 60f * u)
         Art.fill.shader = null
         Art.fill.alpha = 255
         Art.fill.color = deckFrameCore
-        c.drawRoundRect(moat, 72f * u, 72f * u, Art.fill)
+        c.drawRoundRect(g.moat, 72f * u, 72f * u, Art.fill)
         // concave circular notch on the hero's left edge
         c.drawCircle(g.notchCx, g.notchCy, 80f * u, Art.fill)
-        c.restore()
 
         val live = AppState.controlConnected
         val tx = hero.left + 48f * u
@@ -317,9 +595,20 @@ class DashboardView(context: Context) : View(context) {
         val lat = pc?.streamLatencyMs
         val liveStream = pc?.streamLive == true && fps != null
         val status = when {
-            !live -> "STANDBY"
-            liveStream -> String.format(Locale.US, "LIVE  %.1f FPS  /  %.1f MS", fps, lat ?: 0.0)
-            else -> "LINKED"
+            !live -> { hsLive = false; hsStream = false; "STANDBY" }
+            liveStream -> {
+                val f = fps ?: 0.0
+                val l = lat ?: 0.0
+                if (!hsLive || !hsStream || hsFps != f || hsLat != l) {
+                    hsLive = true; hsStream = true; hsFps = f; hsLat = l
+                    hsText = String.format(Locale.US, "LIVE  %.1f FPS  /  %.1f MS", f, l)
+                }
+                hsText
+            }
+            else -> {
+                if (!hsLive || hsStream) { hsLive = true; hsStream = false; hsText = "LINKED" }
+                hsText
+            }
         }
         val sw = Art.measure(status, 13.5f * u, Fonts.monoMedium, 0.1f)
         Art.text(c, status, tr, top, 13.5f * u, if (live) Palette.ON_GRADIENT else Palette.ON_GRADIENT_FAINT, Fonts.monoMedium, Paint.Align.RIGHT, 0.1f)
@@ -329,9 +618,15 @@ class DashboardView(context: Context) : View(context) {
         val iconCy = g.my(263f)
         drawPhotoGlyph(c, hero.centerX(), iconCy, 132f * u, 0xCCFFFFFF.toInt())
         val app = pc?.activeApp
-        val appTxt = app ?: "NO ACTIVE WINDOW"
+        val appMaxW = hero.width() - 260f * u
+        if (!heroAppInit || app != heroAppSrc || appMaxW != heroAppMaxW) {
+            heroAppInit = true
+            heroAppSrc = app
+            heroAppMaxW = appMaxW
+            heroAppFit = Art.fit(app ?: "NO ACTIVE WINDOW", 54f * u, Fonts.semi, -0.02f, appMaxW)
+        }
         Art.textC(
-            c, Art.fit(appTxt, 54f * u, Fonts.semi, -0.02f, hero.width() - 260f * u),
+            c, heroAppFit,
             hero.centerX(), iconCy + 132f * u, 54f * u,
             if (app != null) Palette.ON_GRADIENT else Palette.ON_GRADIENT_FAINT,
             Fonts.semi, Paint.Align.CENTER, -0.02f
@@ -344,8 +639,7 @@ class DashboardView(context: Context) : View(context) {
 
         // Notch circular button (camera override)
         val np = pOf("rail:cam")
-        val nr = 78f * u
-        hits.add(Hit(K_BTN, "rail:cam", RectF(g.notchCx - nr, g.notchCy - nr, g.notchCx + nr, g.notchCy + nr),
+        hits.add(Hit(K_BTN, "rail:cam", g.cameraHit,
             op = "camera_override", args = "{}", label = "Camera override"))
         val br = 58f * u
         val camOn = AppState.cameraOverride
@@ -353,9 +647,7 @@ class DashboardView(context: Context) : View(context) {
         val nsc = 1f - 0.05f * np
         c.scale(nsc, nsc, g.notchCx, g.notchCy)
         if (camOn) {
-            Art.fill.shader = LinearGradient(g.notchCx - br, g.notchCy - br, g.notchCx + br, g.notchCy + br,
-                intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
-                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            Art.fill.shader = g.cameraShader
             Art.fill.alpha = 255
             c.drawCircle(g.notchCx, g.notchCy, br, Art.fill)
             Art.fill.shader = null
@@ -392,31 +684,31 @@ class DashboardView(context: Context) : View(context) {
         val cx = rail.centerX()
         Art.inset(c, rail, rail.width() / 2f, u, 0xFF1A1317.toInt(), Palette.LINE)
 
-        val tools = railTools()
-        val ys = floatArrayOf(232f, 276f, 320f, 364f)
-        for ((i, tool) in tools.withIndex()) {
-            val cy = g.my(ys[i])
+        for (i in 0 until 4) {
+            val tool = railToolsStatic[i]
             val key = "rail:${tool.key}"
             val p = pOf(key)
-            val hr = RectF(rail.left - 4f * u, cy - 46f * u, rail.right + 4f * u, cy + 50f * u)
-            hits.add(Hit(K_BTN, key, hr, op = tool.op, args = tool.args, label = tool.key))
-            drawRailTile(c, cx, cy, 24f * u, tool.icon, tool.label, tool.active, p, u)
+            hits.add(Hit(K_BTN, key, g.railTileHits[i], op = tool.op, args = tool.args, label = tool.key))
+            val active = when (i) {
+                2 -> AppState.displayLockActive
+                3 -> AppState.immersive
+                else -> false
+            }
+            drawRailTile(c, g.railTileBoxes[i], tool.icon, tool.label, active, p, u, g.railTileShaders[i])
         }
 
         // lower speaker tile
-        val spY = g.my(445f)
         val spKey = "rail:spkr"
         val spP = pOf(spKey)
-        hits.add(Hit(K_BTN, spKey, RectF(rail.left - 4f * u, spY - 46f * u, rail.right + 4f * u, spY + 50f * u),
+        hits.add(Hit(K_BTN, spKey, g.railTileHits[4],
             op = "audio_to_tablet", args = "{}", label = "Speaker override"))
-        drawRailTile(c, cx, spY, 24f * u, Icons.SPEAKER, "SPKR", AppState.audioToTablet, spP, u)
+        drawRailTile(c, g.railTileBoxes[4], Icons.SPEAKER, "SPKR", AppState.audioToTablet, spP, u, g.railTileShaders[4])
 
         // bottom circular task-manager button (mode switching lives only in the Island)
         val botCy = g.my(480f)
         val br = 54f * u
         val bp = pOf("rail:tasks")
-        val brect = RectF(cx - br - 8f * u, botCy - br - 6f * u, cx + br + 8f * u, min(rail.bottom, botCy + br + 4f * u))
-        hits.add(Hit(K_BTN, "rail:tasks", brect, op = "task_manager", args = "{}", label = "Task manager"))
+        hits.add(Hit(K_BTN, "rail:tasks", g.taskHit, op = "task_manager", args = "{}", label = "Task manager"))
         c.save()
         val bsc = 1f - 0.06f * bp
         c.scale(bsc, bsc, cx, botCy)
@@ -433,15 +725,16 @@ class DashboardView(context: Context) : View(context) {
         c.restore()
     }
 
-    private fun drawRailTile(c: Canvas, cx: Float, cy: Float, half: Float, icon: Int, label: String, active: Boolean, p: Float, u: Float) {
+    private fun drawRailTile(
+        c: Canvas, box: RectF, icon: Int, label: String, active: Boolean, p: Float, u: Float, activeShader: Shader
+    ) {
+        val cx = box.centerX()
+        val cy = box.centerY()
         c.save()
         val k = 0.94f + 0.06f * p
         c.scale(k, k, cx, cy)
-        val box = RectF(cx - half, cy - half, cx + half, cy + half)
         if (active) {
-            Art.fill.shader = LinearGradient(box.left, box.top, box.right, box.bottom,
-                intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
-                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            Art.fill.shader = activeShader
             Art.fill.alpha = 255
             c.drawRoundRect(box, 13f * u, 13f * u, Art.fill)
             Art.fill.shader = null
@@ -463,11 +756,11 @@ class DashboardView(context: Context) : View(context) {
 
     private fun drawDeckMixer(c: Canvas, g: DeckGeo, u: Float) {
         val r = g.mixer
-        Art.panel(c, r, 52f * u, u, 0xFF1F171B.toInt(), 0xFF151014.toInt())
+        Art.panel(c, r, 52f * u, u, 0xFF1F171B.toInt(), 0xFF151014.toInt(), g.mixerShader)
         val apps = PcTelemetryStore.latest?.mixer ?: emptyList()
 
         // white header label pill
-        val hp = RectF(r.left + 30f * u, r.top + 30f * u, r.left + 244f * u, r.top + 76f * u)
+        val hp = g.mixerPill
         Art.fill.shader = null
         Art.fill.alpha = 255
         Art.fill.color = deckCream
@@ -475,37 +768,33 @@ class DashboardView(context: Context) : View(context) {
         Art.textC(c, "APP AUDIO MIXER", hp.centerX(), hp.centerY(), 13f * u, deckInk, Fonts.monoMedium, Paint.Align.CENTER, 0.1f)
         val note = when {
             apps.isEmpty() -> "NO AUDIO"
-            apps.size > 9 -> "PER-APP  \u00B7  +${apps.size - 9} MORE"
+            apps.size > 9 -> {
+                val extra = apps.size - 9
+                if (extra != mixMoreCount) {
+                    mixMoreCount = extra
+                    mixMoreText = "PER-APP  \u00B7  +$extra MORE"
+                }
+                mixMoreText
+            }
             else -> "PER-APP  \u00B7  WINDOWS SESSIONS"
         }
         Art.textC(c, note, r.right - 28f * u, hp.centerY(), 11f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
 
-        val left = r.left + 30f * u
-        val right = r.right - 28f * u
-        val gTop = r.top + 94f * u
-        val gBottom = r.bottom - 42f * u
-        val gapX = 12f * u
-        val gapY = 10f * u
-        val cellW = (right - left - gapX * 2f) / 3f
-        val cellH = (gBottom - gTop - gapY * 2f) / 3f
         val now = SystemClock.uptimeMillis()
         for (idx in 0 until 9) {
-            val col = idx % 3
-            val row = idx / 3
-            val cell = RectF(left + col * (cellW + gapX), gTop + row * (cellH + gapY),
-                left + col * (cellW + gapX) + cellW, gTop + row * (cellH + gapY) + cellH)
+            val cell = g.mixerCells[idx]
             val app = apps.getOrNull(idx)
             if (app == null) {
                 Art.stroke.pathEffect = null
                 Art.stroke.color = 0x33FFFFFF
                 Art.stroke.strokeWidth = 1.1f * u
-                c.drawRoundRect(cell, cellH / 2f, cellH / 2f, Art.stroke)
+                c.drawRoundRect(cell, cell.height() / 2f, cell.height() / 2f, Art.stroke)
                 continue
             }
             val key = "app:${app.pid}"
             val p = pOf(key)
-            hits.add(Hit(K_APP_SLIDER, key, RectF(cell), pid = app.pid))
-            appTracks[app.pid] = RectF(cell)
+            hits.add(Hit(K_APP_SLIDER, key, cell, pid = app.pid))
+            appTracks[app.pid] = cell
             val vol = when {
                 dragKind == 3 && dragPid == app.pid -> dragVal
                 appOverridePid == app.pid && now < appOverrideUntil -> appOverrideVal
@@ -520,20 +809,12 @@ class DashboardView(context: Context) : View(context) {
             Art.fill.color = if (app.muted) 0xFF1C1419.toInt() else 0xFF1A1216.toInt()
             c.drawRoundRect(cell, rad, rad, Art.fill)
             if (!app.muted && vol > 0) {
-                val fw = cell.width() * vol / 100f
-                val fillR = RectF(cell.left, cell.top, cell.left + maxOf(fw, cell.height()), cell.bottom)
-                c.save()
-                val cp = Path()
-                cp.addRoundRect(cell, rad, rad, Path.Direction.CW)
-                c.clipPath(cp)
-                Art.fill.shader = LinearGradient(cell.left, cell.top, cell.right, cell.bottom,
-                    intArrayOf(0xFFEE0039.toInt(), 0xFFB3002B.toInt(), 0xFF54091B.toInt()),
-                    floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+                val fw = maxOf(cell.width() * vol / 100f, cell.height()).coerceAtMost(cell.width())
+                Art.fill.shader = g.mixerShaders[idx]
                 Art.fill.alpha = if (app.active) 255 else 205
-                c.drawRect(fillR, Art.fill)
+                c.drawRoundRect(cell.left, cell.top, cell.left + fw, cell.bottom, rad, rad, Art.fill)
                 Art.fill.shader = null
                 Art.fill.alpha = 255
-                c.restore()
             }
             Art.stroke.pathEffect = null
             Art.stroke.color = if (app.active) 0x66FFFFFF else if (p > 0.05f) 0x44FFFFFF else Palette.LINE_SOFT
@@ -547,14 +828,12 @@ class DashboardView(context: Context) : View(context) {
             val nameMax = cell.right - 14f * u - 46f * u - tx
             Art.textC(c, Art.fit(app.name, 15.5f * u, Fonts.medium, 0f, nameMax), tx, cell.centerY(), 15.5f * u,
                 if (app.muted) Palette.TEXT_FAINT else Palette.TEXT, Fonts.medium)
-            Art.textC(c, "$vol%", cell.right - 14f * u, cell.centerY(), 12.5f * u,
+            Art.textC(c, pctText[vol.coerceIn(0, 100)], cell.right - 14f * u, cell.centerY(), 12.5f * u,
                 if (app.muted) Palette.TEXT_FAINT else Palette.TEXT, Fonts.monoMedium, Paint.Align.RIGHT)
             c.restore()
         }
         if (apps.isEmpty()) {
-            val cx = left + (right - left) / 2f
-            val cy = gTop + (gBottom - gTop) / 2f
-            val cr = RectF(cx - 150f * u, cy - 24f * u, cx + 150f * u, cy + 24f * u)
+            val cr = g.mixerEmpty
             Art.fill.shader = null
             Art.fill.alpha = 255
             Art.fill.color = 0xF0151014.toInt()
@@ -563,20 +842,14 @@ class DashboardView(context: Context) : View(context) {
             Art.stroke.color = Palette.LINE_SOFT
             Art.stroke.strokeWidth = 1.1f * u
             c.drawRoundRect(cr, cr.height() / 2f, cr.height() / 2f, Art.stroke)
-            Art.textC(c, "NO ACTIVE AUDIO APPS", cx, cy, 12.5f * u, Palette.TEXT_FAINT, Fonts.monoMedium, Paint.Align.CENTER, 0.1f)
+            Art.textC(c, "NO ACTIVE AUDIO APPS", cr.centerX(), cr.centerY(), 12.5f * u, Palette.TEXT_FAINT, Fonts.monoMedium, Paint.Align.CENTER, 0.1f)
         }
         // subtle bottom marker dashes (reference detail)
-        val by = r.bottom - 21f * u
-        var bx = r.left + 34f * u
         Art.fill.shader = null
         Art.fill.alpha = 255
-        Art.fill.color = 0xAAFFFFFF.toInt()
-        c.drawRoundRect(RectF(bx, by, bx + 26f * u, by + 3f * u), 1.5f * u, 1.5f * u, Art.fill)
-        bx += 34f * u
-        Art.fill.color = 0x33FFFFFF
-        for (i in 0 until 4) {
-            c.drawRoundRect(RectF(bx, by, bx + 13f * u, by + 3f * u), 1.5f * u, 1.5f * u, Art.fill)
-            bx += 20f * u
+        for (i in 0 until 5) {
+            Art.fill.color = if (i == 0) 0xAAFFFFFF.toInt() else 0x33FFFFFF
+            c.drawRoundRect(g.mixerDashes[i], 1.5f * u, 1.5f * u, Art.fill)
         }
     }
 
@@ -588,8 +861,7 @@ class DashboardView(context: Context) : View(context) {
         drawDeckSoundFx(c, g, u)
     }
 
-    private fun drawDeckKnob(c: Canvas, card: RectF, top: Float, h: Float, u: Float, lit: Boolean) {
-        val k = RectF(card.left + 18f * u, top, card.left + 56f * u, top + h)
+    private fun drawDeckKnob(c: Canvas, k: RectF, u: Float, lit: Boolean) {
         Art.fill.shader = null
         Art.fill.alpha = 255
         Art.fill.color = if (lit) Palette.BURGUNDY else 0xFF231A20.toInt()
@@ -614,28 +886,25 @@ class DashboardView(context: Context) : View(context) {
 
     private fun drawDeckMaster(c: Canvas, g: DeckGeo, u: Float) {
         val card = g.card1
-        Art.panel(c, card, 52f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt())
+        Art.panel(c, card, 52f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt(), g.card1Shader)
         val known = AppState.masterKnown || dragKind == 1
         val vol = if (dragKind == 1) dragVal else AppState.masterVolume
         val muted = AppState.masterMuted
-        drawDeckKnob(c, card, card.top + 54f * u, 78f * u, u, muted)
+        drawDeckKnob(c, g.masterKnob, u, muted)
         val x = card.left + 80f * u
         val right = card.right - 28f * u
         val top = card.top
         Art.text(c, "MASTER AUDIO", x, top + 38f * u, 13.5f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
         Art.text(c, "WINDOWS ENDPOINT", right, top + 38f * u, 10.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.08f)
-        Art.text(c, if (known) "$vol%" else "--%", x - 2f * u, top + 112f * u, 54f * u,
+        Art.text(c, if (known) pctText[vol.coerceIn(0, 100)] else "--%", x - 2f * u, top + 112f * u, 54f * u,
             if (muted) Palette.TEXT_DIM else Palette.TEXT, Fonts.semi, spacing = -0.02f)
-        val mcx = right - 30f * u
-        val mcy = top + 94f * u
+        val mcx = g.masterMuteCx
+        val mcy = g.masterMuteCy
         val mr = 28f * u
-        val mrect = RectF(mcx - mr - 8f * u, mcy - mr - 8f * u, mcx + mr + 8f * u, mcy + mr + 8f * u)
-        hits.add(Hit(K_MASTER_MUTE, "mute_master", mrect))
+        hits.add(Hit(K_MASTER_MUTE, "mute_master", g.masterMuteHit))
         val mh = pOf("mute_master") > 0.05f
         if (muted) {
-            Art.fill.shader = LinearGradient(mcx - mr, mcy - mr, mcx + mr, mcy + mr,
-                intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
-                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            Art.fill.shader = g.masterMuteShader
             Art.fill.alpha = 255
             c.drawCircle(mcx, mcy, mr, Art.fill)
             Art.fill.shader = null
@@ -650,39 +919,38 @@ class DashboardView(context: Context) : View(context) {
             c.drawCircle(mcx, mcy, mr, Art.stroke)
         }
         Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, mcx, mcy, 25f * u, Palette.TEXT, 2.0f * u)
-        val track = RectF(x, top + 128f * u, right, top + 164f * u)
-        masterTrack.set(track)
-        hits.add(Hit(K_MASTER_SLIDER, "master", RectF(x - 10f * u, top + 112f * u, right + 10f * u, top + 172f * u)))
+        val track = g.masterTrackR
+        hits.add(Hit(K_MASTER_SLIDER, "master", g.masterSliderHit))
         Art.slider(c, track, if (known) vol / 100f else 0f, u, active = true, dim = muted,
             icon = if (muted) Icons.MUTE else Icons.VOLUME,
-            pressed = dragKind == 1 || pOf("master") > 0.05f)
+            pressed = dragKind == 1 || pOf("master") > 0.05f,
+            trackShader = g.masterTrackShader, fillShader = g.masterFillShader)
     }
 
     private fun drawDeckDisplay(c: Canvas, g: DeckGeo, u: Float) {
         val card = g.card2
-        Art.panel(c, card, 52f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt())
+        Art.panel(c, card, 52f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt(), g.card2Shader)
         val lockOn = AppState.displayLockActive
         val immOn = AppState.immersive
-        drawDeckKnob(c, card, card.top + 42f * u, 72f * u, u, lockOn || immOn)
+        drawDeckKnob(c, g.displayKnob, u, lockOn || immOn)
         val x = card.left + 80f * u
         val right = card.right - 28f * u
         val top = card.top
         Art.text(c, "DISPLAY", x, top + 36f * u, 13.5f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
         Art.text(c, "PC CONTROLS", right, top + 36f * u, 10.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.08f)
 
-        val gap = 12f * u
-        val bw = (right - x - gap) / 2f
-        val bt = top + 56f * u
-        val bb = top + 160f * u
-        val lockR = RectF(x, bt, x + bw, bb)
-        val immR = RectF(x + bw + gap, bt, right, bb)
-        hits.add(Hit(K_BTN, "lock", RectF(lockR), op = "display_lock", args = "{}", label = "Display lock"))
-        hits.add(Hit(K_BTN, "imm", RectF(immR), op = "immersive", args = "{}", label = "Immersive mode"))
-        drawDeckToggle(c, lockR, u, Icons.CURSOR_LOCK, "LOCK", lockOn, pOf("lock"))
-        drawDeckToggle(c, immR, u, Icons.IMMERSIVE, "IMMERSIVE", immOn, pOf("imm"))
+        val lockR = g.lockRect
+        val immR = g.immRect
+        hits.add(Hit(K_BTN, "lock", lockR, op = "display_lock", args = "{}", label = "Display lock"))
+        hits.add(Hit(K_BTN, "imm", immR, op = "immersive", args = "{}", label = "Immersive mode"))
+        drawDeckToggle(c, lockR, u, Icons.CURSOR_LOCK, "LOCK", lockOn, pOf("lock"), g.lockSw, g.lockSwShader)
+        drawDeckToggle(c, immR, u, Icons.IMMERSIVE, "IMMERSIVE", immOn, pOf("imm"), g.immSw, g.immSwShader)
     }
 
-    private fun drawDeckToggle(c: Canvas, r: RectF, u: Float, icon: Int, label: String, on: Boolean, p: Float) {
+    private fun drawDeckToggle(
+        c: Canvas, r: RectF, u: Float, icon: Int, label: String, on: Boolean, p: Float,
+        sw: RectF, swShader: Shader
+    ) {
         Art.fill.shader = null
         Art.fill.alpha = 255
         Art.fill.color = if (on) 0xFF3A0D1B.toInt() else 0xFF1A1216.toInt()
@@ -694,10 +962,9 @@ class DashboardView(context: Context) : View(context) {
         val rowCy = r.top + 30f * u
         Icons.draw(c, icon, r.left + 24f * u, rowCy, 21f * u, if (on) Palette.PINK else Palette.TEXT_DIM, 2.0f * u)
         Art.textC(c, label, r.left + 42f * u, rowCy, 11.5f * u, if (on) Palette.TEXT else Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.06f)
-        val sw = RectF(r.centerX() - 23f * u, r.bottom - 36f * u, r.centerX() + 23f * u, r.bottom - 14f * u)
         c.save()
         c.scale(1f - 0.05f * p, 1f - 0.05f * p, sw.centerX(), sw.centerY())
-        Art.switch(c, sw, on, u)
+        Art.switch(c, sw, on, u, onShader = swShader)
         c.restore()
     }
 
@@ -707,16 +974,14 @@ class DashboardView(context: Context) : View(context) {
         Art.fill.shader = null
         Art.fill.alpha = 255
         Art.fill.color = 0x66000000
-        c.drawRoundRect(RectF(card.left - 2f * u, card.top + 10f * u, card.right + 2f * u, card.bottom + 16f * u), rad, rad, Art.fill)
-        Art.fill.shader = LinearGradient(card.left, card.top, card.right, card.bottom,
-            intArrayOf(0xFFF8F1F3.toInt(), deckCream, deckCreamDeep),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+        c.drawRoundRect(g.card3Shadow, rad, rad, Art.fill)
+        Art.fill.shader = g.card3Shader
         Art.fill.alpha = 255
         c.drawRoundRect(card, rad, rad, Art.fill)
         Art.fill.shader = null
 
         // dark knob outline on the light card
-        val knob = RectF(card.left + 18f * u, card.top + 66f * u, card.left + 56f * u, card.top + 162f * u)
+        val knob = g.tabletKnob
         Art.stroke.pathEffect = null
         Art.stroke.color = 0x33171013
         Art.stroke.strokeWidth = 1.4f * u
@@ -729,41 +994,64 @@ class DashboardView(context: Context) : View(context) {
         Art.text(c, "PANEL", right, top + 38f * u, 10.5f * u, deckInkDim, Fonts.mono, Paint.Align.RIGHT, 0.08f)
 
         val bright = if (dragKind == 2) dragVal else AppState.tabletBrightness
-        Art.text(c, "$bright%", x - 2f * u, top + 104f * u, 46f * u, deckInk, Fonts.semi, spacing = -0.02f)
+        Art.text(c, pctText[bright.coerceIn(0, 100)], x - 2f * u, top + 104f * u, 46f * u, deckInk, Fonts.semi, spacing = -0.02f)
         val pct = AppState.tabletBatteryPct
-        Art.text(c, if (pct >= 0) "$pct%" else "N/A", right, top + 84f * u, 26f * u, if (pct >= 0) deckInk else deckInkDim, Fonts.semi, Paint.Align.RIGHT, -0.01f)
+        Art.text(c, if (pct >= 0) pctText[pct.coerceIn(0, 100)] else "N/A", right, top + 84f * u, 26f * u, if (pct >= 0) deckInk else deckInkDim, Fonts.semi, Paint.Align.RIGHT, -0.01f)
         val batSub = if (pct < 0) "BATTERY  N/A" else if (AppState.tabletCharging) "BATTERY  CHARGING" else "BATTERY  ON BATTERY"
         Art.text(c, batSub, right, top + 104f * u, 10.5f * u, if (AppState.tabletCharging) Palette.BURGUNDY else deckInkDim, Fonts.mono, Paint.Align.RIGHT, 0.06f)
 
-        val track = RectF(x, top + 122f * u, right, top + 158f * u)
-        brightTrack.set(track)
-        hits.add(Hit(K_BRIGHT_SLIDER, "brightness", RectF(x - 12f * u, top + 106f * u, right + 12f * u, top + 168f * u)))
+        val track = g.brightTrackR
+        hits.add(Hit(K_BRIGHT_SLIDER, "brightness", g.brightSliderHit))
         Art.slider(c, track, bright / 100f, u, active = true, dim = false,
-            icon = Icons.BRIGHTNESS, pressed = dragKind == 2 || pOf("brightness") > 0.05f, lightCard = true)
+            icon = Icons.BRIGHTNESS, pressed = dragKind == 2 || pOf("brightness") > 0.05f, lightCard = true,
+            trackShader = g.brightTrackShader, fillShader = g.brightFillShader)
 
         Art.hr(c, x, right, top + 176f * u, 0x22171013, 1.1f * u)
-        val temp = if (AppState.tabletTempC > 0f) String.format(Locale.US, "%.1f\u00B0C", AppState.tabletTempC) else "N/A"
-        val curUa = AppState.tabletCurrentUa
-        val curStr = if (curUa != 0) String.format(Locale.US, "%.2f A", abs(curUa) / 1_000_000.0) else "N/A"
-        val rows = listOf(
-            "TEMPERATURE" to temp,
-            "CURRENT" to curStr,
-            "REFRESH" to String.format(Locale.US, "%d HZ", AppState.refreshHz.roundToInt()),
-            "STREAM" to String.format(Locale.US, "%d x %d", AppState.streamWidth, AppState.streamHeight)
-        )
+
+        val tempSrc = AppState.tabletTempC
+        if (tempSrc != tTempSrc) {
+            tTempSrc = tempSrc
+            tTempStr = if (tempSrc > 0f) String.format(Locale.US, "%.1f\u00B0C", tempSrc) else "N/A"
+        }
+        val curSrc = AppState.tabletCurrentUa
+        if (curSrc != tCurSrc) {
+            tCurSrc = curSrc
+            tCurStr = if (curSrc != 0) String.format(Locale.US, "%.2f A", abs(curSrc) / 1_000_000.0) else "N/A"
+        }
+        val refSrc = AppState.refreshHz
+        if (refSrc != tRefSrc) {
+            tRefSrc = refSrc
+            tRefStr = String.format(Locale.US, "%d HZ", refSrc.roundToInt())
+        }
+        val sw = AppState.streamWidth
+        val sh = AppState.streamHeight
+        if (sw != tSwSrc || sh != tShSrc) {
+            tSwSrc = sw
+            tShSrc = sh
+            tStreamStr = String.format(Locale.US, "%d x %d", sw, sh)
+        }
         val startY = top + 204f * u
         val step = 29f * u
-        for ((i, row) in rows.withIndex()) {
-            val y = startY + i * step
-            if (i > 0) Art.hr(c, x, right, y - 17f * u, 0x1A171013, 1.0f * u)
-            Art.text(c, row.first, x, y, 10.5f * u, deckInkDim, Fonts.mono, spacing = 0.1f)
-            Art.text(c, row.second, right, y, 13.5f * u, if (row.second == "N/A") deckInkDim else deckInk, Fonts.monoMedium, Paint.Align.RIGHT, 0.02f)
-        }
+        var y = startY
+        Art.text(c, "TEMPERATURE", x, y, 10.5f * u, deckInkDim, Fonts.mono, spacing = 0.1f)
+        Art.text(c, tTempStr, right, y, 13.5f * u, if (tTempStr == "N/A") deckInkDim else deckInk, Fonts.monoMedium, Paint.Align.RIGHT, 0.02f)
+        y += step
+        Art.hr(c, x, right, y - 17f * u, 0x1A171013, 1.0f * u)
+        Art.text(c, "CURRENT", x, y, 10.5f * u, deckInkDim, Fonts.mono, spacing = 0.1f)
+        Art.text(c, tCurStr, right, y, 13.5f * u, if (tCurStr == "N/A") deckInkDim else deckInk, Fonts.monoMedium, Paint.Align.RIGHT, 0.02f)
+        y += step
+        Art.hr(c, x, right, y - 17f * u, 0x1A171013, 1.0f * u)
+        Art.text(c, "REFRESH", x, y, 10.5f * u, deckInkDim, Fonts.mono, spacing = 0.1f)
+        Art.text(c, tRefStr, right, y, 13.5f * u, deckInk, Fonts.monoMedium, Paint.Align.RIGHT, 0.02f)
+        y += step
+        Art.hr(c, x, right, y - 17f * u, 0x1A171013, 1.0f * u)
+        Art.text(c, "STREAM", x, y, 10.5f * u, deckInkDim, Fonts.mono, spacing = 0.1f)
+        Art.text(c, tStreamStr, right, y, 13.5f * u, deckInk, Fonts.monoMedium, Paint.Align.RIGHT, 0.02f)
     }
 
     private fun drawDeckSoundFx(c: Canvas, g: DeckGeo, u: Float) {
         val r = g.fxPanel
-        Art.panel(c, r, 46f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt())
+        Art.panel(c, r, 46f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt(), g.fxShader)
         val left = r.left + 22f * u
         val right = r.right - 22f * u
         val enabled = AppState.audioFxEnabled
@@ -775,23 +1063,22 @@ class DashboardView(context: Context) : View(context) {
         Art.dot(c, r.left + 18f * u, hy, 3.2f * u, if (AppState.audioToTablet) Palette.ACCENT_BRIGHT else Palette.TEXT_FAINT)
         Art.textC(c, "TABLET SOUND FX", r.left + 30f * u, hy, 12.6f * u,
             if (enabled) Palette.TEXT else Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.09f)
-        val tg = RectF(right - 82f * u, r.top + 15f * u, right, r.top + 43f * u)
-        hits.add(Hit(K_FX_TOGGLE, "fx:toggle",
-            RectF(tg.left - 6f * u, tg.top - 4f * u, tg.right + 6f * u, tg.bottom + 4f * u)))
+        val tg = g.fxToggleR
+        hits.add(Hit(K_FX_TOGGLE, "fx:toggle", g.fxToggleHit))
         val tp = pOf("fx:toggle")
         c.save()
         val tsc = 1f - 0.04f * tp
         c.scale(tsc, tsc, tg.centerX(), tg.centerY())
-        Art.fill.shader = null
-        Art.fill.alpha = 255
-        Art.fill.color = if (enabled) 0xFF2B1A21.toInt() else 0xFF171114.toInt()
-        c.drawRoundRect(tg, tg.height() / 2f, tg.height() / 2f, Art.fill)
         if (enabled) {
-            Art.fill.shader = LinearGradient(tg.left, tg.top, tg.right, tg.bottom,
-                intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
-                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            Art.fill.shader = g.fxToggleShader
+            Art.fill.alpha = 255
             c.drawRoundRect(tg, tg.height() / 2f, tg.height() / 2f, Art.fill)
             Art.fill.shader = null
+        } else {
+            Art.fill.shader = null
+            Art.fill.alpha = 255
+            Art.fill.color = 0xFF171114.toInt()
+            c.drawRoundRect(tg, tg.height() / 2f, tg.height() / 2f, Art.fill)
         }
         Art.stroke.pathEffect = null
         Art.stroke.style = Paint.Style.STROKE
@@ -803,71 +1090,56 @@ class DashboardView(context: Context) : View(context) {
         c.restore()
 
         // profile selector with prev/next chevrons
-        val prow = RectF(left, r.top + 52f * u, right, r.top + 92f * u)
+        val prow = g.fxProw
         Art.inset(c, prow, prow.height() / 2f, u, 0xFF151014.toInt(), Palette.LINE_SOFT)
         val prevKey = "fx:prev"
         val nextKey = "fx:next"
-        hits.add(Hit(K_FX_PREV, prevKey, RectF(prow.left, prow.top, prow.left + 40f * u, prow.bottom)))
-        hits.add(Hit(K_FX_NEXT, nextKey, RectF(prow.right - 40f * u, prow.top, prow.right, prow.bottom)))
+        hits.add(Hit(K_FX_PREV, prevKey, g.fxPrevHit))
+        hits.add(Hit(K_FX_NEXT, nextKey, g.fxNextHit))
         val pPrev = pOf(prevKey)
         val pNext = pOf(nextKey)
-        fun chevron(cx: Float, cy: Float, dir: Float, col: Int) {
-            val path = Path()
-            path.moveTo(cx - dir * 3.2f * u, cy - 6f * u)
-            path.lineTo(cx + dir * 3.2f * u, cy)
-            path.lineTo(cx - dir * 3.2f * u, cy + 6f * u)
-            Art.stroke.pathEffect = null
-            Art.stroke.style = Paint.Style.STROKE
-            Art.stroke.strokeCap = Paint.Cap.ROUND
-            Art.stroke.strokeJoin = Paint.Join.ROUND
-            Art.stroke.color = col
-            Art.stroke.strokeWidth = 2.1f * u
-            c.drawPath(path, Art.stroke)
-        }
-        chevron(prow.left + 24f * u, prow.centerY(), -1f, if (pPrev > 0.05f) Palette.TEXT else Palette.TEXT_DIM)
-        chevron(prow.right - 24f * u, prow.centerY(), 1f, if (pNext > 0.05f) Palette.TEXT else Palette.TEXT_DIM)
+        Art.stroke.pathEffect = null
+        Art.stroke.style = Paint.Style.STROKE
+        Art.stroke.strokeWidth = 2.1f * u
+        Art.stroke.color = if (pPrev > 0.05f) Palette.TEXT else Palette.TEXT_DIM
+        c.drawPath(g.fxChevronLeft, Art.stroke)
+        Art.stroke.color = if (pNext > 0.05f) Palette.TEXT else Palette.TEXT_DIM
+        c.drawPath(g.fxChevronRight, Art.stroke)
         Art.textC(c, fxProfileNames[profIdx], prow.centerX(), prow.centerY(), 13.4f * u,
             if (enabled) Palette.TEXT else Palette.TEXT_DIM, Fonts.semi, Paint.Align.CENTER, 0.1f)
 
         // five compact FX sliders (0..10.0)
-        val fxTop = prow.bottom + 9f * u
-        val rowH = (r.bottom - 14f * u - fxTop) / 5f
         for (i in 0 until 5) {
-            val y = fxTop + i * rowH
             val key = "fx:$i"
             val p = pOf(key)
-            hits.add(Hit(K_FX_SLIDER, key, RectF(left - 4f * u, y, right + 4f * u, y + rowH - 4f * u), pid = i))
+            hits.add(Hit(K_FX_SLIDER, key, g.fxSliderHits[i], pid = i))
             val v = vals.getOrElse(i) { 0 }.coerceIn(0, 100)
             val labelCol = if (enabled) (if (p > 0.05f) Palette.TEXT else Palette.TEXT_DIM) else Palette.TEXT_FAINT
             val valCol = if (enabled) Palette.TEXT else Palette.TEXT_FAINT
-            val textCy = y + 10f * u
+            val track = g.fxTrackRs[i]
+            val textCy = track.top - 11f * u
             Art.textC(c, fxLabels[i], left + 2f * u, textCy, 10.2f * u, labelCol, Fonts.monoMedium, spacing = 0.1f)
-            Art.textC(c, String.format(Locale.US, "%.1f", v / 10f), right - 2f * u, textCy, 10.2f * u, valCol,
+            Art.textC(c, fxValText[v], right - 2f * u, textCy, 10.2f * u, valCol,
                 Fonts.monoMedium, Paint.Align.RIGHT, 0.04f)
-            val track = RectF(left, y + 21f * u, right, y + 32f * u)
-            fxTracks[i].set(track)
             Art.fill.shader = null
             Art.fill.alpha = 255
             Art.fill.color = 0xFF130E12.toInt()
             c.drawRoundRect(track, track.height() / 2f, track.height() / 2f, Art.fill)
             val frac = v / 100f
             if (frac > 0.002f) {
-                val fillR = RectF(track.left, track.top, track.left + maxOf(track.width() * frac, track.height()), track.bottom)
-                c.save()
-                val clip = Path()
-                clip.addRoundRect(track, track.height() / 2f, track.height() / 2f, Path.Direction.CW)
-                c.clipPath(clip)
+                val trH = track.height()
+                val tw = maxOf(track.width() * frac, trH).coerceAtMost(track.width())
                 if (enabled) {
-                    Art.fill.shader = LinearGradient(track.left, track.centerY(), track.right, track.centerY(),
-                        intArrayOf(Palette.ACCENT, Palette.ACCENT_BRIGHT, Palette.PINK),
-                        floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+                    Art.fill.shader = g.fxTrackShaders[i]
+                    Art.fill.alpha = 255
                 } else {
                     Art.fill.shader = null
+                    Art.fill.alpha = 255
                     Art.fill.color = 0xFF3A2B33.toInt()
                 }
-                c.drawRect(fillR, Art.fill)
+                c.drawRoundRect(track.left, track.top, track.left + tw, track.bottom, trH / 2f, trH / 2f, Art.fill)
                 Art.fill.shader = null
-                c.restore()
+                Art.fill.alpha = 255
             }
             Art.stroke.pathEffect = null
             Art.stroke.style = Paint.Style.STROKE
@@ -889,7 +1161,7 @@ class DashboardView(context: Context) : View(context) {
         if (width == 0) return
         hits.clear()
         val u = width / 2560f
-        Art.background(canvas, width.toFloat(), height.toFloat())
+        drawCachedBackground(canvas)
         drawDeck(canvas, u)
         drawFooter(canvas, u)
     }

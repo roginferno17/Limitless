@@ -55,8 +55,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var pausedStream = false
     // Cursor rendering: secondary Display uses the GL video renderer (lockstep 120 Hz, no extra
     // HWUI layer updates); Deck and an expanded Island use the native CursorView overlay on top.
-    private var glCursorActive = false
-    private var islandShowing = false
+    @Volatile private var glCursorActive = false
+    @Volatile private var islandShowing = false
+    @Volatile private var cursorNearIsland = false
     private var lastCursorPx = 0f
     private var lastCursorPy = 0f
     private var lastCursorVis = false
@@ -74,6 +75,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var vpStreamWI = 1920
     private var vpStreamHI = 1200
     private var vpMode = -1
+    private class VpTransform(val x: Float, val y: Float, val sx: Float, val sy: Float, val topLimit: Float)
+    @Volatile private var vpTransform: VpTransform? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private val islandHideRunnable = Runnable {
         if (!island.isOpen()) {
@@ -140,6 +143,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         root.addView(island, FrameLayout.LayoutParams(-1, -1))
         // Keep the pointer above the Island panel so the user can see/aim at Island controls.
         cursorView.bringToFront()
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            ensureViewport()
+        }
         setContentView(root)
         hideSystemBars()
         updateOrientationState(false)
@@ -151,6 +157,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val ctl = ControlChannel(PORT_CONTROL, token)
         ctl.listener = this
         control = ctl
+        AppState.onFrameRendered = { ctl.wakeVStats() }
         val tel = TelemetryChannel(PORT_TELEMETRY, token)
         telemetry = tel
         val vid = VideoServer(PORT_VIDEO, token) { reason -> ctl.sendRequestIdr(reason) }
@@ -223,14 +230,28 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     private fun updateCursorLayers() {
         if (!::surfaceView.isInitialized || !::cursorView.isInitialized || !::island.isInitialized) return
+        // Sync the last cursor from the coalesced pending state (the GL path may have skipped UI
+        // posts while the pointer was far from the Island).
+        val vp = vpTransform
+        if (vp != null) {
+            val cx: Int; val cy: Int; val cv: Boolean; val cs: Int
+            synchronized(cursorLock) {
+                cx = pendCursorX; cy = pendCursorY; cv = pendCursorVisible; cs = pendCursorShape
+            }
+            lastCursorPx = vp.x + cx * vp.sx
+            lastCursorPy = vp.y + cy * vp.sy
+            lastCursorVis = cv
+            lastCursorShape = cs
+        }
         val secondary = AppState.mode == Proto.MODE_SECONDARY
         val useGl = secondary && !islandShowing && !island.isOpen()
         glCursorActive = useGl
-        surfaceView.setGlCursorOverlayActive(useGl)
         if (useGl) {
-            // Clear any stale native-overlay cursor once; the GL renderer draws it every vsync.
+            // Clear any stale native-overlay cursor first; the GL renderer draws it every vsync.
             cursorView.updateCursor(0f, 0f, false, 0)
+            surfaceView.setGlCursorOverlayActive(true)
         } else {
+            surfaceView.setGlCursorOverlayActive(false)
             cursorView.updateCursor(lastCursorPx, lastCursorPy, lastCursorVis, lastCursorShape)
         }
     }
@@ -278,8 +299,11 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     private fun ensureViewport() {
         if (!::root.isInitialized) return
-        val vw = root.width.coerceAtLeast(1).toFloat()
-        val vh = root.height.coerceAtLeast(1).toFloat()
+        val rw = root.width
+        val rh = root.height
+        if (rw <= 1 || rh <= 1) return
+        val vw = rw.toFloat()
+        val vh = rh.toFloat()
         val swRaw = AppState.streamWidth.takeIf { it > 100 } ?: AppState.stats.width.takeIf { it > 100 } ?: 1920
         val shRaw = AppState.streamHeight.takeIf { it > 100 } ?: AppState.stats.height.takeIf { it > 100 } ?: 1200
         val mode = AppState.mode
@@ -304,6 +328,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
                 vpX = (vw - w) / 2f; vpY = 0f; vpW = w; vpH = vh
             }
         }
+        vpTransform = VpTransform(vpX, vpY, vpW / vpStreamW, vpH / vpStreamH, vh * 0.22f)
     }
 
     // ------------------------------------------------------------ Activity touch → PC mouse (Secondary Display)
@@ -405,33 +430,62 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var pendCursorY = 0
     private var pendCursorVisible = false
     private var pendCursorShape = 0
+    private var pendCursorSeq = 0L
+    @Volatile private var cursorDirectSeq = 0L
     private val cursorPosted = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val applyCursorRunnable = Runnable {
-        cursorPosted.set(false)
-        if (!::root.isInitialized || root.width <= 1 || root.height <= 1) return@Runnable
-        val cx: Int; val cy: Int; val cv: Boolean; val cs: Int
-        synchronized(cursorLock) {
-            cx = pendCursorX; cy = pendCursorY; cv = pendCursorVisible; cs = pendCursorShape
+    private val applyCursorRunnable: Runnable = object : Runnable {
+        override fun run() {
+            cursorPosted.set(false)
+            if (!::root.isInitialized || root.width <= 1 || root.height <= 1) {
+                uiHandler.postDelayed(this, 16)
+                return
+            }
+            val cx: Int; val cy: Int; val cv: Boolean; val cs: Int; val cseq: Long
+            synchronized(cursorLock) {
+                cx = pendCursorX; cy = pendCursorY; cv = pendCursorVisible; cs = pendCursorShape; cseq = pendCursorSeq
+            }
+            applyCursor(cx, cy, cv, cs, cseq)
         }
-        applyCursor(cx, cy, cv, cs)
     }
 
     override fun onCursor(x: Int, y: Int, visible: Boolean, shape: Int) {
+        val seq: Long
         synchronized(cursorLock) {
+            pendCursorSeq++
+            seq = pendCursorSeq
             pendCursorX = x; pendCursorY = y; pendCursorVisible = visible; pendCursorShape = shape
         }
+        // Display-mode GL cursor: update directly from the control thread (pure volatile state) so
+        // the GL thread samples fresh pointer position at the next vsync with zero UI-thread hop.
+        val vp = vpTransform
+        var needUi = true
+        if (vp != null && ::surfaceView.isInitialized) {
+            val vx = vp.x + x * vp.sx
+            val vy = vp.y + y * vp.sy
+            surfaceView.updateGlCursor(vx, vy, visible, shape)
+            cursorDirectSeq = seq
+            // In pure Display mode only Island hover needs the UI thread; skip UI posts entirely
+            // while the pointer is far from the top Island zone (GL cursor already updated).
+            val nearIsland = vy <= vp.topLimit
+            needUi = !glCursorActive || islandShowing || nearIsland || cursorNearIsland
+            cursorNearIsland = nearIsland
+        }
+        if (!needUi) return
         // Coalesce bursts of host cursor packets into at most one pending UI update; the UI thread
-        // always applies the freshest position/visibility/shape instead of queueing every packet.
+        // applies the freshest position/visibility/shape to Island hover / native overlay.
         if (!cursorPosted.compareAndSet(false, true)) return
         uiHandler.post(applyCursorRunnable)
     }
 
-    private fun applyCursor(x: Int, y: Int, visible: Boolean, shape: Int) {
+    private fun applyCursor(x: Int, y: Int, visible: Boolean, shape: Int, seq: Long) {
         ensureViewport()
         val vx = vpX + x * vpW / vpStreamW
         val vy = vpY + y * vpH / vpStreamH
         lastCursorPx = vx; lastCursorPy = vy; lastCursorVis = visible; lastCursorShape = shape
-        surfaceView.updateGlCursor(vx, vy, visible, shape)
+        if (glCursorActive && seq > cursorDirectSeq) {
+            // Fallback when the direct control-thread update had no layout-ready transform yet.
+            surfaceView.updateGlCursor(vx, vy, visible, shape)
+        }
         if (!glCursorActive) cursorView.updateCursor(vx, vy, visible, shape)
         // Island hover/pointer handling works in every mode (Secondary Display, Performance, Deck).
         island.onHostCursor(vx, vy, visible)
@@ -829,6 +883,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         } catch (_: Throwable) {
         }
         AppState.surface = null
+        AppState.onFrameRendered = null
+        uiHandler.removeCallbacks(applyCursorRunnable)
         super.onDestroy()
     }
 

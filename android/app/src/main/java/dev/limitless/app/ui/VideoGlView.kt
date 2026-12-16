@@ -8,6 +8,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
+import android.util.Log
 import android.view.Surface
 import dev.limitless.app.core.AppState
 import java.nio.ByteBuffer
@@ -30,12 +31,15 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
     private val renderer = VideoRenderer()
 
     // Cursor overlay state for the GL renderer (drawn in the video surface itself so it is lockstep
-    // with the 120 Hz video frame instead of updating a separate HWUI window layer).
+    // with the 120 Hz video frame instead of updating a separate HWUI window layer). Coordinates,
+    // visibility and shape are updated from the control thread and sampled as one atomic snapshot
+    // by the GL thread so a frame can never mix a new X with an old Y (cursor ghost/trail frames).
     @Volatile private var glCursorOverlayActive = false
-    @Volatile private var glCursorX = -100f
-    @Volatile private var glCursorY = -100f
-    @Volatile private var glCursorVisible = false
-    @Volatile private var glCursorShape = 0
+    private val glCursorLock = Any()
+    private var glCursorX = -100f
+    private var glCursorY = -100f
+    private var glCursorVisible = false
+    private var glCursorShape = 0
 
     /** Enabled only while the video surface is the visible top layer (Display mode, Island closed). */
     fun setGlCursorOverlayActive(active: Boolean) {
@@ -44,10 +48,12 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
 
     /** Latest host-forwarded cursor in view pixels; read by the GL thread on every vsync. */
     fun updateGlCursor(x: Float, y: Float, visible: Boolean, shape: Int) {
-        glCursorX = x
-        glCursorY = y
-        glCursorVisible = visible
-        glCursorShape = shape
+        synchronized(glCursorLock) {
+            glCursorX = x
+            glCursorY = y
+            glCursorVisible = visible
+            glCursorShape = shape
+        }
     }
 
     init {
@@ -85,9 +91,7 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         private var viewportH = 0f
         private var viewportDirty = true
         private var letterboxed = false
-        private var transformDirty = true
-        private var transformUpload = true
-        private var frameReleasedPrev = false
+        private val loggedTransform = FloatArray(16) { Float.NaN }
         private val cursorGlyph = CursorGlyph()
         private var cursorProgram = 0
         private var cursorPos = 0
@@ -145,7 +149,6 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                 surfaceTexture?.setDefaultBufferSize(w, h)
             } catch (_: Throwable) {
             }
-            transformDirty = true
             updateViewport()
         }
 
@@ -195,8 +198,6 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             GLES20.glDisable(GLES20.GL_DITHER)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             restoreVideoGlState()
-            transformDirty = true
-            transformUpload = true
             viewportDirty = true
         }
 
@@ -225,10 +226,18 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
 
         /** Draws the cursor into the same EGL buffer as the video frame, lockstep with the 120 Hz vsync. */
         private fun drawCursorOverlay() {
-            if (!glCursorOverlayActive || !glCursorVisible || viewW <= 0 || viewH <= 0) return
-            val shape = glCursorShape
-            val cx = glCursorX
-            val cy = glCursorY
+            if (!glCursorOverlayActive || viewW <= 0 || viewH <= 0) return
+            val shape: Int
+            val cx: Float
+            val cy: Float
+            val visible: Boolean
+            synchronized(glCursorLock) {
+                shape = glCursorShape
+                cx = glCursorX
+                cy = glCursorY
+                visible = glCursorVisible
+            }
+            if (!visible) return
             val u = viewW / 2560f
             ensureCursorTexture(shape, u)
             GLES20.glViewport(0, 0, viewW, viewH)
@@ -339,27 +348,31 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                     st.setDefaultBufferSize(wantW, wantH)
                 } catch (_: Throwable) {
                 }
-                transformDirty = true
                 updateViewport()
             }
-            // Release exactly one decoded buffer per vsync. The frame released on the previous vsync
-            // is latched now (updateTexImage). If the decoder had no buffer ready on the previous
-            // vsync, release one now and redraw the existing texture (never leave the back buffer
-            // unrendered, which would flash an older buffer under EGL double buffering).
-            if (frameReleasedPrev) {
+            // Release one decoded buffer and latch it in the same vsync when available: saves a
+            // full display frame of latency vs releasing one vsync ahead. If the decoder queue is
+            // momentarily empty, redraw the existing texture (never swap an unrendered buffer).
+            val released = AppState.releaseNextDecoded?.invoke() ?: false
+            if (released) {
                 try {
                     st.updateTexImage()
-                    if (transformDirty) {
-                        st.getTransformMatrix(stMatrix)
-                        transformDirty = false
-                        transformUpload = true
+                    // Always refresh the transform with the latched buffer: the first decoded
+                    // buffer after startup/reconnect can publish a different Y-flip/orientation
+                    // matrix than later buffers, and caching the first one left the video upside
+                    // down for the whole session on some launches.
+                    st.getTransformMatrix(stMatrix)
+                    var changed = false
+                    for (i in 0 until 16) {
+                        if (stMatrix[i] != loggedTransform[i]) { changed = true; break }
+                    }
+                    if (changed) {
+                        for (i in 0 until 16) loggedTransform[i] = stMatrix[i]
+                        Log.i("LimitlessGl", "video transform: " + stMatrix.joinToString(","))
                     }
                     hasFrame = true
                 } catch (_: Throwable) {
                 }
-                frameReleasedPrev = AppState.releaseNextDecoded?.invoke() ?: false
-            } else {
-                frameReleasedPrev = AppState.releaseNextDecoded?.invoke() ?: false
             }
             if (hasFrame) {
                 if (viewportDirty || letterboxed) {
@@ -369,10 +382,7 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                     applyViewport()
                 }
-                if (transformUpload) {
-                    GLES20.glUniformMatrix4fv(uSTMatrix, 1, false, stMatrix, 0)
-                    transformUpload = false
-                }
+                GLES20.glUniformMatrix4fv(uSTMatrix, 1, false, stMatrix, 0)
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             } else if (viewportDirty || letterboxed) {
                 GLES20.glViewport(0, 0, viewW, viewH)

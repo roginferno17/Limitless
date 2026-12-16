@@ -27,6 +27,68 @@ object Icons {
     }
     private val fl = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
+    private fun roundRect(l: Float, t: Float, r: Float, b: Float, rad: Float): Path =
+        Path().apply { addRoundRect(RectF(l, t, r, b), rad, rad, Path.Direction.CW) }
+
+    // S24 prebuilt paths: zero Path/RectF allocations per draw frame.
+    private val shotCorners = Path().apply {
+        moveTo(3.5f, 8.5f); lineTo(3.5f, 5.5f); quadTo(3.5f, 3.5f, 5.5f, 3.5f); lineTo(8.5f, 3.5f)
+        moveTo(15.5f, 3.5f); lineTo(18.5f, 3.5f); quadTo(20.5f, 3.5f, 20.5f, 5.5f); lineTo(20.5f, 8.5f)
+        moveTo(20.5f, 15.5f); lineTo(20.5f, 18.5f); quadTo(20.5f, 20.5f, 18.5f, 20.5f); lineTo(15.5f, 20.5f)
+        moveTo(8.5f, 20.5f); lineTo(5.5f, 20.5f); quadTo(3.5f, 20.5f, 3.5f, 18.5f); lineTo(3.5f, 15.5f)
+    }
+    private val muteSp = Path().apply {
+        moveTo(3f, 9.4f); lineTo(6.6f, 9.4f); lineTo(11f, 5.4f)
+        lineTo(11f, 18.6f); lineTo(6.6f, 14.6f); lineTo(3f, 14.6f); close()
+    }
+    private val muteWave = Path().apply {
+        moveTo(14.2f, 9.2f); cubicTo(15.9f, 10.5f, 15.9f, 13.5f, 14.2f, 14.8f)
+    }
+    private val combinedBack = roundRect(2.4f, 4.8f, 13.8f, 14.8f, 1.8f)
+    private val combinedFront = roundRect(9.6f, 9.2f, 21.0f, 19.2f, 1.8f)
+    private val cameraBody = roundRect(2.8f, 6.8f, 21.2f, 18.2f, 2.4f)
+    private val cameraTop = Path().apply {
+        moveTo(7.6f, 6.8f); lineTo(9.2f, 4.2f); lineTo(14.8f, 4.2f); lineTo(16.4f, 6.8f)
+    }
+    private val speakerSp = Path().apply {
+        moveTo(3.2f, 9.2f); lineTo(7.0f, 9.2f); lineTo(11.6f, 5.2f)
+        lineTo(11.6f, 18.8f); lineTo(7.0f, 14.8f); lineTo(3.2f, 14.8f); close()
+    }
+    private val wave1 = Path().apply {
+        moveTo(14.2f, 9.0f); cubicTo(16.0f, 10.4f, 16.0f, 13.6f, 14.2f, 15.0f)
+    }
+    private val wave2 = Path().apply {
+        moveTo(17.0f, 6.8f); cubicTo(20.2f, 9.3f, 20.2f, 14.7f, 17.0f, 17.2f)
+    }
+    private val brightnessRays = Path().apply {
+        for (i in 0 until 8) {
+            val a = Math.toRadians((i * 45).toDouble())
+            val cs = kotlin.math.cos(a).toFloat()
+            val sn = kotlin.math.sin(a).toFloat()
+            moveTo(12f + cs * 7.4f, 12f + sn * 7.4f)
+            lineTo(12f + cs * 9.7f, 12f + sn * 9.7f)
+        }
+    }
+    private val immersiveCorners = Path().apply {
+        val s = 5.6f
+        moveTo(3.2f, 3.2f + s); lineTo(3.2f, 3.2f); lineTo(3.2f + s, 3.2f)
+        moveTo(20.8f - s, 3.2f); lineTo(20.8f, 3.2f); lineTo(20.8f, 3.2f + s)
+        moveTo(20.8f, 20.8f - s); lineTo(20.8f, 20.8f); lineTo(20.8f - s, 20.8f)
+        moveTo(3.2f + s, 20.8f); lineTo(3.2f, 20.8f); lineTo(3.2f, 20.8f - s)
+    }
+    private val monitorScreen = roundRect(2.8f, 4.4f, 21.2f, 16.2f, 2.2f)
+    private val chevronPath = Path().apply {
+        moveTo(6.4f, 9.2f); lineTo(12f, 14.8f); lineTo(17.6f, 9.2f)
+    }
+    private val sparkPath = Path().apply {
+        moveTo(12f, 2.6f)
+        quadTo(13.0f, 10.9f, 21.4f, 12f)
+        quadTo(13.0f, 13.1f, 12f, 21.4f)
+        quadTo(11.0f, 13.1f, 2.6f, 12f)
+        quadTo(11.0f, 10.9f, 12f, 2.6f)
+        close()
+    }
+
     fun draw(c: Canvas, kind: Int, cx: Float, cy: Float, size: Float, color: Int, sw: Float = 2.2f) {
         val k = size / 24f
         c.save()
@@ -37,12 +99,7 @@ object Icons {
         fl.color = color
         when (kind) {
             SHOT -> {
-                val p = Path()
-                p.moveTo(3.5f, 8.5f); p.lineTo(3.5f, 5.5f); p.quadTo(3.5f, 3.5f, 5.5f, 3.5f); p.lineTo(8.5f, 3.5f)
-                p.moveTo(15.5f, 3.5f); p.lineTo(18.5f, 3.5f); p.quadTo(20.5f, 3.5f, 20.5f, 5.5f); p.lineTo(20.5f, 8.5f)
-                p.moveTo(20.5f, 15.5f); p.lineTo(20.5f, 18.5f); p.quadTo(20.5f, 20.5f, 18.5f, 20.5f); p.lineTo(15.5f, 20.5f)
-                p.moveTo(8.5f, 20.5f); p.lineTo(5.5f, 20.5f); p.quadTo(3.5f, 20.5f, 3.5f, 18.5f); p.lineTo(3.5f, 15.5f)
-                c.drawPath(p, st)
+                c.drawPath(shotCorners, st)
                 c.drawCircle(12f, 12f, 3.4f, st)
                 c.drawCircle(12f, 12f, 0.9f, fl)
             }
@@ -55,83 +112,42 @@ object Icons {
                 c.drawCircle(12f, 12f, 1.3f, fl)
             }
             MUTE -> {
-                val sp = Path()
-                sp.moveTo(3f, 9.4f); sp.lineTo(6.6f, 9.4f); sp.lineTo(11f, 5.4f)
-                sp.lineTo(11f, 18.6f); sp.lineTo(6.6f, 14.6f); sp.lineTo(3f, 14.6f); sp.close()
-                c.drawPath(sp, st)
-                val wave = Path()
-                wave.moveTo(14.2f, 9.2f); wave.cubicTo(15.9f, 10.5f, 15.9f, 13.5f, 14.2f, 14.8f)
-                c.drawPath(wave, st)
+                c.drawPath(muteSp, st)
+                c.drawPath(muteWave, st)
                 c.drawLine(16.2f, 9.4f, 21.0f, 14.6f, st)
                 c.drawLine(21.0f, 9.4f, 16.2f, 14.6f, st)
             }
             COMBINED_SHOT -> {
-                c.drawRoundRect(RectF(2.4f, 4.8f, 13.8f, 14.8f), 1.8f, 1.8f, st)
-                c.drawRoundRect(RectF(9.6f, 9.2f, 21.0f, 19.2f), 1.8f, 1.8f, st)
+                c.drawPath(combinedBack, st)
+                c.drawPath(combinedFront, st)
                 c.drawLine(5.2f, 17.4f, 7.6f, 17.4f, st)
                 c.drawCircle(11.7f, 11.8f, 0.9f, fl)
             }
             CAMERA -> {
-                c.drawRoundRect(RectF(2.8f, 6.8f, 21.2f, 18.2f), 2.4f, 2.4f, st)
-                val p = Path()
-                p.moveTo(7.6f, 6.8f); p.lineTo(9.2f, 4.2f); p.lineTo(14.8f, 4.2f); p.lineTo(16.4f, 6.8f)
-                c.drawPath(p, st)
+                c.drawPath(cameraBody, st)
+                c.drawPath(cameraTop, st)
                 c.drawCircle(12f, 12.5f, 3.2f, st)
             }
             SPEAKER, VOLUME -> {
-                val sp = Path()
-                sp.moveTo(3.2f, 9.2f); sp.lineTo(7.0f, 9.2f); sp.lineTo(11.6f, 5.2f)
-                sp.lineTo(11.6f, 18.8f); sp.lineTo(7.0f, 14.8f); sp.lineTo(3.2f, 14.8f); sp.close()
-                c.drawPath(sp, st)
-                val w1 = Path()
-                w1.moveTo(14.2f, 9.0f); w1.cubicTo(16.0f, 10.4f, 16.0f, 13.6f, 14.2f, 15.0f)
-                c.drawPath(w1, st)
-                val w2 = Path()
-                w2.moveTo(17.0f, 6.8f); w2.cubicTo(20.2f, 9.3f, 20.2f, 14.7f, 17.0f, 17.2f)
-                c.drawPath(w2, st)
+                c.drawPath(speakerSp, st)
+                c.drawPath(wave1, st)
+                c.drawPath(wave2, st)
             }
             BRIGHTNESS -> {
                 c.drawCircle(12f, 12f, 4.0f, st)
-                for (i in 0 until 8) {
-                    val a = Math.toRadians((i * 45).toDouble())
-                    val ox = 12f + kotlin.math.cos(a).toFloat() * 7.4f
-                    val oy = 12f + kotlin.math.sin(a).toFloat() * 7.4f
-                    val ix = 12f + kotlin.math.cos(a).toFloat() * 9.7f
-                    val iy = 12f + kotlin.math.sin(a).toFloat() * 9.7f
-                    c.drawLine(ox, oy, ix, iy, st)
-                }
+                c.drawPath(brightnessRays, st)
             }
-
             IMMERSIVE -> {
-                val s = 5.6f
-                val p = Path()
-                p.moveTo(3.2f, 3.2f + s); p.lineTo(3.2f, 3.2f); p.lineTo(3.2f + s, 3.2f)
-                p.moveTo(20.8f - s, 3.2f); p.lineTo(20.8f, 3.2f); p.lineTo(20.8f, 3.2f + s)
-                p.moveTo(20.8f, 20.8f - s); p.lineTo(20.8f, 20.8f); p.lineTo(20.8f - s, 20.8f)
-                p.moveTo(3.2f + s, 20.8f); p.lineTo(3.2f, 20.8f); p.lineTo(3.2f, 20.8f - s)
-                c.drawPath(p, st)
+                c.drawPath(immersiveCorners, st)
                 c.drawCircle(12f, 12f, 2.6f, fl)
             }
             MONITOR -> {
-                c.drawRoundRect(RectF(2.8f, 4.4f, 21.2f, 16.2f), 2.2f, 2.2f, st)
+                c.drawPath(monitorScreen, st)
                 c.drawLine(12f, 16.2f, 12f, 19.6f, st)
                 c.drawLine(8.2f, 19.6f, 15.8f, 19.6f, st)
             }
-            CHEVRON -> {
-                val p = Path()
-                p.moveTo(6.4f, 9.2f); p.lineTo(12f, 14.8f); p.lineTo(17.6f, 9.2f)
-                c.drawPath(p, st)
-            }
-            SPARK -> {
-                val p = Path()
-                p.moveTo(12f, 2.6f)
-                p.quadTo(13.0f, 10.9f, 21.4f, 12f)
-                p.quadTo(13.0f, 13.1f, 12f, 21.4f)
-                p.quadTo(11.0f, 13.1f, 2.6f, 12f)
-                p.quadTo(11.0f, 10.9f, 12f, 2.6f)
-                p.close()
-                c.drawPath(p, fl)
-            }
+            CHEVRON -> c.drawPath(chevronPath, st)
+            SPARK -> c.drawPath(sparkPath, fl)
         }
         c.restore()
     }

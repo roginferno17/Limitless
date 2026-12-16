@@ -131,10 +131,12 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `applyDisplayTransition()` (startup, host UI resolution click, tablet orientation) stops the video worker,
   switches VDD mode, updates geometry/DisplayInfo, repaints the secondary taskbar (`RedrawWindow` after a mode
   change avoids stale Windows taskbar tiles), waits 150 ms and restarts the stream if it was running. Both
-  orientations work (landscape 2560x1600 or portrait 1600x2560). For streams >=2560x1600 the default in-flight
-  credit cap is 6 (env `LIMITLESS_CREDIT` still overrides) to bound latency (~40-50 ms) since the tablet decoder
-  sustains ~107-118 fps at the 120 Hz slot grid (0 drops); selecting the explicit 60 FPS Power Sync option yields
-  exact 60.0 fps / ~35 ms E2E. 1920x1200 keeps the tuned cap of 12 and 120.0 fps.
+  orientations work (landscape 2560x1600 or portrait 1600x2560). The credit limiter is event-driven by the
+  host's `g_creditWake` (signaled by the control reader on every VStats) with a 4.5 ms grace wait, base cap 5
+  (`kPrimeCap=6` before the first rendered frame; `LIMITLESS_CREDIT` overrides base and disables stretch), adaptive
+  stretch up to 8 to absorb real jitter without skipping a 120 Hz slot, and decay after 6 s calm one step per 0.4 s
+  (Session 65) so latency returns near ~34-41 ms after transient stretches; explicit 60 FPS Power Sync yields exact
+  60.0 fps / ~35 ms E2E. Session 65 also dequeues the newest GPU capture-ring frame (skipping stale queued frames).
 - Adaptive Power Sync: `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST`;
   AC lost → 60 Hz VDD mode + 60 fps encode + tablet DisplayInfo(60) → panel mode 60; AC restored → 120. Events, no polling.
 - **USB2 Auto Lite mode (Session 48)**: host Settings `USB2 AUTO LITE MODE` toggle (`HKCU\Software\Limitless\autoLiteMode`,
@@ -155,7 +157,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (Session 63 trimmed telemetry to fields consumed by the native UI); host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.4.7 (versionCode 19; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15; Session 60 removed the experimental Island themes/Violet Glass renderer and its IslandConfig theme byte/registry setting on 0.4.4/16; Session 61 removed the busy clock cursor shape so wait/app-starting cursors stay arrow on 0.4.5/17; Session 62 moved the Display-mode cursor into the 120 Hz GL video frame (shared CursorGlyph artwork; native CursorView only in Deck/expanded Island), redrew the existing texture on no-new-frame vsyncs instead of swapping an unrendered buffer, and removed the laptop benchmark console board on 0.4.6/18; Session 63 removed the unused host telemetry pipeline and device TabletTelemetry, added tablet-taskbar activation handoff, queued touch click injection and Island hook cleanup, and trimmed hot-path allocations on 0.4.7/19) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.4.8 (versionCode 20; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15; Session 60 removed the experimental Island themes/Violet Glass renderer and its IslandConfig theme byte/registry setting on 0.4.4/16; Session 61 removed the busy clock cursor shape so wait/app-starting cursors stay arrow on 0.4.5/17; Session 62 moved the Display-mode cursor into the 120 Hz GL video frame (shared CursorGlyph artwork; native CursorView only in Deck/expanded Island), redrew the existing texture on no-new-frame vsyncs instead of swapping an unrendered buffer, and removed the laptop benchmark console board on 0.4.6/18; Session 63 removed the unused host telemetry pipeline and device TabletTelemetry, added tablet-taskbar activation handoff, queued touch click injection and Island hook cleanup, and trimmed hot-path allocations on 0.4.7/19; Session 64 repaired protocol doc encoding/integrity; Session 65 added event-driven per-frame VStats credit feedback/adaptive credit window, newest-frame capture dequeue, same-vsync decoder latch + per-buffer SurfaceTexture transform refresh, 250 Hz cursor + direct control-thread GL cursor updates with atomic snapshot and single-union native cursor invalidation, Island lightweight transition shell, Deck/Theme/Icons cached geometry/shaders/paths/cached text, process-loopback BT audio capture, and focused-tablet-window z-order promotion above pinned topmost windows on 0.4.8/20) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms) and `GetCursorInfo` only when connected; telemetry caches friendly exe names (icons already cached); host console repaints 1 Hz only while visible;
@@ -175,6 +177,22 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   inside the rounded clip (no sliced cards/text), spring-driven shell/mixer states, and panel-only partial
   invalidation; measured open/close cycle jank dropped from ~30% to ~0.4% with zero slow bitmap uploads on
   steady cycles (BENCHMARKS Session 52). **Session 62**: Display-mode cursor is rendered as a supersampled GL texture in `VideoGlView` with shared `CursorGlyph` artwork, lockstep with the video frame; the separate HWUI `CursorView` stays idle in Display mode and is only used in Deck / expanded Island, eliminating cursor-layer redraw jank/trails; the host console benchmark board/FPS graph was removed and the console compacted to 940x700 (BENCHMARKS Session 62). **Session 63 hot-path trims**: `MainActivity` caches the stream->view aspect-fit viewport (invalidated only on root size/mode/stream dimension change) instead of allocating `Pair`/`FloatArray` per cursor or touch event, reuses a posted cursor Runnable for coalesced host packets, packs forwarded touch contacts into `Long`s with reusable `frameIds/frameXs/frameYs` arrays and a counted `sendTouchFrame`, and `IslandView.onHostCursor` performs primitive zone/panel bounds checks (no `RectF` allocations at 120 Hz) and shares one `Geo` per frame; `DashboardView` battery/temperature/current now arrive via the Activity battery receiver rather than device telemetry. Removed dead code: host `keyTap`/`toggleImmersive`, NVML/CPU/RAM/battery/ICMP telemetry fields and `iphlpapi` link, Android legacy `sendTouch`, `Proto.VERSION_NAME`, `T_TABLET_TELEMETRY`, `Theme.BURGUNDY_BRIGHT`/`vr`, `IslandView.wasExpanded`, and unused imports.
+  **Session 65 hot-path/UI trims**: `ControlChannel` uses event-driven VStats wakes from `State.onFrameRendered`
+  after every `VideoDecoder.releaseNextFrame()` (URGENT_DISPLAY stats thread, condition wait with 24 ms fallback while
+  streaming, 200 ms in Deck, direct reused 52-byte packet write, allocation-free control read loop); `VideoDecoder`
+  uses primitive 64-entry queues/rings instead of boxed maps/deques; `VideoGlView` latches release+`updateTexImage()`
+  in the same vsync and refreshes the SurfaceTexture transform after every latched buffer (fixes first-buffer identity
+  matrix leaving video vertically flipped on some launches); `MainActivity` pushes host cursor positions directly to
+  GL from the control thread using cached `VpTransform` and skips UI cursor posts while far from the Island top zone;
+  `VideoGlView`/`MainActivity` sample/write cursor state as one lock-protected snapshot; `CursorView` skips no-op
+  updates and invalidates one union rect for old+new cursor bounds; `DashboardView` caches the background bitmap, all
+  `DeckGeo` rect/hit/gradient/panel/slider/switch/FX shaders per view size, formatted telemetry/fitted text, and
+  avoids per-frame `RectF`/`Path`/`LinearGradient`/`String.format`/list allocations and clip paths; `Art.panel`/
+  `gradientPanel`/`slider`/`switch` accept cached shader overrides; `Icons`/`Art.mark`/photo glyph/chevrons use
+  prebuilt normalized paths; `Art.text` skips `measureText` when unused (`textW` for footer); `Art.textC` avoids
+  `FontMetrics`; `Art.fit` has a 32-entry memo; `IslandView` draws a 4-draw/3-shader lightweight shell only while
+  animating and full liquid glass when settled. Measured on final package: Island 6 hover cycles 0/730 janky (p99
+  10 ms), Deck FX drag 4/205 janky (1.95%, p99 22 ms), cursor motion 0 gfxinfo frames (BENCHMARKS Session 65).
   **Session 60**: the experimental Violet Glass theme and its off-thread renderer were removed;
   the Island uses its Session 52 synchronous Obsidian/Burgundy content cache with single UI-thread paints.
   Measured impact and methodology are in `BENCHMARKS.md` Session 49.
@@ -187,12 +205,22 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 
 ## 7. Input, cursor, Island
 
-- Cursor: host polls `GetCursorPos` and `GetCursorInfo` every 8 ms (high-res waitable timer, 125 Hz) and sends `CursorState{x,y,visible,shape}`
+- Cursor: host polls `GetCursorPos` and `GetCursorInfo` every 4 ms (high-res waitable timer, 250 Hz) and sends `CursorState{x,y,visible,shape}`
   on change (position/visibility/shape) in VDD-local px while connected in **every mode**. In normal Display mode
-  (Island collapsed) Android draws the cursor inside `VideoGlView`'s EGL frame as a 2x supersampled GL texture using the
-  shared `CursorGlyph` vector artwork, so it is presented lockstep with the 120 Hz video frame and no separate HWUI
-  layer updates occur (measured `dumpsys gfxinfo` 0 frames during 5 s of continuous cursor motion); the native
-  `CursorView` HWUI overlay is only used in Deck and while the Island is expanded so the pointer stays above that UI.
+  (Island collapsed) the control thread writes a lock-protected snapshot read by the GL thread and `VideoGlView` draws
+  the cursor inside its EGL frame as a 2x supersampled GL texture using the shared `CursorGlyph` vector artwork, so it
+  is presented lockstep with the 120 Hz video frame and no separate HWUI layer updates occur (measured `dumpsys gfxinfo`
+  0 frames during continuous cursor motion); the native `CursorView` HWUI overlay is only used in Deck and while the
+  Island is expanded so the pointer stays above that UI, with single-union dirty invalidation so old arrow pixels can
+  never trail. `MainActivity.updateCursorLayers()` orders native clear before GL activation (and GL disable before
+  native show) and syncs coalesced pending cursor state. `VideoGlView` also refreshes the SurfaceTexture transform
+  matrix for every latched buffer. `cursorSenderThread` additionally implements the Session 63 tablet-taskbar
+  activation handoff and Session 65 focused-tablet-window z-order promotion: when the foreground app's top-level
+  window is centered on the Tablet monitor and a visible normal app window with `WS_EX_TOPMOST` overlaps both the
+  window and Tablet monitor, it promotes the focused window with documented `SetWindowPos(HWND_TOPMOST,
+  SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER)` and demotes it back to `HWND_NOTOPMOST` on focus loss,
+  leaving Tablet/minimize, mode disconnect, or host exit (`demoteTabletPromotedZ()`), so pinned windows no longer
+  cover a newly focused/dragged app on the Tablet (no hooks/UIA).
   The shape byte maps `GetCursorInfo.hCursor` against shared system cursor handles loaded with `LoadCursor` (arrow 0,
   I-beam/text 1, hand/finger 2, crosshair 3, resize 4-7, move 8, help 10, up-arrow 11, no 12; unknown custom,
   wait/busy and app-starting cursors fall back to arrow; shape 9 is reserved/unused). `CursorGlyph` renders all shapes as crisp hardware-antialiased vector paths at high-DPI (in the GL video frame in Display mode, or in `CursorView` in Deck / expanded Island)
@@ -402,7 +430,7 @@ FPS/Performance dashboard.
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 19 / 0.4.7), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 20 / 0.4.8), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -419,12 +447,12 @@ FPS/Performance dashboard.
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 18 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 20 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.4.7 / versionCode 19; handshake appVersion string updated to 0.4.7.
+  app version is 0.4.8 / versionCode 20; handshake appVersion string updated to 0.4.8.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
@@ -490,21 +518,29 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   Master volume slider/mute in the Island/Deck control the real Windows default render endpoint
   (`IAudioEndpointVolume`) via `set_volume`/`set_mute` and sync back over `AudioLevel` (type 17) plus telemetry;
   the per-app mixer uses `IAudioSessionManager2`/`ISimpleAudioVolume` session volume/mute.
-- **Host capture (`windows/src/app/limitless.cpp`)**: a dedicated audio thread initializes WASAPI (MTA), connects
+- **Host capture (`windows/src/app/limitless.cpp`)**: a dedicated audio thread initializes COM (MTA), connects
   loopback audio channel 44004 (handshake channel 4, token), gets the current default `eRender/eConsole` endpoint,
-  opens `IAudioClient` in shared loopback mode (30 ms buffer, polling `IAudioCaptureClient` every 4 ms), converts the
-  endpoint mix format (float32 / PCM16 / PCM24 / PCM32, any channel count -> stereo) to signed PCM16 stereo at the
-  native sample rate (no resampling), and sends a 16-byte `AUDL` config (`sampleRate, 2ch, 16-bit`) followed by raw
-  PCM frames. `IAudioEndpointVolume` records the endpoint's original mute state, mutes it while active, and writes a
-  crash-recovery backup (`HKCU\Software\Limitless\audioMuteBackup`); every 500 ms it checks whether the default
-  endpoint changed (e.g. Bluetooth connect/disconnect) and switches capture/mute accordingly, reconnecting the audio
-  socket if the format changes. **Bluetooth override on PC**: it also enumerates all active render endpoints, detects
-  Bluetooth endpoints via `PKEY_Device_EnumeratorName` (`BTH*` -> A2DP/HFP/LE), and mutes every other active Bluetooth
-  render endpoint; newly connected Bluetooth devices are picked up by the 500 ms poll and disconnected ones
-  restored/forgotten. `audioMuteBackup` stores a semicolon-separated list of `<endpointId>|0|1` entries for the default
-  and extra Bluetooth endpoints (old single-entry format remains compatible). Stop/disconnect/control-loss/host-exit
-  joins the thread, restores the original mute state of all muted endpoints, and clears the backup;
-  `restoreStaleAudioMuteOnStartup()` undoes all leftover mutes after a forced kill.
+  and opens **system-wide process loopback** (Session 65: `ActivateAudioInterfaceAsync` on
+  `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` with `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`,
+  `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` targeting only the Limitless host PID/tree, and an FTM-agile
+  `RuntimeClass<ClassicCom, FtmBase, IActivateAudioInterfaceCompletionHandler>` completion handler). The virtual
+  device does not implement `GetMixFormat`, so the host initializes shared loopback with
+  `AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` and a
+  48 kHz stereo PCM16 format; this captures every app/system render stream upstream of the render endpoint mute, so
+  Bluetooth headphones/speakers (whose endpoint loopback returns silence when muted) still stream to the tablet. If
+  process loopback activation is unavailable (older Windows builds), it logs the failure and falls back to the
+  original default-endpoint `IAudioClient` loopback (native mix format float32/PCM16/24/32 converted to stereo
+  PCM16). It sends a 16-byte `AUDL` config (`sampleRate, 2ch, 16-bit`) followed by raw PCM frames. The default
+  endpoint is muted via `IAudioEndpointVolume` only after the capture client is initialized, with its original mute
+  state recorded in `HKCU\Software\Limitless\audioMuteBackup`; every 500 ms it checks whether the default endpoint
+  changed (e.g. Bluetooth connect/disconnect) and switches/reopens accordingly. **Bluetooth override on PC**: it
+  also enumerates all active render endpoints, detects Bluetooth endpoints via `PKEY_Device_EnumeratorName`
+  (`BTH*` -> A2DP/HFP/LE), and mutes every other active Bluetooth render endpoint; newly connected Bluetooth devices
+  are picked up by the 500 ms poll and disconnected ones restored/forgotten. `audioMuteBackup` stores a
+  semicolon-separated list of `<endpointId>|0|1` entries for the default and extra Bluetooth endpoints (old
+  single-entry format remains compatible). Stop/disconnect/control-loss/host-exit joins the thread, restores the
+  original mute state of all muted endpoints, and clears the backup; `restoreStaleAudioMuteOnStartup()` undoes all
+  leftover mutes after a forced kill.
 - **Tablet Sound FX (Session 59)**: an in-house header-only C++ DSP engine (`windows/src/app/audio_fx.h`) runs inside
   `audioSendPcm` on the host WASAPI-loopback stream only while the TABLET AUDIO route is active, so every routed PC
   sound automatically carries the active FX profile. Nine profiles (`GENERAL`, `MUSIC`, `VOICE`, `STREAMING`,
@@ -535,10 +571,10 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   AudioFocus is abandoned on end. Logs volume changes and the first audible PCM chunk (`peak > 2048`) for diagnostics.
   Closing the host socket releases the track; `MainActivity` owns the server lifecycle (passing application context)
   and updates `AppState.audioToTablet` from `AudioState`.
-- **Scope/limits**: redirects the current Windows default render endpoint (speakers, headphones, Bluetooth A2DP) via
-  loopback + endpoint mute and mutes additional active Bluetooth endpoints so Bluetooth headphones/speakers are
-  overridden; per-app audio routed by an app to a different endpoint and exclusive-mode audio bypassing the shared
-  mixer are not captured into the tablet mix (extra Bluetooth endpoints are silenced, not mixed). Live-only; no recording.
+- **Scope/limits**: session 65 process loopback captures all normal/shared-mode app/system render streams (excluding
+  only Limitless's own process tree) upstream of endpoint mute, so Bluetooth/wired/exclusive endpoints are overridden
+  as long as audio goes through the Windows shared audio engine; process-loopback fallback/unsupported builds use
+  default-endpoint loopback + endpoint/Bluetooth mute. Live-only; no recording.
 
 ## 14. Camera override (TABLET CAM)
 
