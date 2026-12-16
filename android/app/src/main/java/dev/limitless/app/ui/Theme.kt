@@ -60,20 +60,13 @@ object Palette {
 
 /** Shared drawing primitives for the native Canvas UI. UI thread only. */
 object Art {
-    // Thread-local paints: the UI thread and the experimental-theme background cache renderer can
-    // draw concurrently without racing on Paint state.
-    private val tpLocal = ThreadLocal.withInitial { Paint(Paint.ANTI_ALIAS_FLAG) }
-    private val fillLocal = ThreadLocal.withInitial { Paint(Paint.ANTI_ALIAS_FLAG) }
-    private val strokeLocal = ThreadLocal.withInitial {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
+    val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+    val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
-    val tp: Paint get() = tpLocal.get()!!
-    val fill: Paint get() = fillLocal.get()!!
-    val stroke: Paint get() = strokeLocal.get()!!
 
     private var noiseShader: BitmapShader? = null
     private var bgW = -1f

@@ -154,7 +154,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.4.3 (versionCode 15; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.4.4 (versionCode 16; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15; Session 60 removed the experimental Island themes/Violet Glass renderer and its IslandConfig theme byte/registry setting on 0.4.4/16) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms) and `GetCursorInfo` only when connected; telemetry caches friendly exe names (icons already cached); host console repaints 1 Hz only while visible;
@@ -173,10 +173,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   collapse/hidden while unchanged), live header and hover/pressed overlays, uniform scale+fade content morph
   inside the rounded clip (no sliced cards/text), spring-driven shell/mixer states, and panel-only partial
   invalidation; measured open/close cycle jank dropped from ~30% to ~0.4% with zero slow bitmap uploads on
-  steady cycles (BENCHMARKS Session 52). **Session 53 (experimental themes)**: heavy Violet Glass content/shell
-  rendering moved to a coalescing background worker with pooled bitmaps (`VioletGlassRenderer` instances +
-  thread-local `Art`/`Icons` paints), hidden-idle prewarm and hidden GPU warm-up frame; UI animation `onDraw`
-  measured 1-5 ms while worker snapshot render ~39 ms warm and shell ~31 ms off-thread (BENCHMARKS Session 53).
+  steady cycles (BENCHMARKS Session 52). **Session 60**: the experimental Violet Glass theme and its off-thread renderer were removed;
+  the Island uses its Session 52 synchronous Obsidian/Burgundy content cache with single UI-thread paints.
   Measured impact and methodology are in `BENCHMARKS.md` Session 49.
 - **Tablet orientation sync**: `Orientation` message 109 drives `applyTabletOrientation()` -> `applyDisplayTransition()`
   on the host UI thread: stops the video worker, switches the VDD between landscape and portrait at the selected
@@ -275,7 +273,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   per-display current tracking, Island `TELEPORT`, `window_teleport`/`move_window` RPCs and Deck `move_window`
   are gone). Windows owns placement, minimize/restore, Show Desktop and DPI transitions natively; the touch
   gesture engine still sends standard `Win+D` on 3-finger swipe down. Display Lock, Immersive Mode, audio,
-  camera, themes, Auto Lite/Power Sync and touch gestures are unchanged.
+  camera, Auto Lite/Power Sync and touch gestures are unchanged.
 - **Immersive Mode (Session 50 full work-area fix)**: host `immersive {}` hides every `Shell_SecondaryTrayWnd` on the
   Tablet/VDD monitor AND expands that monitor's work area to the full monitor rect via
   `SystemParametersInfoW(SPI_SETWORKAREA, 0, &monitorRect, 0)` (no SENDCHANGE so Explorer does not re-assert the
@@ -322,25 +320,12 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   collapses it and passes the same tap through to the underlying UI. Never steals focus; unhooks on
   collapse/dismiss/disconnect/host exit; collapses after dismiss timer, outside tap or 9 s touch idle. Touch/PC drag
   updates throttle RPC/brightness (~45/30 ms) and dedupe identical values.
-- **Experimental themes + Violet Glass Island theme (Session 53)**: host **SETTINGS** now includes an
-  `EXPERIMENTAL THEMES` row with `OBSIDIAN BURGUNDY` (default theme 0) and `VIOLET GLASS` (experimental theme 1);
-  selection persists in `HKCU\Software\Limitless\islandTheme`, sends immediately over `IslandConfig` byte 12
-  (`u8 theme; u8 reserved[3]`, same 16-byte payload, old clients ignore it) and re-sends on every connect. Tablet
-  `configure(... theme)` stores `islandTheme`, invalidates caches and re-renders live. Violet Glass (`ui/VioletGlass.kt`
-  `VioletGlassRenderer` + `ui/VioletRender.kt`) styles every Island element after the reference violet glassmorphism
-  artwork: chunky rounded dark-violet glass slabs with thick layered refractive walls (dark optical band, icy
-  white-cyan outer rim, cyan->lilac->pink inner refracted rim, bright top-left curved glints + corner star glints,
-  diagonal sheen, colored outer bloom and deep purple shadows), glossy circular glass orbs with clear housing rings
-  for the five quick tiles/master mute/app mute, frosted white-lilac active pills for selected tabs/mixer toggle,
-  violet glass capsule sliders with luminous lilac fills and glowing inline icons, gradient dividers, subtle
-  lavender botanical sprigs/blossoms in the expanded mixer and drifting star sparkles in the shell. Rendering is
-  off-thread: `VioletPanelData` snapshots (mode, quick states, slider values/drags, mixer apps/overrides) are built
-  on the UI thread and rendered by a coalescing `LimitlessIslandRender` worker (`VioletRender.renderPanel`) into
-  pooled ARGB bitmaps; shell frames are also pre-rendered off-thread. Hidden-idle prewarm debounces 120 ms after
-  content changes, `Art`/`Icons` use thread-local Paints so UI and worker can draw concurrently, and a tiny hidden
-  warm-up frame compiles GPU shaders/uploads the snapshot texture before first open. Hover/pressed overlays remain
-  lightweight live UI drawing (`hotOutline`/`hotTileOverlay`/orb/pill/panel accents) and the default Obsidian theme
-  keeps its existing synchronous cache path untouched.
+- **Single Obsidian/Burgundy Island (Session 60)**: the experimental Violet Glass theme was removed completely —
+  host Settings has no themes panel or theme registry persistence, `IslandConfig` bytes 12-15 are reserved zeros,
+  Android `configure(...)` takes only geometry/timing, the experimental renderer files and off-thread render
+  worker/caches are gone, and `Art`/`Icons` use single UI-thread paints. Limitless Island uses only the
+  Obsidian/Burgundy liquid-glass renderer and its Session 52 synchronous content cache, live header status/hover
+  overlays, five quick tiles and expandable per-app mixer.
 - Pointer Bridge (video suspended): PC pointer events over the confirmed Tablet/VDD display are forwarded as
   schema-fixed `Touch` packets into the Control Deck view (`DashboardView.remoteTouch`); no extra hook is installed.
 
@@ -388,7 +373,7 @@ Performance charts were deleted from Android. `DashboardView` no longer contains
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 15 / 0.4.3), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 16 / 0.4.4), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -405,12 +390,12 @@ Performance charts were deleted from Android. `DashboardView` no longer contains
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 15 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 16 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.4.3 / versionCode 15; handshake appVersion string updated to 0.4.3.
+  app version is 0.4.4 / versionCode 16; handshake appVersion string updated to 0.4.4.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),

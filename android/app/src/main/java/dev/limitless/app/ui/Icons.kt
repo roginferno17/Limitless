@@ -20,20 +20,14 @@ object Icons {
     const val CHEVRON = 16
     const val SPARK = 17
 
-    private val stLocal = ThreadLocal.withInitial {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
+    private val st = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
-    private val flLocal = ThreadLocal.withInitial {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    }
+    private val fl = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
     fun draw(c: Canvas, kind: Int, cx: Float, cy: Float, size: Float, color: Int, sw: Float = 2.2f) {
-        val st = stLocal.get()!!
-        val fl = flLocal.get()!!
         val k = size / 24f
         c.save()
         c.translate(cx - size / 2f, cy - size / 2f)

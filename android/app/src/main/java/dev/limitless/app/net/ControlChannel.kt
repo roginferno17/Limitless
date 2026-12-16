@@ -25,7 +25,7 @@ interface ControlListener {
     fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {}
     fun onHotkey(id: Int) {}
     fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {}
-    fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int, theme: Int) {}
+    fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int) {}
     fun onAudioState(active: Boolean) {}
     fun onCameraState(active: Boolean) {}
     fun onCameraPermissionRequest() {}
@@ -168,8 +168,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                             bb.getShort(4).toInt() and 0xFFFF,
                             bb.getShort(6).toInt() and 0xFFFF,
                             bb.getShort(8).toInt() and 0xFFFF,
-                            bb.getShort(10).toInt() and 0xFFFF,
-                            if (p.size >= 13) bb.get(12).toInt() and 0xFF else 0
+                            bb.getShort(10).toInt() and 0xFFFF
                         )
                     }
                     Proto.T_DECK_RESULT -> if (p.size >= 8) {

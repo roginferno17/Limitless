@@ -50,8 +50,6 @@ class IslandView(context: Context) : View(context) {
     var dismissMs = 400
     var animMs = 220
     var pinned = false
-    private var islandTheme = 0 // 0 = Obsidian/Burgundy, 1 = experimental Violet Glass
-    private val violet: Boolean get() = islandTheme == 1
     private var zoneCenterPermille = 500
     private var zoneWidthPermille = 340
     private var zoneHeightPx = 64 // host value is in stream pixels (stream height 1200)
@@ -91,39 +89,6 @@ class IslandView(context: Context) : View(context) {
     private var snapValid = false
     private var snapIncludesMixer = false
     private var lastContentSig = 0L
-    // Cached static violet shell for idle/hover frames (animated transitions still draw the live shell).
-    private var shellBmp: Bitmap? = null
-    private var shellCanvas: Canvas? = null
-    private var shellW = 0
-    private var shellH = 0
-    private var shellLeft = 0f
-    private var shellTop = 0f
-    private var shellRadCached = 0f
-    private var shellValid = false
-    private val shellCur = RectF()
-    // Background renderer for the heavy experimental Violet Glass theme (keeps UI frames <8 ms).
-    private val renderLock = java.lang.Object()
-    private var pendingSnapData: VioletPanelData? = null
-    @Volatile private var pendingSnapSig = Long.MIN_VALUE
-    private var pendingShellReq: VioletShellRequest? = null
-    private var shellReqGen = 0L
-    private var shellReqInFlight = false
-    private val shellReqCurKey = RectF()
-    private var shellReqRad = -1f
-    private val freeSnapBitmaps = ArrayDeque<Bitmap>()
-    private val freeShellBitmaps = ArrayDeque<Bitmap>()
-    private var renderWorkerStopped = false
-    private var pendingExpand = false
-    private var hardwareShellWarmed = false
-    private var lastWarmedSnap: Bitmap? = null
-    private var hardwareWarmPending = false
-    private val hiddenPrewarmRunnable = Runnable {
-        if (violet && width > 0 && expand <= 0.001f) warmVioletAsync()
-    }
-    private val renderThread = Thread({ renderWorkerLoop() }, "LimitlessIslandRender").apply {
-        isDaemon = true
-        start()
-    }
     private val contentPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
     private val panelClip = Path()
     private val glassClip = Path()
@@ -355,23 +320,12 @@ class IslandView(context: Context) : View(context) {
         if (state == St.EXPANDED && expandTarget >= 1f && !animating &&
             abs(mixer - (if (mixerTarget) 1f else 0f)) < 0.01f) return
         val wasExpanded = state == St.EXPANDED
-        // Pre-rendered while hovering in ARMED / hidden; violet waits for its async cache if stale.
-        val baseSig = contentSignature(false)
-        if (violet) {
-            if (!snapValid || lastContentSig != baseSig) {
-                requestVioletSnapshot(false)
-                pendingExpand = true
-                return
-            }
-            requestShellBaseAsync()
-        } else {
-            val baseSig = contentSignature(false)
-            if (!snapValid || baseSig != lastContentSig) captureAnimSnapshot(false)
-        }
         state = St.EXPANDED
         hoverHit = null
         mixerAnimating = false
-        hardwareWarmPending = false
+        // Pre-rendered while hovering in ARMED; refresh only if content changed since then.
+        val baseSig = contentSignature(false)
+        if (!snapValid || baseSig != lastContentSig) captureAnimSnapshot(false)
         expandTarget = 1f
         startAnim()
         listener?.onIslandExpanded(finalRect())
@@ -388,13 +342,10 @@ class IslandView(context: Context) : View(context) {
         handler.removeCallbacks(autoCollapse)
         dismissPending = false
         val wasCollapsing = state == St.COLLAPSING
-        pendingExpand = false
         if (!wasCollapsing) {
             // Reuse the live content cache unless the visible content changed since its last render.
             val includeMixerNow = mixer > 0.5f
-            if (violet) {
-                if (!snapValid) captureAnimSnapshot(includeMixerNow) // emergency fallback only
-            } else if (!snapValid || contentSignature(includeMixerNow) != lastContentSig) {
+            if (!snapValid || contentSignature(includeMixerNow) != lastContentSig) {
                 captureAnimSnapshot(includeMixerNow)
             }
         } else if (!snapValid) {
@@ -506,7 +457,6 @@ class IslandView(context: Context) : View(context) {
         fun mix(v: Long) { h = h * 31 + v }
         fun mixS(s: String?) { mix((s ?: "").hashCode().toLong()) }
         mix(modeProvider().toLong())
-        mix(islandTheme.toLong())
         mix((if (dragKind == H_MASTER) dragVal else AppState.masterVolume).toLong())
         mix(if (AppState.masterMuted) 1L else 0L)
         mix(if (AppState.masterKnown || dragKind == H_MASTER) 1L else 0L)
@@ -591,14 +541,8 @@ class IslandView(context: Context) : View(context) {
                 if (hoverHit != null) { hoverHit = null; redraw() }
                 if (inZone && !suppressHoverUntilExit) {
                     state = St.ARMED
-                    if (violet) {
-                        val baseSig = contentSignature(false)
-                        if (!snapValid || lastContentSig != baseSig) requestVioletSnapshot(false)
-                        requestShellBaseAsync()
-                    } else {
-                        // Warm/refresh the content bitmap while hover dwell counts down so expansion starts jank-free.
-                        if (!snapValid || contentSignature(false) != lastContentSig) captureAnimSnapshot(false)
-                    }
+                    // Warm/refresh the content bitmap while hover dwell counts down so expansion starts jank-free.
+                    if (!snapValid || contentSignature(false) != lastContentSig) captureAnimSnapshot(false)
                     handler.removeCallbacks(hoverRunnable)
                     handler.postDelayed(hoverRunnable, hoverMs.toLong())
                 }
@@ -607,7 +551,6 @@ class IslandView(context: Context) : View(context) {
                 if (!inZone || suppressHoverUntilExit) {
                     state = St.HIDDEN
                     handler.removeCallbacks(hoverRunnable)
-                    if (!touchMode) pendingExpand = false
                 }
             }
             St.EXPANDED -> {
@@ -635,7 +578,7 @@ class IslandView(context: Context) : View(context) {
         }
     }
 
-    fun configure(centerPermille: Int, widthPermille: Int, heightPx: Int, h: Int, d: Int, a: Int, theme: Int = 0) {
+    fun configure(centerPermille: Int, widthPermille: Int, heightPx: Int, h: Int, d: Int, a: Int) {
         if (centerPermille in 150..850) zoneCenterPermille = centerPermille
         if (widthPermille in 50..1000) zoneWidthPermille = widthPermille
         if (heightPx in 8..400) zoneHeightPx = heightPx
@@ -645,20 +588,6 @@ class IslandView(context: Context) : View(context) {
         springOmega = 22.5f * (220f / animMs.coerceIn(100, 1200).toFloat())
         springK = springOmega * springOmega
         springC = 2f * 0.88f * springOmega
-        if (theme in 0..1 && theme != islandTheme) {
-            islandTheme = theme
-            snapValid = false
-            shellValid = false
-            pendingExpand = false
-            pendingSnapSig = Long.MIN_VALUE
-            hardwareShellWarmed = false
-            lastWarmedSnap = null
-            hardwareWarmPending = false
-            if (width > 0) {
-                if (expand <= 0.001f) invalidate() else redraw()
-            }
-            scheduleHiddenPrewarm()
-        }
     }
 
     fun onDeckResult(ok: Boolean, msg: String) {
@@ -936,261 +865,12 @@ class IslandView(context: Context) : View(context) {
     private fun toggleMixer() {
         mixerTarget = !mixerTarget
         mixerAnimating = true
-        if (violet) {
-            // Background-render the new mixer content; the animation reuses the current cache meanwhile.
-            requestVioletSnapshot(true)
-            if (width > 0) requestVioletShellForMixer(mixerTarget)
-        } else {
-            captureAnimSnapshot(true)
-            // After the transition the live cache signature reflects the new mixer open/closed state.
-            lastContentSig = contentSignature(mixerTarget)
-        }
+        captureAnimSnapshot(true)
+        // After the transition the live cache signature reflects the new mixer open/closed state.
+        lastContentSig = contentSignature(mixerTarget)
         startAnim()
         listener?.onIslandGeometry(finalRect())
         redraw()
-    }
-
-    private fun buildVioletPanelData(includeMixer: Boolean, sig: Long): VioletPanelData {
-        val uu = u()
-        val left = (width.toFloat() - PANEL_W * uu) / 2f
-        val top = TOP * uu
-        val heightDesign = BASE_H + if (includeMixer) MIXER_H else 0f
-        val mode = modeProvider()
-        val quick = quickItems().map { VioletQuickData(it.icon, it.label, it.sub, it.activeKind == 1) }
-        val masterVal = if (dragKind == H_MASTER) dragVal else AppState.masterVolume
-        val masterKnown = AppState.masterKnown || dragKind == H_MASTER
-        val brightVal = if (dragKind == H_BRIGHT) dragVal else AppState.tabletBrightness
-        val now = SystemClock.uptimeMillis()
-        val allApps = mixerApps()
-        val apps = if (includeMixer) allApps.take(4).map { app ->
-            val vol = when {
-                dragKind == H_APP && dragPid == app.pid -> dragVal
-                appOverridePid == app.pid && now < appOverrideUntil -> appOverrideVal
-                else -> app.vol
-            }
-            VioletMixerData(app.name, app.icon, vol, app.muted, app.active,
-                dragKind == H_APP && dragPid == app.pid)
-        } else emptyList()
-        return VioletPanelData(
-            mode, quick,
-            masterVal, masterKnown, AppState.masterMuted, dragKind == H_MASTER,
-            brightVal, dragKind == H_BRIGHT,
-            mixerTarget, includeMixer, apps, allApps.size,
-            uu, left, top, PANEL_W * uu, heightDesign * uu, sig
-        )
-    }
-
-    private fun requestVioletSnapshot(includeMixer: Boolean) {
-        if (!violet || width == 0) return
-        val sig = contentSignature(includeMixer)
-        if (sig == pendingSnapSig) return
-        pendingSnapSig = sig
-        val data = buildVioletPanelData(includeMixer, sig)
-        synchronized(renderLock) {
-            pendingSnapData = data
-            (renderLock as java.lang.Object).notifyAll()
-        }
-    }
-
-    private fun scheduleHiddenPrewarm() {
-        if (!violet || width == 0 || expand > 0.001f) return
-        handler.removeCallbacks(hiddenPrewarmRunnable)
-        handler.postDelayed(hiddenPrewarmRunnable, 120)
-    }
-
-    override fun invalidate() {
-        super.invalidate()
-        scheduleHiddenPrewarm()
-    }
-
-    private fun warmVioletAsync() {
-        if (!violet || width == 0) return
-        val baseSig = contentSignature(false)
-        if (!snapValid || lastContentSig != baseSig) requestVioletSnapshot(false)
-        requestShellBaseAsync()
-    }
-
-    private fun requestShellBaseAsync() {
-        if (!violet || width == 0) return
-        val uu = u()
-        val left = (width.toFloat() - PANEL_W * uu) / 2f
-        val top = TOP * uu
-        val cur = RectF(left, top, left + PANEL_W * uu, top + BASE_H * uu)
-        requestShellRender(cur, 36f * uu, uu)
-    }
-
-    private fun requestVioletShellForMixer(mixerOpen: Boolean) {
-        if (!violet || width == 0) return
-        val uu = u()
-        val left = (width.toFloat() - PANEL_W * uu) / 2f
-        val top = TOP * uu
-        val h = (BASE_H + if (mixerOpen) MIXER_H else 0f) * uu
-        requestShellRender(RectF(left, top, left + PANEL_W * uu, top + h), 36f * uu, uu)
-    }
-
-    private fun requestShellRender(cur: RectF, rad: Float, uu: Float) {
-        if (!violet) return
-        if (shellReqInFlight && shellReqRad == rad && shellReqCurKey == cur) return
-        if (shellValid && shellRadCached == rad && shellCur == cur) return
-        shellReqGen++
-        shellReqRad = rad
-        shellReqCurKey.set(cur)
-        shellReqInFlight = true
-        val gen = shellReqGen
-        val req = VioletShellRequest(RectF(cur), rad, uu,
-            (SystemClock.uptimeMillis() % 14000L) / 14000f * 6.2831855f, gen)
-        synchronized(renderLock) {
-            pendingShellReq = req
-            (renderLock as java.lang.Object).notifyAll()
-        }
-    }
-
-    private fun renderWorkerLoop() {
-        try {
-            while (true) {
-                var snap: VioletPanelData? = null
-                var shell: VioletShellRequest? = null
-                synchronized(renderLock) {
-                    while (!renderWorkerStopped && pendingSnapData == null && pendingShellReq == null) {
-                        (renderLock as java.lang.Object).wait()
-                    }
-                    if (renderWorkerStopped) return
-                    snap = pendingSnapData
-                    if (snap != null) {
-                        pendingSnapData = null
-                    } else {
-                        shell = pendingShellReq
-                        pendingShellReq = null
-                    }
-                }
-                if (snap != null) renderSnapOnWorker(snap) else if (shell != null) renderShellOnWorker(shell)
-            }
-        } catch (_: InterruptedException) {
-        }
-    }
-
-    private fun renderSnapOnWorker(data: VioletPanelData) {
-        val w = ceil(data.panelWidth).toInt().coerceAtLeast(1)
-        val h = ceil(data.panelHeight).toInt().coerceAtLeast(1)
-        var bmp: Bitmap? = null
-        synchronized(renderLock) {
-            val it = freeSnapBitmaps.iterator()
-            while (it.hasNext()) {
-                val b = it.next()
-                it.remove()
-                if (b.width == w && b.height == h && !b.isRecycled) { bmp = b; break } else b.recycle()
-            }
-        }
-        if (bmp == null) bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val b = bmp ?: return
-        b.eraseColor(Color.TRANSPARENT)
-        val cv = Canvas(b)
-        cv.save()
-        cv.translate(-data.panelLeft, -data.panelTop)
-        VioletRender.renderPanel(cv, data)
-        cv.restore()
-        handler.post { onVioletSnapshotReady(data, b, w, h) }
-    }
-
-    private fun onVioletSnapshotReady(data: VioletPanelData, bmp: Bitmap, w: Int, h: Int) {
-        if (!violet) {
-            synchronized(renderLock) { freeSnapBitmaps.addLast(bmp); (renderLock as java.lang.Object).notifyAll() }
-            return
-        }
-        if (data.sig == pendingSnapSig) pendingSnapSig = Long.MIN_VALUE
-        val old = snapBmp
-        snapBmp = bmp
-        snapCanvas = null
-        snapW = w
-        snapH = h
-        snapValid = true
-        snapIncludesMixer = data.includeMixer
-        lastContentSig = data.sig
-        if (old != null && old !== bmp) {
-            synchronized(renderLock) { freeSnapBitmaps.addLast(old); (renderLock as java.lang.Object).notifyAll() }
-        }
-        if (expand <= 0.001f) scheduleHardwareWarmIfHidden() else redraw()
-        if (pendingExpand) {
-            pendingExpand = false
-            expandNow()
-        }
-    }
-
-    private fun renderShellOnWorker(req: VioletShellRequest) {
-        val l = req.cur.left - 10f * req.u
-        val t = req.cur.top - 10f * req.u
-        val w = ceil(req.cur.width() + 20f * req.u).toInt().coerceAtLeast(1)
-        val h = ceil(req.cur.height() + 44f * req.u).toInt().coerceAtLeast(1)
-        var bmp: Bitmap? = null
-        synchronized(renderLock) {
-            val it = freeShellBitmaps.iterator()
-            while (it.hasNext()) {
-                val b = it.next()
-                it.remove()
-                if (b.width == w && b.height == h && !b.isRecycled) { bmp = b; break } else b.recycle()
-            }
-        }
-        if (bmp == null) bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val b = bmp ?: return
-        b.eraseColor(Color.TRANSPARENT)
-        val cv = Canvas(b)
-        cv.save()
-        cv.translate(-l, -t)
-        VioletGlass.liquidPanel(cv, req.cur, req.rad, req.u, 1f, req.phase)
-        cv.restore()
-        handler.post { onVioletShellReady(req, b, l, t, w, h) }
-    }
-
-    private fun onVioletShellReady(req: VioletShellRequest, bmp: Bitmap, l: Float, t: Float, w: Int, h: Int) {
-        if (!violet || req.gen != shellReqGen) {
-            synchronized(renderLock) { freeShellBitmaps.addLast(bmp); (renderLock as java.lang.Object).notifyAll() }
-            return
-        }
-        shellReqInFlight = false
-        val old = shellBmp
-        shellBmp = bmp
-        shellCanvas = null
-        shellW = w
-        shellH = h
-        shellLeft = l
-        shellTop = t
-        shellRadCached = req.rad
-        shellCur.set(req.cur)
-        shellValid = true
-        if (old != null && old !== bmp) {
-            synchronized(renderLock) { freeShellBitmaps.addLast(old); (renderLock as java.lang.Object).notifyAll() }
-        }
-        if (expand <= 0.001f) scheduleHardwareWarmIfHidden() else redraw()
-    }
-
-    private fun scheduleHardwareWarmIfHidden() {
-        if (!violet || width == 0 || expand > 0.001f) return
-        if (!snapValid || !shellValid || snapBmp == null || shellBmp == null) return
-        if (hardwareShellWarmed && lastWarmedSnap === snapBmp) return
-        if (hardwareWarmPending) return
-        hardwareWarmPending = true
-        super.invalidate()
-    }
-
-    private fun drawVioletShellCached(c: Canvas, cur: RectF, rad: Float, uu: Float) {
-        if (shellValid && shellCur == cur && shellRadCached == rad) {
-            val bmp = shellBmp
-            if (bmp != null) {
-                c.drawBitmap(bmp, shellLeft, shellTop, null)
-                return
-            }
-        }
-        requestShellRender(cur, rad, uu)
-        VioletGlass.liquidPanel(c, cur, rad, uu, 1f, (SystemClock.uptimeMillis() % 14000L) / 14000f * 6.2831855f)
-    }
-
-    override fun onDetachedFromWindow() {
-        super.onDetachedFromWindow()
-        handler.removeCallbacks(hiddenPrewarmRunnable)
-        synchronized(renderLock) {
-            renderWorkerStopped = true
-            (renderLock as java.lang.Object).notifyAll()
-        }
     }
 
     // ------------------------------------------------------------------ liquid glass rendering
@@ -1320,15 +1000,6 @@ class IslandView(context: Context) : View(context) {
         c: Canvas, g: Geo, card: RectF, uu: Float, alpha: Float, label: String, value: String, icon: Int,
         track: RectF, frac: Float, dim: Boolean, hot: Boolean, pressed: Boolean = false
     ) {
-        if (violet) {
-            VioletGlass.panel(c, card, 28f * uu, uu, alpha, hot, false)
-            Art.textC(c, label, card.left + 24f * uu, card.top + 25f * uu, 10.0f * uu,
-                withAlpha(VioletGlass.TEXT_DIM, alpha), Fonts.medium, spacing = 0.08f)
-            Art.textC(c, value, card.right - 20f * uu, card.top + 26f * uu, 23f * uu,
-                withAlpha(if (dim) VioletGlass.TEXT_DIM else VioletGlass.TEXT, alpha), Fonts.semi, Paint.Align.RIGHT, -0.02f)
-            VioletGlass.slider(c, track, frac, uu, dim = dim, icon = icon, pressed = pressed || hot)
-            return
-        }
         glassFill(c, card, 22f * uu, uu, alpha, false, hot)
         Art.textC(c, label, card.left + 22f * uu, card.top + 25f * uu, 9.6f * uu, withAlpha(Palette.TEXT_DIM, alpha), Fonts.monoMedium, spacing = 0.1f)
         Art.textC(c, value, card.right - 18f * uu, card.top + 26f * uu, 23f * uu, withAlpha(if (dim) Palette.TEXT_DIM else Palette.TEXT, alpha), Fonts.semi, Paint.Align.RIGHT, -0.02f)
@@ -1339,48 +1010,25 @@ class IslandView(context: Context) : View(context) {
         super.onDraw(c)
         if (width == 0) return
         val ep = expand
-        if (ep <= 0.001f) {
-            drawnRect.setEmpty()
-            if (violet && hardwareWarmPending) {
-                hardwareWarmPending = false
-                drawHiddenHardwareWarmup(c)
-            }
-            return
-        }
+        if (ep <= 0.001f) { drawnRect.setEmpty(); return }
         val uu = u()
         val cur = currentRect()
         drawnRect.set(cur.left - 8f * uu, cur.top - 8f * uu, cur.right + 8f * uu, cur.bottom + 30f * uu)
         val p = ep.coerceIn(0f, 1f)
-        val endRad = (if (violet) 36f else 30f) * uu
-        val rad = PILL_H * uu / 2f + (endRad - PILL_H * uu / 2f) * smoothstep(0.04f, 0.94f, p)
+        val rad = PILL_H * uu / 2f + (30f * uu - PILL_H * uu / 2f) * smoothstep(0.04f, 0.94f, p)
         val a = smoothstep(0f, 0.26f, p)
 
-        if (violet) {
-            if (!animating && p > 0.995f) {
-                drawVioletShellCached(c, cur, rad, uu)
-            } else {
-                VioletGlass.liquidPanel(c, cur, rad, uu, a, (SystemClock.uptimeMillis() % 14000L) / 14000f * 6.2831855f)
-            }
-        } else {
-            drawLiquidPanel(c, cur, rad, uu, a)
-        }
+        drawLiquidPanel(c, cur, rad, uu, a)
 
         // collapsed pill identity: fused with the glass fade so text never pops ahead of the shell
         val pillA = a * (1f - smoothstep(0.03f, 0.38f, p))
         if (pillA > 0.01f) {
             val cx = cur.centerX()
             val cy = cur.top + PILL_H * uu / 2f
-            if (violet) {
-                Art.mark(c, cx - 68f * uu, cy - 8.5f * uu, 17f * uu, withAlpha(VioletGlass.ICE, pillA), 2.1f * uu)
-                Art.textC(c, "LIMITLESS", cx - 44f * uu, cy, 13.5f * uu, withAlpha(VioletGlass.TEXT, pillA), Fonts.semi, spacing = 0.14f)
-                Art.dot(c, cx + 66f * uu, cy, 3.0f * uu, withAlpha(VioletGlass.PINK, pillA))
-                if (AppState.controlConnected) Art.dot(c, cx + 77f * uu, cy, 2.2f * uu, withAlpha(VioletGlass.CYAN, 0.85f * pillA))
-            } else {
-                Art.mark(c, cx - 68f * uu, cy - 8.5f * uu, 17f * uu, withAlpha(Color.WHITE, pillA), 2.1f * uu)
-                Art.textC(c, "LIMITLESS", cx - 44f * uu, cy, 13.5f * uu, withAlpha(Color.WHITE, pillA), Fonts.semi, spacing = 0.14f)
-                Art.dot(c, cx + 66f * uu, cy, 3.0f * uu, withAlpha(Palette.PINK, pillA))
-                if (AppState.controlConnected) Art.dot(c, cx + 77f * uu, cy, 2.2f * uu, withAlpha(Color.WHITE, 0.68f * pillA))
-            }
+            Art.mark(c, cx - 68f * uu, cy - 8.5f * uu, 17f * uu, withAlpha(Color.WHITE, pillA), 2.1f * uu)
+            Art.textC(c, "LIMITLESS", cx - 44f * uu, cy, 13.5f * uu, withAlpha(Color.WHITE, pillA), Fonts.semi, spacing = 0.14f)
+            Art.dot(c, cx + 66f * uu, cy, 3.0f * uu, withAlpha(Palette.PINK, pillA))
+            if (AppState.controlConnected) Art.dot(c, cx + 77f * uu, cy, 2.2f * uu, withAlpha(Color.WHITE, 0.68f * pillA))
         }
 
         if (animating && snapValid) {
@@ -1388,26 +1036,10 @@ class IslandView(context: Context) : View(context) {
         } else if (p > 0.02f) {
             val includeMixer = mixerTarget && mixer > 0.5f
             val sig = contentSignature(includeMixer)
-            if (violet) {
-                if ((!snapValid || sig != lastContentSig || (includeMixer && !snapIncludesMixer)) && pendingSnapSig != sig) {
-                    requestVioletSnapshot(includeMixer)
-                }
-                if (snapValid && snapBmp != null) {
-                    drawSnapshotAtOneToOne(c, cur, rad, uu)
-                } else {
-                    c.save()
-                    panelClip.reset()
-                    panelClip.addRoundRect(cur, rad, rad, Path.Direction.CW)
-                    c.clipPath(panelClip)
-                    drawPanelContent(c, Geo(), uu, includeMixer)
-                    c.restore()
-                }
-            } else {
-                if (!snapValid || sig != lastContentSig || (includeMixer && !snapIncludesMixer)) {
-                    captureAnimSnapshot(includeMixer)
-                }
-                drawSnapshotAtOneToOne(c, cur, rad, uu)
+            if (!snapValid || sig != lastContentSig || (includeMixer && !snapIncludesMixer)) {
+                captureAnimSnapshot(includeMixer)
             }
+            drawSnapshotAtOneToOne(c, cur, rad, uu)
             val g = Geo()
             drawHeaderStatus(c, g, uu)
             if (hoverHit != null || downHit != null) {
@@ -1420,45 +1052,6 @@ class IslandView(context: Context) : View(context) {
             }
         }
         if (state == St.EXPANDED && p > 0.9f) rebuildHits()
-    }
-
-    private fun drawHiddenHardwareWarmup(c: Canvas) {
-        if (width == 0 || height == 0 || !violet) return
-        val bmp = snapBmp ?: return
-        if (shellBmp == null) return
-        val uu = u()
-        val left = (width.toFloat() - PANEL_W * uu) / 2f
-        val top = TOP * uu
-        val cur = RectF(left, top, left + PANEL_W * uu, top + BASE_H * uu)
-        val rad = 36f * uu
-        val layer = RectF(0f, height - 16f, 16f, height.toFloat())
-        c.save()
-        c.clipRect(layer)
-        c.saveLayerAlpha(layer, 18)
-        val s = 12f / cur.width()
-        c.translate(1f, height - 15f)
-        c.scale(s, s)
-        c.translate(-cur.left, -cur.top)
-        if (!hardwareShellWarmed) {
-            val g = Geo()
-            VioletGlass.liquidPanel(c, cur, rad, uu, 1f, 0f)
-            VioletGlass.hotOutline(c, g.masterCard, 28f * uu, uu)
-            val qr = g.quickRect(0)
-            VioletGlass.hotTileOverlay(c, qr, 28f * uu, uu, qr.centerX(), qr.top + 28f * uu, 18.7f * uu)
-            VioletGlass.orb(c, g.muteCx, g.muteCy, g.muteR, uu, VioletGlass.ORB_BRIGHT, true)
-            VioletGlass.orb(c, g.muteCx + 40f * uu, g.muteCy, g.muteR, uu, VioletGlass.ORB_PINK, true)
-            VioletGlass.orb(c, g.muteCx + 80f * uu, g.muteCy, g.muteR, uu, VioletGlass.ORB_DARK, true)
-            VioletGlass.pill(c, g.mixerBtn, uu, true, false)
-            VioletGlass.pill(c, g.mixerBtn, uu, false, true)
-            hardwareShellWarmed = true
-        }
-        val dst = RectF(cur.left, cur.top, cur.left + bmp.width.toFloat(), cur.top + bmp.height.toFloat())
-        c.drawBitmap(bmp, null, dst, null)
-        lastWarmedSnap = bmp
-        drawHeaderStatus(c, Geo(), uu)
-        c.restore()
-        c.restore()
-        invalidate(0, (height - 18).coerceAtLeast(0), 18, height)
     }
 
     /** Draw the cached panel content during open/close/mixer transitions without slicing text. */
@@ -1508,10 +1101,7 @@ class IslandView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         snapValid = false
-        shellValid = false
-        pendingSnapSig = Long.MIN_VALUE
         drawnRect.setEmpty()
-        scheduleHiddenPrewarm()
         if (expand <= 0.001f) invalidate()
     }
 
@@ -1521,39 +1111,20 @@ class IslandView(context: Context) : View(context) {
 
         // header: brand (live status is drawn over the cached bitmap so telemetry never re-renders it)
         val hy = g.headerCy
-        if (violet) {
-            Art.mark(c, g.innerL, hy - 9f * uu, 18f * uu, VioletGlass.ICE, 2.0f * uu)
-            Art.textC(c, "LIMITLESS", g.innerL + 26f * uu, hy, 15.5f * uu, VioletGlass.TEXT, Fonts.semi, spacing = 0.12f)
-        } else {
-            Art.mark(c, g.innerL, hy - 9f * uu, 18f * uu, Palette.ACCENT_BRIGHT, 2.0f * uu)
-            Art.textC(c, "LIMITLESS", g.innerL + 26f * uu, hy, 15.5f * uu, Palette.TEXT, Fonts.semi, spacing = 0.12f)
-        }
+        Art.mark(c, g.innerL, hy - 9f * uu, 18f * uu, Palette.ACCENT_BRIGHT, 2.0f * uu)
+        Art.textC(c, "LIMITLESS", g.innerL + 26f * uu, hy, 15.5f * uu, Palette.TEXT, Fonts.semi, spacing = 0.12f)
 
         // mode glass switch: DISPLAY / DECK (only switch location)
         val vals = modeValues()
         val labels = modeLabels()
+        // soft glass track
+        glassFill(c, g.tabR, g.tabR.height() / 2f, uu, 1f, false, false)
         val segW = g.tabR.width() / 2f
-        if (violet) {
-            VioletGlass.panel(c, g.tabR, g.tabR.height() / 2f, uu, 1f, false, false)
-        } else {
-            glassFill(c, g.tabR, g.tabR.height() / 2f, uu, 1f, false, false)
-        }
         for (i in 0..1) {
             val r = RectF(g.tabR.left + i * segW + 3f * uu, g.tabR.top + 3f * uu, g.tabR.left + (i + 1) * segW - 3f * uu, g.tabR.bottom - 3f * uu)
             val selected = vals[i] == mode
             val hot = hoverHit?.let { it.kind == H_MODE && it.value == vals[i].toString() } == true ||
                 downHit?.let { it.kind == H_MODE && it.value == vals[i].toString() } == true
-            if (violet) {
-                if (selected) {
-                    VioletGlass.pill(c, r, uu, true, false)
-                } else if (hot) {
-                    VioletGlass.pill(c, r, uu, false, true)
-                }
-                Art.textC(c, labels[i], r.centerX(), r.centerY(), 12.1f * uu,
-                    if (selected) VioletGlass.ICON_DARK else if (hot) VioletGlass.ICE else VioletGlass.TEXT_DIM,
-                    if (selected) Fonts.medium else Fonts.regular, Paint.Align.CENTER, 0.07f)
-                continue
-            }
             if (selected) {
                 // luminous frosted white glass selection
                 fillPaint.shader = null
@@ -1588,51 +1159,35 @@ class IslandView(context: Context) : View(context) {
             pressed = dragKind == H_MASTER)
         // mute button
         val mHot = hoverHit?.kind == H_MUTE_MASTER || downHit?.kind == H_MUTE_MASTER
-        if (violet) {
-            val style = if (muted) VioletGlass.ORB_PINK else VioletGlass.ORB_BRIGHT
-            VioletGlass.orb(c, g.muteCx, g.muteCy, g.muteR, uu, style, false)
-            Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, g.muteCx, g.muteCy, 13f * uu, VioletGlass.orbInk(style), 1.7f * uu)
+        if (muted) {
+            fillPaint.shader = LinearGradient(g.muteCx - g.muteR, g.muteCy - g.muteR, g.muteCx + g.muteR, g.muteCy + g.muteR,
+                intArrayOf(Palette.ACCENT, Palette.BURGUNDY), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
+            fillPaint.alpha = 255
+            c.drawCircle(g.muteCx, g.muteCy, g.muteR, fillPaint)
+            fillPaint.shader = null
+            borderPaint.color = 0x88FFFFFF.toInt()
         } else {
-            if (muted) {
-                fillPaint.shader = LinearGradient(g.muteCx - g.muteR, g.muteCy - g.muteR, g.muteCx + g.muteR, g.muteCy + g.muteR,
-                    intArrayOf(Palette.ACCENT, Palette.BURGUNDY), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
-                fillPaint.alpha = 255
-                c.drawCircle(g.muteCx, g.muteCy, g.muteR, fillPaint)
-                fillPaint.shader = null
-                borderPaint.color = 0x88FFFFFF.toInt()
-            } else {
-                fillPaint.shader = null
-                fillPaint.alpha = 255
-                fillPaint.color = if (mHot) 0xFF3D2B34.toInt() else 0x33FFFFFF
-                c.drawCircle(g.muteCx, g.muteCy, g.muteR, fillPaint)
-                borderPaint.shader = null
-                borderPaint.color = if (mHot) 0x88FFFFFF.toInt() else 0x40FFFFFF
-            }
-            borderPaint.strokeWidth = 1.0f * uu
-            c.drawCircle(g.muteCx, g.muteCy, g.muteR, borderPaint)
-            Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, g.muteCx, g.muteCy, 15f * uu, Palette.TEXT, 1.8f * uu)
+            fillPaint.shader = null
+            fillPaint.alpha = 255
+            fillPaint.color = if (mHot) 0xFF3D2B34.toInt() else 0x33FFFFFF
+            c.drawCircle(g.muteCx, g.muteCy, g.muteR, fillPaint)
+            borderPaint.shader = null
+            borderPaint.color = if (mHot) 0x88FFFFFF.toInt() else 0x40FFFFFF
         }
+        borderPaint.strokeWidth = 1.0f * uu
+        c.drawCircle(g.muteCx, g.muteCy, g.muteR, borderPaint)
+        Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, g.muteCx, g.muteCy, 15f * uu, Palette.TEXT, 1.8f * uu)
 
         // mixer glass pill toggle
         val mxHot = hoverHit?.kind == H_MIXER_TOGGLE || downHit?.kind == H_MIXER_TOGGLE
+        glassFill(c, g.mixerBtn, g.mixerBtn.height() / 2f, uu, 1f, mixerTarget, mxHot)
         val mixTxt = "MIX"
         val chevCx = g.mixerBtn.right - 14f * uu
-        if (violet) {
-            VioletGlass.pill(c, g.mixerBtn, uu, mixerTarget, false)
-            val fg = if (mixerTarget) VioletGlass.ICON_DARK else VioletGlass.TEXT_DIM
-            Art.textC(c, mixTxt, g.mixerBtn.left + 15f * uu, g.mixerBtn.centerY(), 10.0f * uu, fg, Fonts.medium, spacing = 0.06f)
-            c.save()
-            c.rotate(180f * mixer.coerceIn(0f, 1f), chevCx, g.mixerBtn.centerY())
-            Icons.draw(c, Icons.CHEVRON, chevCx, g.mixerBtn.centerY(), 12f * uu, fg, 1.9f * uu)
-            c.restore()
-        } else {
-            glassFill(c, g.mixerBtn, g.mixerBtn.height() / 2f, uu, 1f, mixerTarget, mxHot)
-            Art.textC(c, mixTxt, g.mixerBtn.left + 14f * uu, g.mixerBtn.centerY(), 9.6f * uu, if (mixerTarget) Palette.ON_GRADIENT else Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.1f)
-            c.save()
-            c.rotate(180f * mixer.coerceIn(0f, 1f), chevCx, g.mixerBtn.centerY())
-            Icons.draw(c, Icons.CHEVRON, chevCx, g.mixerBtn.centerY(), 12f * uu, if (mixerTarget) Palette.ON_GRADIENT else Palette.TEXT_DIM, 1.9f * uu)
-            c.restore()
-        }
+        Art.textC(c, mixTxt, g.mixerBtn.left + 14f * uu, g.mixerBtn.centerY(), 9.6f * uu, if (mixerTarget) Palette.ON_GRADIENT else Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.1f)
+        c.save()
+        c.rotate(180f * mixer.coerceIn(0f, 1f), chevCx, g.mixerBtn.centerY())
+        Icons.draw(c, Icons.CHEVRON, chevCx, g.mixerBtn.centerY(), 12f * uu, if (mixerTarget) Palette.ON_GRADIENT else Palette.TEXT_DIM, 1.9f * uu)
+        c.restore()
 
         // brightness glass card
         val brightVal = if (dragKind == H_BRIGHT) dragVal else AppState.tabletBrightness
@@ -1647,10 +1202,6 @@ class IslandView(context: Context) : View(context) {
             val active = q.activeKind == 1
             val hot = hoverHit?.let { it.kind == H_QUICK && it.value == i.toString() } == true
             val pressed = downHit?.let { it.kind == H_QUICK && it.value == i.toString() } == true
-            if (violet) {
-                drawVioletQuickTile(c, r, uu, q, active, hot || pressed)
-                continue
-            }
             glassFill(c, r, 18f * uu, uu, 1f, active, hot || pressed)
             val iconCol = if (active) Palette.ON_GRADIENT else if (hot || pressed) Palette.TEXT else Palette.TEXT_DIM
             Icons.draw(c, q.icon, r.centerX(), r.top + 26f * uu, 21f * uu, iconCol, 1.85f * uu)
@@ -1661,67 +1212,24 @@ class IslandView(context: Context) : View(context) {
 
         // ---------------- expandable glass app mixer
         if (includeMixer) {
+            Art.hr(c, g.innerL, g.innerR, g.dividerY, 0x33FFFFFF, 1.0f * uu)
+            Art.textC(c, "APP AUDIO", g.innerL + 4f * uu, g.mixerHeaderCy, 10.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
             val apps = mixerApps()
             val info = if (apps.isEmpty()) "NO ACTIVE APPS" else if (apps.size > 4) "${apps.size} APPS  +${apps.size - 4} MORE" else "${apps.size} APPS"
-            if (violet) {
-                VioletGlass.divider(c, g.innerL, g.innerR, g.dividerY, uu)
-                Art.textC(c, "APP AUDIO", g.innerL + 4f * uu, g.mixerHeaderCy, 10.6f * uu, VioletGlass.TEXT_DIM, Fonts.medium, spacing = 0.07f)
-                Art.textC(c, info, g.innerR - 4f * uu, g.mixerHeaderCy, 9.0f * uu, VioletGlass.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
-                if (apps.isEmpty()) {
-                    val areaTop = g.gridTop
-                    val areaBottom = p.top + (BASE_H + MIXER_H - 16f) * uu
-                    VioletGlass.panel(c, RectF(g.innerL, areaTop, g.innerR, areaBottom), 22f * uu, uu, 1f, false, true)
-                    Art.textC(c, "NO ACTIVE AUDIO APPS", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f - 8f * uu, 12.5f * uu, VioletGlass.TEXT_DIM, Fonts.monoMedium, Paint.Align.CENTER, 0.12f)
-                    Art.textC(c, "PLAY AUDIO ON THE PC", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f + 12f * uu, 9.2f * uu, VioletGlass.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.1f)
-                } else {
-                    val now = SystemClock.uptimeMillis()
-                    for ((idx, app) in apps.take(4).withIndex()) {
-                        drawMixerCell(c, g, g.appCellRect(idx), app, uu, now)
-                    }
-                }
+            Art.textC(c, info, g.innerR - 4f * uu, g.mixerHeaderCy, 9.2f * uu, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.12f)
+            if (apps.isEmpty()) {
+                val areaTop = g.gridTop
+                val areaBottom = p.top + (BASE_H + MIXER_H - 16f) * uu
+                glassFill(c, RectF(g.innerL, areaTop, g.innerR, areaBottom), 20f * uu, uu, 1f, false, false)
+                Art.textC(c, "NO ACTIVE AUDIO APPS", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f - 8f * uu, 12.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.CENTER, 0.12f)
+                Art.textC(c, "PLAY AUDIO ON THE PC", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f + 12f * uu, 9.2f * uu, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.1f)
             } else {
-                Art.hr(c, g.innerL, g.innerR, g.dividerY, 0x33FFFFFF, 1.0f * uu)
-                Art.textC(c, "APP AUDIO", g.innerL + 4f * uu, g.mixerHeaderCy, 10.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
-                Art.textC(c, info, g.innerR - 4f * uu, g.mixerHeaderCy, 9.2f * uu, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.12f)
-                if (apps.isEmpty()) {
-                    val areaTop = g.gridTop
-                    val areaBottom = p.top + (BASE_H + MIXER_H - 16f) * uu
-                    glassFill(c, RectF(g.innerL, areaTop, g.innerR, areaBottom), 20f * uu, uu, 1f, false, false)
-                    Art.textC(c, "NO ACTIVE AUDIO APPS", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f - 8f * uu, 12.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.CENTER, 0.12f)
-                    Art.textC(c, "PLAY AUDIO ON THE PC", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f + 12f * uu, 9.2f * uu, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.1f)
-                } else {
-                    val now = SystemClock.uptimeMillis()
-                    for ((idx, app) in apps.take(4).withIndex()) {
-                        drawMixerCell(c, g, g.appCellRect(idx), app, uu, now)
-                    }
+                val now = SystemClock.uptimeMillis()
+                for ((idx, app) in apps.take(4).withIndex()) {
+                    drawMixerCell(c, g, g.appCellRect(idx), app, uu, now)
                 }
             }
         }
-    }
-
-    private fun drawVioletQuickTile(
-        c: Canvas, r: RectF, uu: Float, q: Quick, active: Boolean, hot: Boolean
-    ) {
-        VioletGlass.panel(c, r, 28f * uu, uu, 1f, hot, active)
-        val style = if (active) VioletGlass.ORB_PINK else VioletGlass.ORB_BRIGHT
-        val ocx = r.centerX()
-        val ocy = r.top + 28f * uu
-        VioletGlass.orb(c, ocx, ocy, 15.6f * uu, uu, style, hot)
-        val ink = VioletGlass.orbInk(style)
-        Icons.draw(c, q.icon, ocx, ocy, 19f * uu, ink, 1.8f * uu)
-        val labelCol = when {
-            active -> 0xFFFFFFFF.toInt()
-            hot -> 0xFFFFFFFF.toInt()
-            else -> VioletGlass.TEXT
-        }
-        Art.textC(c, q.label, r.centerX(), r.top + 58f * uu, 9.4f * uu, labelCol, Fonts.medium, Paint.Align.CENTER, 0.03f)
-        val sub = Art.fit(q.sub, 7.7f * uu, Fonts.mono, 0.06f, r.width() - 12f * uu)
-        val subCol = when {
-            active -> 0xFFFFE8FB.toInt()
-            hot -> VioletGlass.TEXT_DIM
-            else -> VioletGlass.TEXT_DIM
-        }
-        Art.textC(c, sub, r.centerX(), r.top + 70f * uu, 7.7f * uu, subCol, Fonts.mono, Paint.Align.CENTER, 0.06f)
     }
 
     /** Live header status/result; kept out of the content cache so 1 Hz telemetry never recaptures it. */
@@ -1730,15 +1238,12 @@ class IslandView(context: Context) : View(context) {
         val hy = g.headerCy
         val resultFresh = SystemClock.uptimeMillis() < resultUntil && resultText.isNotEmpty()
         val status = if (resultFresh) resultText.uppercase(Locale.US) else statusLine()
-        val statusCol = if (resultFresh) {
-            if (resultOk) (if (violet) VioletGlass.PINK else Palette.PINK) else Palette.ERROR
-        } else if (violet) VioletGlass.TEXT_DIM else Palette.TEXT_DIM
+        val statusCol = if (resultFresh) (if (resultOk) Palette.PINK else Palette.ERROR) else Palette.TEXT_DIM
         val maxStatusW = g.innerW - 190f * uu
         val shown = Art.fit(status, 9.8f * uu, Fonts.mono, 0.08f, maxStatusW)
         val sw = Art.measure(shown, 9.8f * uu, Fonts.mono, 0.08f)
         val live = AppState.controlConnected
-        val dotCol = if (live) (if (violet) VioletGlass.CYAN else Palette.PINK) else (if (violet) VioletGlass.TEXT_FAINT else Palette.TEXT_FAINT)
-        Art.dot(c, g.innerR - sw - 12f * uu, hy, 3.2f * uu, withAlpha(dotCol, alpha))
+        Art.dot(c, g.innerR - sw - 12f * uu, hy, 3.2f * uu, withAlpha(if (live) Palette.PINK else Palette.TEXT_FAINT, alpha))
         Art.textC(c, shown, g.innerR, hy, 9.8f * uu, withAlpha(statusCol, alpha), Fonts.mono, Paint.Align.RIGHT, 0.08f)
     }
 
@@ -1752,10 +1257,6 @@ class IslandView(context: Context) : View(context) {
                 val q = quickItems().getOrNull(idx) ?: return
                 val r = g.quickRect(idx)
                 val active = q.activeKind == 1
-                if (violet) {
-                    VioletGlass.hotTileOverlay(c, r, 28f * uu, uu, r.centerX(), r.top + 28f * uu, 18.7f * uu)
-                    return
-                }
                 drawHotHighlight(c, r, 18f * uu, uu)
                 Icons.draw(c, q.icon, r.centerX(), r.top + 26f * uu, 21f * uu,
                     if (active || down != null) Palette.ON_GRADIENT else Palette.TEXT, 1.85f * uu)
@@ -1773,33 +1274,14 @@ class IslandView(context: Context) : View(context) {
                 val segW = g.tabR.width() / 2f
                 val r = RectF(g.tabR.left + i * segW + 3f * uu, g.tabR.top + 3f * uu,
                     g.tabR.left + (i + 1) * segW - 3f * uu, g.tabR.bottom - 3f * uu)
-                if (violet) {
-                    VioletGlass.pill(c, r, uu, false, true)
-                    Art.textC(c, labels[i], r.centerX(), r.centerY(), 12.1f * uu, VioletGlass.ICE,
-                        Fonts.regular, Paint.Align.CENTER, 0.07f)
-                    return
-                }
                 drawHotHighlight(c, r, r.height() / 2f, uu)
                 Art.textC(c, labels[i], r.centerX(), r.centerY(), 12.2f * uu, Palette.TEXT,
                     Fonts.mono, Paint.Align.CENTER, 0.14f)
             }
-            H_MASTER -> if (dragKind == 0) {
-                if (violet) VioletGlass.hotOutline(c, g.masterCard, 28f * uu, uu)
-                else drawHotHighlight(c, g.masterCard, 22f * uu, uu)
-            }
-            H_BRIGHT -> if (dragKind == 0) {
-                if (violet) VioletGlass.hotOutline(c, g.brightCard, 28f * uu, uu)
-                else drawHotHighlight(c, g.brightCard, 22f * uu, uu)
-            }
+            H_MASTER -> if (dragKind == 0) drawHotHighlight(c, g.masterCard, 22f * uu, uu)
+            H_BRIGHT -> if (dragKind == 0) drawHotHighlight(c, g.brightCard, 22f * uu, uu)
             H_MUTE_MASTER -> {
                 val muted = AppState.masterMuted
-                if (violet) {
-                    val style = if (muted) VioletGlass.ORB_PINK else VioletGlass.ORB_BRIGHT
-                    VioletGlass.orb(c, g.muteCx, g.muteCy, g.muteR, uu, style, true)
-                    Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, g.muteCx, g.muteCy, 13f * uu,
-                        VioletGlass.orbInk(style), 1.7f * uu)
-                    return
-                }
                 fillPaint.shader = null
                 fillPaint.alpha = 255
                 fillPaint.color = if (muted) 0x40FFFFFF else 0xFF3D2B34.toInt()
@@ -1811,20 +1293,10 @@ class IslandView(context: Context) : View(context) {
                 Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, g.muteCx, g.muteCy, 15f * uu, Palette.TEXT, 1.8f * uu)
             }
             H_MIXER_TOGGLE -> {
-                val chevCx = g.mixerBtn.right - 14f * uu
-                if (violet) {
-                    VioletGlass.pill(c, g.mixerBtn, uu, mixerTarget, true)
-                    val fg = if (mixerTarget) VioletGlass.ICON_DARK else VioletGlass.ICE
-                    Art.textC(c, "MIX", g.mixerBtn.left + 15f * uu, g.mixerBtn.centerY(), 10.0f * uu, fg, Fonts.medium, spacing = 0.06f)
-                    c.save()
-                    c.rotate(180f * mixer.coerceIn(0f, 1f), chevCx, g.mixerBtn.centerY())
-                    Icons.draw(c, Icons.CHEVRON, chevCx, g.mixerBtn.centerY(), 12f * uu, fg, 1.9f * uu)
-                    c.restore()
-                    return
-                }
                 drawHotHighlight(c, g.mixerBtn, g.mixerBtn.height() / 2f, uu)
                 Art.textC(c, "MIX", g.mixerBtn.left + 14f * uu, g.mixerBtn.centerY(), 9.6f * uu,
                     if (mixerTarget) Palette.ON_GRADIENT else Palette.TEXT, Fonts.monoMedium, spacing = 0.1f)
+                val chevCx = g.mixerBtn.right - 14f * uu
                 c.save()
                 c.rotate(180f * mixer.coerceIn(0f, 1f), chevCx, g.mixerBtn.centerY())
                 Icons.draw(c, Icons.CHEVRON, chevCx, g.mixerBtn.centerY(), 12f * uu,
@@ -1834,10 +1306,7 @@ class IslandView(context: Context) : View(context) {
             H_APP -> if (mixer > 0.5f && dragKind == 0) {
                 val pid = h.value.toIntOrNull() ?: return
                 val idx = mixerApps().take(4).indexOfFirst { it.pid == pid }
-                if (idx >= 0) {
-                    if (violet) VioletGlass.hotOutline(c, g.appCellRect(idx), 24f * uu, uu)
-                    else drawHotHighlight(c, g.appCellRect(idx), 20f * uu, uu)
-                }
+                if (idx >= 0) drawHotHighlight(c, g.appCellRect(idx), 20f * uu, uu)
             }
             H_APP_MUTE -> if (mixer > 0.5f) {
                 val pid = h.value.toIntOrNull() ?: return
@@ -1849,13 +1318,6 @@ class IslandView(context: Context) : View(context) {
                 val mcx = cell.right - 24f * uu
                 val mcy = cell.top + 19f * uu
                 val mr = 12.5f * uu
-                if (violet) {
-                    val style = if (app.muted) VioletGlass.ORB_PINK else VioletGlass.ORB_BRIGHT
-                    VioletGlass.orb(c, mcx, mcy, mr, uu, style, true)
-                    Icons.draw(c, if (app.muted) Icons.MUTE else Icons.VOLUME, mcx, mcy, 12.5f * uu,
-                        VioletGlass.orbInk(style), 1.55f * uu)
-                    return
-                }
                 fillPaint.shader = null
                 fillPaint.alpha = 255
                 fillPaint.color = if (app.muted) 0x40FFFFFF else 0xFF3D2B34.toInt()
@@ -1886,10 +1348,6 @@ class IslandView(context: Context) : View(context) {
     }
 
     private fun drawMixerCell(c: Canvas, g: Geo, cell: RectF, app: MixerApp, uu: Float, now: Long) {
-        if (violet) {
-            drawVioletMixerCell(c, g, cell, app, uu, now)
-            return
-        }
         val hot = hoverHit?.let { it.kind == H_APP && it.value == app.pid.toString() } == true
         glassFill(c, cell, 20f * uu, uu, 1f, false, hot)
         drawAppIcon(c, cell.left + 25f * uu, cell.top + 20f * uu, 25f * uu, app, uu)
@@ -1926,54 +1384,6 @@ class IslandView(context: Context) : View(context) {
         Art.textC(c, "$vol%", cell.right - 42f * uu, cell.top + 19f * uu, 10.2f * uu, if (app.muted) Palette.TEXT_FAINT else Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.RIGHT, 0.03f)
         Art.slider(c, g.appTrack(cell), vol / 100f, uu, active = true, dim = app.muted,
             icon = 0, pressed = dragKind == H_APP && dragPid == app.pid)
-    }
-
-    private fun drawVioletMixerCell(c: Canvas, g: Geo, cell: RectF, app: MixerApp, uu: Float, now: Long) {
-        val hot = hoverHit?.let { it.kind == H_APP && it.value == app.pid.toString() } == true
-        VioletGlass.panel(c, cell, 24f * uu, uu, 1f, hot, false)
-        drawVioletAppIcon(c, cell.left + 26f * uu, cell.top + 20f * uu, 26f * uu, app, uu)
-        val nameMax = cell.width() - 48f * uu - 92f * uu
-        val name = Art.fit(app.name, 12f * uu, Fonts.medium, 0f, nameMax)
-        Art.textC(c, name, cell.left + 46f * uu, cell.top + 19f * uu, 12f * uu, VioletGlass.TEXT, Fonts.medium)
-        if (app.active) Art.dot(c, cell.left + 40f * uu, cell.top + 19f * uu, 2.4f * uu, VioletGlass.CYAN)
-        val vol = when {
-            dragKind == H_APP && dragPid == app.pid -> dragVal
-            appOverridePid == app.pid && now < appOverrideUntil -> appOverrideVal
-            else -> app.vol
-        }
-        val mcx = cell.right - 24f * uu
-        val mcy = cell.top + 19f * uu
-        val mr = 12.5f * uu
-        val mHot = hoverHit?.let { it.kind == H_APP_MUTE && it.value == app.pid.toString() } == true
-        val style = when {
-            app.muted -> VioletGlass.ORB_PINK
-            else -> VioletGlass.ORB_BRIGHT
-        }
-        VioletGlass.orb(c, mcx, mcy, mr, uu, style, false)
-        Icons.draw(c, if (app.muted) Icons.MUTE else Icons.VOLUME, mcx, mcy, 12.5f * uu, VioletGlass.orbInk(style), 1.55f * uu)
-        Art.textC(c, "$vol%", cell.right - 42f * uu, cell.top + 19f * uu, 10.2f * uu,
-            if (app.muted) VioletGlass.TEXT_FAINT else VioletGlass.TEXT_DIM, Fonts.monoMedium, Paint.Align.RIGHT, 0.03f)
-        VioletGlass.slider(c, g.appTrack(cell), vol / 100f, uu, dim = app.muted, icon = 0,
-            pressed = dragKind == H_APP && dragPid == app.pid)
-    }
-
-    private fun drawVioletAppIcon(c: Canvas, cx: Float, cy: Float, size: Float, app: MixerApp, uu: Float) {
-        val r = size / 2f
-        VioletGlass.orb(c, cx, cy, r, uu, VioletGlass.ORB_DARK, false)
-        val bmp = AppIcons.bitmapFor(app.icon)
-        if (bmp != null) {
-            val hr = r * 0.74f
-            val dst = RectF(cx - hr, cy - hr, cx + hr, cy + hr)
-            c.save()
-            glassClip.reset()
-            glassClip.addCircle(cx, cy, hr, Path.Direction.CW)
-            c.clipPath(glassClip)
-            c.drawBitmap(bmp, null, dst, iconPaint)
-            c.restore()
-        } else {
-            val ch = (app.name.firstOrNull() ?: '?').uppercaseChar().toString()
-            Art.textC(c, ch, cx, cy, 11f * uu, VioletGlass.TEXT, Fonts.semi, Paint.Align.CENTER)
-        }
     }
 
     private fun drawAppIcon(c: Canvas, cx: Float, cy: Float, size: Float, app: MixerApp, uu: Float) {
