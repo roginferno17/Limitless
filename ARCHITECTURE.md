@@ -198,25 +198,38 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   cursor) via `ClipCursor(monitorRect)`, re-asserted every 4 ms by the cursor-sender watchdog (clamps `SetCursorPos`,
   restores the clip if Windows/another app releases or narrows it, and remembers the last in-lock cursor position so a
   synthetic-touch promotion or other programmatic jump is restored to where the cursor was rather than dragged to an
-  edge). In-flight tablet touch injection is released whenever the lock target changes or releases. Global hotkeys: `Ctrl+Alt+L` (default toggle/unlock,
-  configurable as `HKCU\Software\Limitless\displayLockKey`, e.g. `Ctrl+Alt+Shift+F9`) locks the display under the cursor
-  when unlocked and unlocks when locked; `Ctrl+[` toggles the Laptop/primary display lock (locks it, switches from
-  another display, or releases when already locked to Laptop); `Ctrl+]` toggles the Tablet/VDD display lock the same
-  way; holding `[` and `]` together toggles lock on whichever display currently contains the cursor (second press
-  releases; 4 ms `GetAsyncKeyState` polling in the cursor-sender thread, no keyboard hook; modifiers excluded so
-  Ctrl+[/Ctrl+] don't also trigger it). Lock state updates, cursor moves
-  and the watchdog are serialized so target switches cannot be overwritten by the old rect. Host UI has a DISPLAY LOCK
-  row (`LAPTOP`/`TABLET` buttons, disabled while locked; hint lists the hotkeys); tablet Deck / Island `LOCK`
-  uses the `display_lock` RPC to lock to the tablet (refuses while already locked and reports the unlock hotkey).
-  Telemetry carries `displayLock.{active,target}` so the Deck/Island reflect the real lock state. Lock persists across
-  stream stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host exit, or if the locked display
+  edge). In-flight tablet touch injection is released whenever the lock target changes or releases. Display lock
+  global hotkeys: Display Lock toggle/unlock (default `Ctrl+Alt+L`, `displayLockKey`) locks the display under the
+  cursor when unlocked and unlocks when locked; Lock Laptop (default `Ctrl+[`, `lockLaptopKey`) toggles the
+  Laptop/primary lock; Lock Tablet (default `Ctrl+]`, `lockTabletKey`) toggles the Tablet/VDD lock; Lock Display
+  Under Cursor defaults to the `[ + ]` bracket chord (both bracket keys held, 4 ms `GetAsyncKeyState` polling in the
+  cursor-sender thread, no keyboard hook, modifiers excluded) and can be changed to any registered combo (`lockCursorKey`,
+  which disables the chord polling and uses `kDisplayLockChordHotkeyId`). All five shortcuts are editable in the host
+  Settings screen (see "Host Settings / keybind editor" below). Lock state updates, cursor moves and the watchdog are
+  serialized so target switches cannot be overwritten by the old rect. Host UI has a DISPLAY LOCK row
+  (`LAPTOP`/`TABLET` buttons, disabled while locked; hint lists the current labels); tablet Deck / Island `LOCK` uses
+  the `display_lock` RPC to lock to the tablet (refuses while already locked and reports the unlock hotkey). Telemetry
+  carries `displayLock.{active,target}` so the Deck/Island reflect the real lock state. Lock persists across stream
+  stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host exit, or if the locked display
   disappears (`WM_DISPLAYCHANGE`).
+- **Host Settings / keybind editor (Session 45)**: the Direct2D host console has a `SETTINGS` pill beside the primary
+  CTA; it opens a `HOST CONSOLE / SETTINGS` screen (`KEYBINDS`) listing all five global shortcuts (Display Lock Toggle,
+  Window Teleport, Lock Laptop Display, Lock Tablet Display, Lock Display Under Cursor). Clicking a row enters
+  recording mode (`PRESS KEYS...`, accent row border); the next non-modifier key plus held Ctrl/Alt/Shift/Win is
+  normalized (`formatHotkeySpec`) and validated (`parseHotkeySpec`; F1-F24 may be used alone, otherwise a modifier is
+  required; bracket/punctuation keys supported; duplicates rejected). Esc or focus loss cancels. `RESET DEFAULTS`
+  reloads defaults into the editor; `SAVE & APPLY` validates all five, unregisters current registrations, registers
+  all new ones atomically (`applyKeybindSpecs`; rolls back previous hotkeys and shows an error if a shortcut is busy),
+  updates runtime labels/ok flags (`g_kbLabel`, `g_kbOk`, `g_kbChordMode`) and persists normalized strings to
+  `HKCU\Software\Limitless` (`displayLockKey`, `teleportHotkey`, `lockLaptopKey`, `lockTabletKey`, `lockCursorKey`).
+  Startup (`registerStartupKeybinds`) loads these values, falls back per binding to defaults if invalid/busy, and logs
+  each registration. `BACK` returns to the console; telemetry `teleportKey`, display-lock hints/messages and the
+  footer hotkey notice read the dynamic labels. No keyboard hook or new privilege is involved.
 - **Window Teleport**: moves the currently focused app/game window between Laptop/primary and Tablet/VDD displays via
   `GetWindowPlacement`/`SetWindowPlacement` (preserving maximized vs normal state, relative center/proportion and
   foreground; fallback `ShowWindow`/`SetWindowPos`/`SW_MAXIMIZE` for frames that ignore cross-monitor placement). The
   tablet triggers it with Deck hero `WINDOW TELEPORT`, Island `TELEPORT`, or the configurable host global hotkey
-  `HKCU\Software\Limitless\teleportHotkey` (default `Ctrl+Alt+T`, fallbacks `Ctrl+Alt+Shift+T`, `Ctrl+Alt+F9`,
-  `Ctrl+Alt+F11`; `WM_HOTKEY` path runs on a worker thread). The focused app window, cursor, Display Lock and other
+  `HKCU\Software\Limitless\teleportHotkey` (default `Ctrl+Alt+T`; editable in host Settings; `WM_HOTKEY` path runs on a worker thread). The focused app window, cursor, Display Lock and other
   windows are untouched; the teleported window stays foreground.
 - **Immersive Mode**: host `immersive {}` toggles hiding/restoring the `Shell_SecondaryTrayWnd` secondary taskbar that
   sits on the Tablet/VDD monitor (primary taskbar, windows and cursor untouched). The hidden taskbar handles + original

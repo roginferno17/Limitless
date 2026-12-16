@@ -496,3 +496,10 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Island**: compact 860x312 design px glass panel (mixer 860x486) over desktop and white page; 2 tabs DISPLAY/DECK; mixer toggle & master drag via PC mouse -> set_volume 46/63/79; DISPLAY tab switch resumed stream first frame +413 ms; DECK tab switch back; restored master 0% muted.
 - **Deck**: header/tabs gone; TASKS rail button; MEDIA panel idle + playing + paused + seek screenshots verified.
 - **Stream**: sentFps ~96-114 / devFps ~96-113 / drops=0 / e2e ~43-58 ms.
+
+### Session 45 host Settings / keybind editor verification (2026-12-16)
+- **Package**: `dist\\Limitless.exe` `15,249,408` bytes (14.54 MB); host `/W4` clean; startup keybind log lists 5 defaults; streaming ~98 fps / 0 drops.
+- **UI**: Settings pill -> KEYBINDS screen with 5 editable rows + Reset Defaults / Save & Apply / Back; recording state and captured state screenshots verified.
+- **Capture/apply/hotkey**: Window Teleport -> Ctrl+Alt+Y captured -> Save & Apply persisted `teleportHotkey=Ctrl+Alt+Y` -> actual keyboard combo triggered new hotkey (`window teleport hotkey: failed focused window is the Limitless console`).
+- **Reset**: Reset Defaults + Save restored `displayLockKey=Ctrl+Alt+L`, `teleportHotkey=Ctrl+Alt+T`, `lockLaptopKey=Ctrl+[`, `lockTabletKey=Ctrl+]`, `lockCursorKey=[ + ]`.
+- **Cancel/Back**: Esc during recording -> `RECORDING CANCELLED` with draft unchanged; Back returns main console; footer hint updated to Ctrl+Alt+T.

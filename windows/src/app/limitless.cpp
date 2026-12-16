@@ -495,27 +495,67 @@ static std::mutex g_dlMu;
 static DisplayLockState g_dl;
 static void releaseInjectedTouch();
 
-static constexpr int kDisplayLockHotkeyId = 0x4C44;          // Ctrl+Alt+L (configurable): toggle / unlock
-static constexpr int kDisplayLockLaptopHotkeyId = 0x4C45;    // Ctrl+[: lock Laptop / primary
-static constexpr int kDisplayLockTabletHotkeyId = 0x4C46;    // Ctrl+]: lock Tablet / VDD
-static constexpr int kTeleportHotkeyId = 0x4C47;             // Ctrl+Alt+T (configurable): window teleport
+static constexpr int kDisplayLockHotkeyId = 0x4C44;          // configurable: display lock toggle / unlock
+static constexpr int kDisplayLockLaptopHotkeyId = 0x4C45;    // configurable: lock Laptop / primary
+static constexpr int kDisplayLockTabletHotkeyId = 0x4C46;    // configurable: lock Tablet / VDD
+static constexpr int kTeleportHotkeyId = 0x4C47;             // configurable: window teleport
+static constexpr int kDisplayLockChordHotkeyId = 0x4C48;     // custom hotkey when Lock-under-cursor is not the [ + ] chord
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
 #endif
-static std::atomic<bool> g_dlHotkeyOk{false};
-static std::atomic<bool> g_dlLaptopHotkeyOk{false};
-static std::atomic<bool> g_dlTabletHotkeyOk{false};
-static std::string g_dlHotkeyLabel = "Ctrl+Alt+L";
-static UINT g_dlHotkeyMods = MOD_CONTROL | MOD_ALT;
-static UINT g_dlHotkeyVk = 'L';
-static std::atomic<bool> g_tpHotkeyOk{false};
-static std::string g_tpHotkeyLabel = "Ctrl+Alt+T";
+
+// All configurable global keybinds (editable in host Settings, persisted under HKCU\Software\Limitless).
+static constexpr int KB_DISPLAY_LOCK = 0;
+static constexpr int KB_WINDOW_TELEPORT = 1;
+static constexpr int KB_LOCK_LAPTOP = 2;
+static constexpr int KB_LOCK_TABLET = 3;
+static constexpr int KB_LOCK_CURSOR = 4;
+static constexpr int KB_COUNT = 5;
+struct KeybindDef {
+    int id;
+    const char* regName;
+    const char* title;
+    const char* desc;
+    const char* def;
+};
+static const KeybindDef kKeybindDefs[KB_COUNT] = {
+    {kDisplayLockHotkeyId, "displayLockKey", "DISPLAY LOCK TOGGLE", "Toggle display lock on the display under the cursor (also unlocks)", "Ctrl+Alt+L"},
+    {kTeleportHotkeyId, "teleportHotkey", "WINDOW TELEPORT", "Move the focused window to the other display", "Ctrl+Alt+T"},
+    {kDisplayLockLaptopHotkeyId, "lockLaptopKey", "LOCK LAPTOP DISPLAY", "Clip the cursor to the Laptop / primary display", "Ctrl+["},
+    {kDisplayLockTabletHotkeyId, "lockTabletKey", "LOCK TABLET DISPLAY", "Clip the cursor to the Tablet / VDD display", "Ctrl+]"},
+    {kDisplayLockChordHotkeyId, "lockCursorKey", "LOCK DISPLAY UNDER CURSOR", "Default [ + ] bracket chord; click to record any other shortcut", "[ + ]"},
+};
+static std::mutex g_kbMu;
+static std::string g_kbLabel[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+Alt+T", "Ctrl+[", "Ctrl+]", "[ + ]"};
+static std::string g_kbSpec[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+Alt+T", "Ctrl+[", "Ctrl+]", "[ + ]"};
+static std::atomic<bool> g_kbOk[KB_COUNT]{};
+static std::atomic<bool> g_kbChordMode{true};
 
 static std::string trimAscii(std::string s) {
     size_t a = 0, b = s.size();
     while (a < b && std::isspace((unsigned char)s[a])) a++;
     while (b > a && std::isspace((unsigned char)s[b - 1])) b--;
     return s.substr(a, b - a);
+}
+
+static bool isChordSpec(const std::string& s) {
+    return s == "[ + ]";
+}
+
+static bool isFunctionKeyVk(UINT vk) {
+    return vk >= VK_F1 && vk <= VK_F24;
+}
+
+static bool isModifierVk(UINT vk) {
+    switch (vk) {
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        case VK_MENU: case VK_LMENU: case VK_RMENU:
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+        case VK_LWIN: case VK_RWIN:
+            return true;
+        default:
+            return false;
+    }
 }
 
 static bool parseHotkeySpec(const std::string& in, UINT& mods, UINT& vk, std::string& norm) {
@@ -573,6 +613,16 @@ static bool parseHotkeySpec(const std::string& in, UINT& mods, UINT& vk, std::st
         else if (key == "DOWN" || key == "ARROWDOWN") { kvk = VK_DOWN; pretty = "DOWN"; }
         else if (key == "LEFT" || key == "ARROWLEFT") { kvk = VK_LEFT; pretty = "LEFT"; }
         else if (key == "RIGHT" || key == "ARROWRIGHT") { kvk = VK_RIGHT; pretty = "RIGHT"; }
+        else if (key == "[") kvk = VK_OEM_4;
+        else if (key == "]") kvk = VK_OEM_6;
+        else if (key == ";") kvk = VK_OEM_1;
+        else if (key == "'") kvk = VK_OEM_7;
+        else if (key == ",") kvk = VK_OEM_COMMA;
+        else if (key == ".") kvk = VK_OEM_PERIOD;
+        else if (key == "/") kvk = VK_OEM_2;
+        else if (key == "\\") kvk = VK_OEM_5;
+        else if (key == "-") kvk = VK_OEM_MINUS;
+        else if (key == "=") kvk = VK_OEM_PLUS;
     }
     if (!kvk) return false;
     // Refuse unmodified typing keys globally; function keys alone are acceptable.
@@ -587,93 +637,221 @@ static bool parseHotkeySpec(const std::string& in, UINT& mods, UINT& vk, std::st
     return true;
 }
 
-static void registerDisplayLockHotkey(HWND hwnd) {
-    std::string configured = "Ctrl+Alt+L";
-    char buf[80] = {};
-    DWORD sz = sizeof(buf), type = 0;
-    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Limitless", "displayLockKey", RRF_RT_REG_SZ, &type, buf, &sz) == ERROR_SUCCESS) {
-        buf[sizeof(buf) - 1] = 0;
-        std::string v = trimAscii(buf);
-        if (!v.empty()) configured = v;
-    }
-    std::vector<std::string> candidates;
-    candidates.push_back(configured);
-    if (_stricmp(configured.c_str(), "Ctrl+Alt+L") != 0) candidates.push_back("Ctrl+Alt+L");
-    candidates.push_back("Ctrl+Alt+Shift+L");
-    candidates.push_back("Ctrl+Alt+F10");
-    bool ok = false;
-    for (auto& c : candidates) {
-        UINT mods = 0, vk = 0;
-        std::string norm;
-        if (!parseHotkeySpec(c, mods, vk, norm)) {
-            llog("display lock: invalid hotkey spec '" + c + "'");
-            continue;
-        }
-        if (RegisterHotKey(hwnd, kDisplayLockHotkeyId, mods | MOD_NOREPEAT, vk)) {
-            g_dlHotkeyMods = mods;
-            g_dlHotkeyVk = vk;
-            g_dlHotkeyLabel = norm;
-            g_dlHotkeyOk.store(true);
-            ok = true;
-            llog("display lock hotkey registered: " + norm + (c == configured ? " (configured)" : " (fallback)"));
-            break;
-        }
-        llog("display lock: hotkey busy/unavailable: " + norm);
-    }
-    if (!ok) llog("display lock: ERROR no unlock hotkey could be registered");
-    // Dedicated target hotkeys: Ctrl+[ -> Laptop, Ctrl+] -> Tablet. The [ + ] chord (current display)
-    // is detected in the 4 ms cursor thread with GetAsyncKeyState (no keyboard hook).
-    struct TargetHotkey { int id; UINT mods; UINT vk; const char* label; std::atomic<bool>* okFlag; };
-    const TargetHotkey targets[] = {
-        {kDisplayLockLaptopHotkeyId, MOD_CONTROL, VK_OEM_4, "Ctrl+[ -> Laptop", &g_dlLaptopHotkeyOk},
-        {kDisplayLockTabletHotkeyId, MOD_CONTROL, VK_OEM_6, "Ctrl+] -> Tablet", &g_dlTabletHotkeyOk},
-    };
-    for (const auto& th : targets) {
-        if (RegisterHotKey(hwnd, th.id, th.mods | MOD_NOREPEAT, th.vk)) {
-            th.okFlag->store(true);
-            llog(std::string("display lock hotkey registered: ") + th.label);
-        } else {
-            th.okFlag->store(false);
-            llog(std::string("display lock: hotkey busy/unavailable: ") + th.label);
-        }
+static std::string prettyKeyName(UINT vk) {
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::string(1, (char)vk);
+    if (vk >= VK_F1 && vk <= VK_F24) return "F" + std::to_string(vk - VK_F1 + 1);
+    switch (vk) {
+        case VK_SPACE: return "SPACE";
+        case VK_TAB: return "TAB";
+        case VK_RETURN: return "ENTER";
+        case VK_ESCAPE: return "ESC";
+        case VK_BACK: return "BACKSPACE";
+        case VK_INSERT: return "INSERT";
+        case VK_DELETE: return "DELETE";
+        case VK_HOME: return "HOME";
+        case VK_END: return "END";
+        case VK_PRIOR: return "PAGEUP";
+        case VK_NEXT: return "PAGEDOWN";
+        case VK_UP: return "UP";
+        case VK_DOWN: return "DOWN";
+        case VK_LEFT: return "LEFT";
+        case VK_RIGHT: return "RIGHT";
+        case VK_OEM_4: return "[";
+        case VK_OEM_6: return "]";
+        case VK_OEM_1: return ";";
+        case VK_OEM_7: return "'";
+        case VK_OEM_COMMA: return ",";
+        case VK_OEM_PERIOD: return ".";
+        case VK_OEM_2: return "/";
+        case VK_OEM_5: return "\\";
+        case VK_OEM_MINUS: return "-";
+        case VK_OEM_PLUS: return "=";
+        default: return "";
     }
 }
 
-// Window teleport global hotkey (configurable via HKCU\Software\Limitless\teleportHotkey;
-// default Ctrl+Alt+T). Moves the focused window to the other display; see teleportFocusedWindow.
-static void registerTeleportHotkey(HWND hwnd) {
-    std::string configured = "Ctrl+Alt+T";
-    char buf[80] = {};
+static bool formatHotkeySpec(UINT mods, UINT vk, std::string& out) {
+    std::string pretty = prettyKeyName(vk);
+    if (pretty.empty()) return false;
+    if (mods == 0 && !isFunctionKeyVk(vk)) return false;
+    out.clear();
+    if (mods & MOD_CONTROL) out += "Ctrl+";
+    if (mods & MOD_ALT) out += "Alt+";
+    if (mods & MOD_SHIFT) out += "Shift+";
+    if (mods & MOD_WIN) out += "Win+";
+    out += pretty;
+    return true;
+}
+
+static std::string keybindLabel(int i) {
+    std::lock_guard<std::mutex> lk(g_kbMu);
+    return (i >= 0 && i < KB_COUNT) ? g_kbLabel[i] : std::string();
+}
+
+static std::string keybindSavedSpec(int i) {
+    std::lock_guard<std::mutex> lk(g_kbMu);
+    return (i >= 0 && i < KB_COUNT) ? g_kbSpec[i] : std::string();
+}
+
+static std::string loadKeybindRegistry(const char* valueName) {
+    char buf[96] = {};
     DWORD sz = sizeof(buf), type = 0;
-    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Limitless", "teleportHotkey", RRF_RT_REG_SZ, &type, buf, &sz) == ERROR_SUCCESS) {
+    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Limitless", valueName, RRF_RT_REG_SZ, &type, buf, &sz) == ERROR_SUCCESS) {
         buf[sizeof(buf) - 1] = 0;
-        std::string v = trimAscii(buf);
-        if (!v.empty()) configured = v;
+        return trimAscii(buf);
     }
-    std::vector<std::string> candidates;
-    candidates.push_back(configured);
-    if (_stricmp(configured.c_str(), "Ctrl+Alt+T") != 0) candidates.push_back("Ctrl+Alt+T");
-    candidates.push_back("Ctrl+Alt+Shift+T");
-    candidates.push_back("Ctrl+Alt+F9");
-    candidates.push_back("Ctrl+Alt+F11");
-    bool ok = false;
-    for (auto& c : candidates) {
-        UINT mods = 0, vk = 0;
-        std::string norm;
-        if (!parseHotkeySpec(c, mods, vk, norm)) {
-            llog("window teleport: invalid hotkey spec '" + c + "'");
+    return "";
+}
+
+static void saveKeybindRegistry(const char* valueName, const std::string& spec) {
+    RegSetKeyValueA(HKEY_CURRENT_USER, "Software\\Limitless", valueName, REG_SZ, spec.c_str(), (DWORD)(spec.size() + 1));
+}
+
+static void unregisterKeybindIds(HWND hwnd) {
+    if (!hwnd) return;
+    for (int i = 0; i < KB_COUNT; i++) UnregisterHotKey(hwnd, kKeybindDefs[i].id);
+}
+
+static bool validateKeybindSpecs(const std::string specs[KB_COUNT], UINT modsOut[KB_COUNT], UINT vkOut[KB_COUNT],
+                                 std::string normsOut[KB_COUNT], std::string& err) {
+    for (int i = 0; i < KB_COUNT; i++) {
+        if (specs[i].empty()) { err = "Empty shortcut for " + std::string(kKeybindDefs[i].title); return false; }
+        if (isChordSpec(specs[i])) {
+            if (i != KB_LOCK_CURSOR) { err = "Invalid shortcut: [ + ] chord is only for Lock display under cursor"; return false; }
+            modsOut[i] = 0; vkOut[i] = 0; normsOut[i] = "[ + ]";
             continue;
         }
-        if (RegisterHotKey(hwnd, kTeleportHotkeyId, mods | MOD_NOREPEAT, vk)) {
-            g_tpHotkeyLabel = norm;
-            g_tpHotkeyOk.store(true);
-            ok = true;
-            llog("window teleport hotkey registered: " + norm + (c == configured ? " (configured)" : " (fallback)"));
+        if (!parseHotkeySpec(specs[i], modsOut[i], vkOut[i], normsOut[i])) {
+            err = "Invalid shortcut: " + specs[i];
+            return false;
+        }
+        for (int j = 0; j < i; j++) {
+            if (isChordSpec(specs[j])) continue;
+            if (modsOut[j] == modsOut[i] && vkOut[j] == vkOut[i]) {
+                err = "Duplicate shortcut: " + normsOut[i];
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Registers startup keybinds from registry (falling back per-binding to its default, best effort).
+static void registerStartupKeybinds(HWND hwnd) {
+    std::string specs[KB_COUNT];
+    for (int i = 0; i < KB_COUNT; i++) {
+        std::string v = loadKeybindRegistry(kKeybindDefs[i].regName);
+        if (v.empty()) v = kKeybindDefs[i].def;
+        if (isChordSpec(v) && i != KB_LOCK_CURSOR) v = kKeybindDefs[i].def;
+        UINT m = 0, k = 0; std::string n;
+        if (!isChordSpec(v) && !parseHotkeySpec(v, m, k, n)) v = kKeybindDefs[i].def;
+        specs[i] = v;
+    }
+    unregisterKeybindIds(hwnd);
+    std::string labels[KB_COUNT];
+    bool ok[KB_COUNT] = {};
+    bool chordMode = false;
+    for (int i = 0; i < KB_COUNT; i++) {
+        if (isChordSpec(specs[i])) {
+            specs[i] = "[ + ]";
+            labels[i] = "[ + ]";
+            ok[i] = true;
+            if (i == KB_LOCK_CURSOR) chordMode = true;
+            llog(std::string("keybinds: ") + kKeybindDefs[i].title + " = [ + ] chord");
+            continue;
+        }
+        UINT mods = 0, vk = 0; std::string norm;
+        parseHotkeySpec(specs[i], mods, vk, norm);
+        if (RegisterHotKey(hwnd, kKeybindDefs[i].id, mods | MOD_NOREPEAT, vk)) {
+            specs[i] = norm;
+            labels[i] = norm;
+            ok[i] = true;
+            llog(std::string("keybinds: ") + kKeybindDefs[i].title + " = " + norm + " registered");
+            continue;
+        }
+        llog(std::string("keybinds: ") + norm + " busy/unavailable for " + kKeybindDefs[i].title);
+        if (i == KB_LOCK_CURSOR) {
+            specs[i] = "[ + ]";
+            labels[i] = "[ + ]";
+            ok[i] = true;
+            chordMode = true;
+            llog("keybinds: fallback Lock display under cursor = [ + ] chord");
+            continue;
+        }
+        std::string def = kKeybindDefs[i].def;
+        UINT dm = 0, dv = 0; std::string dn;
+        if (parseHotkeySpec(def, dm, dv, dn) && RegisterHotKey(hwnd, kKeybindDefs[i].id, dm | MOD_NOREPEAT, dv)) {
+            specs[i] = dn;
+            labels[i] = dn;
+            ok[i] = true;
+            llog("keybinds: fallback " + dn + " registered");
+        } else {
+            labels[i] = norm + " UNAVAILABLE";
+            ok[i] = false;
+            llog("keybinds: ERROR no hotkey could be registered for " + std::string(kKeybindDefs[i].title));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_kbMu);
+        for (int i = 0; i < KB_COUNT; i++) {
+            g_kbSpec[i] = specs[i];
+            g_kbLabel[i] = labels[i];
+        }
+    }
+    for (int i = 0; i < KB_COUNT; i++) g_kbOk[i].store(ok[i]);
+    g_kbChordMode.store(chordMode);
+}
+
+// Validates, atomically re-registers all hotkeys and (optionally) persists them to the registry.
+// Rolls the previous registrations back if any new shortcut is busy/unavailable.
+static bool applyKeybindSpecs(HWND hwnd, const std::string newSpecs[KB_COUNT], bool persist, std::string& err) {
+    UINT mods[KB_COUNT] = {}, vk[KB_COUNT] = {};
+    std::string norms[KB_COUNT];
+    if (!validateKeybindSpecs(newSpecs, mods, vk, norms, err)) return false;
+    std::string oldSpecs[KB_COUNT];
+    {
+        std::lock_guard<std::mutex> lk(g_kbMu);
+        for (int i = 0; i < KB_COUNT; i++) oldSpecs[i] = g_kbSpec[i];
+    }
+    unregisterKeybindIds(hwnd);
+    bool success = true;
+    for (int i = 0; i < KB_COUNT; i++) {
+        if (isChordSpec(newSpecs[i])) continue;
+        if (!RegisterHotKey(hwnd, kKeybindDefs[i].id, mods[i] | MOD_NOREPEAT, vk[i])) {
+            err = "Shortcut already in use: " + norms[i];
+            success = false;
             break;
         }
-        llog("window teleport: hotkey busy/unavailable: " + norm);
     }
-    if (!ok) llog("window teleport: ERROR no hotkey could be registered");
+    if (!success) {
+        unregisterKeybindIds(hwnd);
+        UINT om[KB_COUNT] = {}, ovk[KB_COUNT] = {};
+        std::string on[KB_COUNT];
+        std::string derr;
+        if (validateKeybindSpecs(oldSpecs, om, ovk, on, derr)) {
+            for (int i = 0; i < KB_COUNT; i++) {
+                if (!isChordSpec(oldSpecs[i])) RegisterHotKey(hwnd, kKeybindDefs[i].id, om[i] | MOD_NOREPEAT, ovk[i]);
+            }
+        }
+        return false;
+    }
+    bool chordMode = isChordSpec(newSpecs[KB_LOCK_CURSOR]);
+    std::string savedSpecs[KB_COUNT];
+    {
+        std::lock_guard<std::mutex> lk(g_kbMu);
+        for (int i = 0; i < KB_COUNT; i++) {
+            g_kbSpec[i] = isChordSpec(newSpecs[i]) ? "[ + ]" : norms[i];
+            g_kbLabel[i] = g_kbSpec[i];
+            savedSpecs[i] = g_kbSpec[i];
+        }
+    }
+    for (int i = 0; i < KB_COUNT; i++) g_kbOk[i].store(true);
+    g_kbChordMode.store(chordMode);
+    if (persist) {
+        for (int i = 0; i < KB_COUNT; i++) saveKeybindRegistry(kKeybindDefs[i].regName, savedSpecs[i]);
+        llog("keybinds: saved and applied");
+    }
+    return true;
 }
 
 static std::string wideToUtf8Small(const wchar_t* ws) {
@@ -992,7 +1170,7 @@ static void displayLockEnforce() {
 }
 
 static bool applyDisplayLock(const DisplayTarget& t, bool moveInto, const char* why, std::string& err) {
-    if (!g_dlHotkeyOk.load()) {
+    if (!g_kbOk[KB_DISPLAY_LOCK].load()) {
         err = "display lock unavailable: no unlock hotkey registered";
         return false;
     }
@@ -1035,7 +1213,7 @@ static bool applyDisplayLock(const DisplayTarget& t, bool moveInto, const char* 
     }
     llog(std::string("display lock: locked to ") + t.label + " (" + t.device + ") rect=" +
          std::to_string(r.left) + "," + std::to_string(r.top) + "-" + std::to_string(r.right) + "," + std::to_string(r.bottom) +
-         " by " + why + " hotkey=" + g_dlHotkeyLabel);
+         " by " + why + " hotkey=" + keybindLabel(KB_DISPLAY_LOCK));
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
     return true;
 }
@@ -1093,32 +1271,32 @@ static void handleDisplayLockHotkey() {
 // locked to Laptop).
 static void handleDisplayLockLaptopHotkey() {
     if (displayLockActive() && displayLockKind() == 1) {
-        releaseDisplayLock("hotkey Ctrl+[");
+        releaseDisplayLock("hotkey laptop-lock");
         return;
     }
     DisplayTarget t;
     if (!resolveLaptopDisplay(t)) {
-        llog("display lock: Ctrl+[ found no laptop display");
+        llog("display lock: laptop-lock hotkey found no laptop display");
         return;
     }
     std::string err;
-    if (!applyDisplayLock(t, true, "hotkey Ctrl+[", err)) llog("display lock: " + err);
+    if (!applyDisplayLock(t, true, "hotkey laptop-lock", err)) llog("display lock: " + err);
 }
 
 // Ctrl+]: toggle Tablet / VDD display lock (lock it, switch from another display, or unlock if already
 // locked to Tablet).
 static void handleDisplayLockTabletHotkey() {
     if (displayLockActive() && displayLockKind() == 2) {
-        releaseDisplayLock("hotkey Ctrl+]");
+        releaseDisplayLock("hotkey tablet-lock");
         return;
     }
     DisplayTarget t;
     if (!resolveTabletDisplay(t)) {
-        llog("display lock: Ctrl+] found no tablet display");
+        llog("display lock: tablet-lock hotkey found no tablet display");
         return;
     }
     std::string err;
-    if (!applyDisplayLock(t, true, "hotkey Ctrl+]", err)) llog("display lock: " + err);
+    if (!applyDisplayLock(t, true, "hotkey tablet-lock", err)) llog("display lock: " + err);
 }
 
 // [ + ] chord: toggle lock on whichever display currently contains the cursor (second press releases).
@@ -1148,7 +1326,7 @@ static bool lockTabletFromDeck(std::string& msg) {
         label = g_dl.label;
     }
     if (active) {
-        msg = "display locked to " + label + " (" + g_dlHotkeyLabel + " to unlock)";
+        msg = "display locked to " + label + " (" + keybindLabel(KB_DISPLAY_LOCK) + " to unlock)";
         return false;
     }
     DisplayTarget t;
@@ -1161,7 +1339,7 @@ static bool lockTabletFromDeck(std::string& msg) {
         msg = err;
         return false;
     }
-    msg = "display locked to Tablet (" + g_dlHotkeyLabel + " to unlock)";
+    msg = "display locked to Tablet (" + keybindLabel(KB_DISPLAY_LOCK) + " to unlock)";
     return true;
 }
 
@@ -6144,9 +6322,10 @@ static void cursorSenderThread() {
             if ((escDown && !prevEscape) || ((es & 0x0001) && !escDown)) g_escapeNs.store(nowNs());
             prevEscape = escDown;
         }
-        // Compact [ + ] chord: both bracket keys held together without Ctrl/Alt/Shift/Win locks the
-        // display under the cursor. Polled with documented GetAsyncKeyState (same 4 ms thread, no hook).
-        {
+        // Compact [ + ] chord (default Lock Display Under Cursor): both bracket keys held together
+        // without Ctrl/Alt/Shift/Win locks the display under the cursor. Polled with documented
+        // GetAsyncKeyState (same 4 ms thread, no hook). Disabled when a custom shortcut is bound.
+        if (g_kbChordMode.load()) {
             bool lb = (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
             bool rb = (GetAsyncKeyState(VK_OEM_6) & 0x8000) != 0;
             bool modDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
@@ -6157,6 +6336,8 @@ static void cursorSenderThread() {
             bool chord = lb && rb && !modDown;
             if (chord && !prevBracketChord) handleDisplayLockChordHotkey();
             prevBracketChord = chord;
+        } else {
+            prevBracketChord = false;
         }
         POINT pt;
         bool havePt = GetCursorPos(&pt) != FALSE;
@@ -7116,7 +7297,7 @@ static void telemetryThread() {
         json += ",\"audio\":" + audioJson;
         json += ",\"immersive\":" + std::string(g_immersive.load() ? "true" : "false");
         json += ",\"displayLock\":{\"active\":" + std::string(dlActive ? "true" : "false") + ",\"target\":\"" + jsonEscape(lockTarget) + "\"}";
-        json += ",\"teleportKey\":\"" + jsonEscape(g_tpHotkeyOk.load() ? g_tpHotkeyLabel : std::string("")) + "\"";
+        json += ",\"teleportKey\":\"" + jsonEscape(g_kbOk[KB_WINDOW_TELEPORT].load() ? keybindLabel(KB_WINDOW_TELEPORT) : std::string("")) + "\"";
         MediaSnapshot media = queryMedia(mediaMgr);
         {
             std::string key = media.valid ? (media.title + " | " + media.artist + " | " + media.status) : std::string("none");
@@ -7461,6 +7642,42 @@ struct UiButton {
 static std::vector<UiButton> g_buttons;
 static int g_hotButton = -1;
 
+// Settings / keybind editor state (UI thread only).
+static constexpr int kBtnSettings = 120;
+static constexpr int kBtnSettingsBack = 121;
+static constexpr int kBtnSettingsReset = 122;
+static constexpr int kBtnSettingsApply = 123;
+static constexpr int kBtnKeybindFirst = 130;
+static bool g_showSettings = false;
+static int g_captureKb = -1;
+static std::string g_kbDraft[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+Alt+T", "Ctrl+[", "Ctrl+]", "[ + ]"};
+static std::string g_settingsMsg;
+static bool g_settingsMsgOk = true;
+
+static D2D1_RECT_F uiKeybindRowRect(float w, int i) {
+    float top = 194.0f + i * 94.0f;
+    return D2D1::RectF(40.0f, top, w - 40.0f, top + 82.0f);
+}
+
+static void openSettingsScreen(HWND hwnd) {
+    g_showSettings = true;
+    g_captureKb = -1;
+    g_hotButton = -1;
+    g_settingsMsg.clear();
+    g_settingsMsgOk = true;
+    for (int i = 0; i < KB_COUNT; i++) g_kbDraft[i] = keybindSavedSpec(i);
+    if (hwnd) {
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+static bool commitKeybindDrafts(HWND hwnd, std::string& err) {
+    if (!applyKeybindSpecs(hwnd, g_kbDraft, true, err)) return false;
+    for (int i = 0; i < KB_COUNT; i++) g_kbDraft[i] = keybindSavedSpec(i);
+    return true;
+}
+
 static D2D1_COLOR_F col(UINT32 rgb, float a = 1.0f) {
     return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
 }
@@ -7515,8 +7732,19 @@ static void createTextFormats() {
 static void uiBuildButtons(float w) {
     g_buttons.clear();
     bool conn = g_app.connected.load();
+    if (g_showSettings) {
+        for (int i = 0; i < KB_COUNT; i++) {
+            g_buttons.push_back({kBtnKeybindFirst + i, uiKeybindRowRect(w, i), L"", 0, true});
+        }
+        const float btnY0 = 744.0f, btnY1 = 796.0f;
+        g_buttons.push_back({kBtnSettingsReset, D2D1::RectF(40.0f, btnY0, 250.0f, btnY1), L"RESET DEFAULTS", 0, true});
+        g_buttons.push_back({kBtnSettingsApply, D2D1::RectF(w - 40 - 150 - 14 - 180, btnY0, w - 40 - 150 - 14, btnY1), L"SAVE & APPLY", 1, true});
+        g_buttons.push_back({kBtnSettingsBack, D2D1::RectF(w - 40 - 150, btnY0, w - 40, btnY1), L"BACK", 0, true});
+        return;
+    }
     const wchar_t* primaryLabel = g_app.streaming.load() ? L"STOP STREAM" : L"LAUNCH";
     g_buttons.push_back({1, D2D1::RectF(w - 40 - 208, 104, w - 40, 160), primaryLabel, 1, true});
+    g_buttons.push_back({kBtnSettings, D2D1::RectF(w - 40 - 208 - 16 - 112, 116, w - 40 - 208 - 16, 148), L"SETTINGS", 0, true});
     const wchar_t* modes[2] = {L"DISPLAY", L"DECK"};
     const int modeIds[2] = {20, 22};
     const int modeVals[2] = {0, 2};
@@ -7550,7 +7778,7 @@ static void uiBuildButtons(float w) {
     // Display lock: pick laptop or tablet; unlock only via the global hotkey.
     bool dlActive = displayLockActive();
     int dlKind = displayLockKind();
-    bool hotkeyOk = g_dlHotkeyOk.load();
+    bool hotkeyOk = g_kbOk[KB_DISPLAY_LOCK].load();
     const float dlBtnW = 124.0f, dlGap = 8.0f;
     const float dlX0 = w - 40 - 26 - (dlBtnW * 2 + dlGap);
     g_buttons.push_back({80, D2D1::RectF(dlX0, 788, dlX0 + dlBtnW, 824), L"LAPTOP",
@@ -7714,13 +7942,77 @@ static void uiRender() {
     float brandW = measureW(L"LIMITLESS", g_fmtBrand.Get());
     float divX = m + 30 + brandW + 22;
     vline(divX, 40, 66, bOnLine.Get());
-    drawText(L"HOST CONSOLE", D2D1::RectF(divX + 16, 40, divX + 260, 66), g_fmtMonoMed.Get(), bOnDim.Get());
+    drawText(g_showSettings ? L"HOST CONSOLE  /  SETTINGS" : L"HOST CONSOLE", D2D1::RectF(divX + 16, 40, divX + 320, 66), g_fmtMonoMed.Get(), bOnDim.Get());
 
     const wchar_t* linkLbl = streaming ? L"LIVE" : (conn ? L"CONNECTED" : L"STANDBY");
     float linkW = measureW(linkLbl, g_fmtMonoRight.Get());
     drawText(linkLbl, D2D1::RectF(w - m - linkW - 6, 40, w - m, 66), g_fmtMonoRight.Get(), streaming ? bOn.Get() : (conn ? bOn.Get() : bOnDim.Get()));
     g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w - m - linkW - 18, 53.0f), 4.5f, 4.5f), streaming ? bPink.Get() : (conn ? bOn.Get() : bOnFaint.Get()));
     hline(m, w - m, 86, bOnLine.Get());
+
+    // ---------------------------------------------------------------- settings / keybinds screen
+    if (g_showSettings) {
+        drawText(L"SETTINGS", D2D1::RectF(m, 96, 320, 112), g_fmtMono.Get(), bOnDim.Get());
+        drawText(L"KEYBINDS", D2D1::RectF(m, 112, w - 300, 150), g_fmtTitle.Get(), bOn.Get());
+        drawText(L"CLICK A SHORTCUT TO RECORD A NEW COMBINATION  /  ESC CANCELS  /  F-KEYS CAN BE USED ALONE",
+                 D2D1::RectF(m, 152, w - m, 170), g_fmtMono.Get(), bOnDim.Get());
+        for (int i = 0; i < KB_COUNT; i++) {
+            D2D1_RECT_F row = uiKeybindRowRect(w, i);
+            bool cap = (g_captureKb == i);
+            bool hot = (g_hotButton == kBtnKeybindFirst + i);
+            panel(row, 20);
+            if (cap) {
+                ComPtr<ID2D1SolidColorBrush> tint = solid(0xEE0039, 0.14f);
+                fillRR(row, 20, tint.Get());
+                strokeRR(row, 20, bAccent.Get(), 1.8f);
+            } else if (hot) {
+                strokeRR(row, 20, bPink.Get(), 1.4f);
+            }
+            drawText(widenStr(kKeybindDefs[i].title), D2D1::RectF(row.left + 28, row.top + 10, row.right - 306, row.top + 40), g_fmtVal.Get(), cap ? bOn.Get() : bText.Get());
+            drawText(widenStr(kKeybindDefs[i].desc), D2D1::RectF(row.left + 28, row.top + 42, row.right - 306, row.top + 68), g_fmtMono.Get(), bOnDim.Get());
+            D2D1_RECT_F pill = D2D1::RectF(row.right - 282, row.top + 19, row.right - 24, row.top + 63);
+            std::wstring label = cap ? L"PRESS KEYS..." : widenStr(g_kbDraft[i]);
+            if (cap) {
+                activePill(pill, 22);
+                drawText(label, pill, g_fmtOpt.Get(), bOn.Get());
+            } else {
+                ComPtr<ID2D1SolidColorBrush> pbr = hot ? solid(0xFDEBF0) : solid(0xFFFFFF);
+                fillRR(pill, 22, pbr.Get());
+                drawText(label, pill, g_fmtOpt.Get(), bBlack.Get());
+            }
+        }
+        std::wstring msg;
+        bool msgOk = g_settingsMsgOk;
+        if (g_captureKb >= 0) {
+            msg = L"RECORDING " + widenStr(kKeybindDefs[g_captureKb].title) + L"  -  PRESS KEYS (ESC CANCELS)";
+            msgOk = true;
+        } else if (!g_settingsMsg.empty()) {
+            msg = widenStr(g_settingsMsg);
+        }
+        if (!msg.empty()) {
+            drawText(msg, D2D1::RectF(m, 676, w - m, 704), g_fmtMonoMed.Get(), g_captureKb >= 0 ? bPink.Get() : (msgOk ? bText.Get() : bError.Get()));
+        }
+        for (auto& b : g_buttons) {
+            if (b.id != kBtnSettingsBack && b.id != kBtnSettingsReset && b.id != kBtnSettingsApply) continue;
+            bool hot = g_hotButton == b.id;
+            if (b.id == kBtnSettingsApply) {
+                fillRR(D2D1::RectF(b.rect.left + 1, b.rect.top + 5, b.rect.right - 1, b.rect.bottom + 5), 24, bShadow.Get());
+                ComPtr<ID2D1SolidColorBrush> pillBr = hot ? solid(0xFDEBF0) : solid(0xFFFFFF);
+                fillRR(b.rect, 24, pillBr.Get());
+                drawText(b.label, b.rect, g_fmtOpt.Get(), bBlack.Get());
+            } else {
+                if (hot) fillRR(b.rect, 22, bCoreHover.Get());
+                else fillRR(b.rect, 22, bCore.Get());
+                strokeRR(b.rect, 22, hot ? bPink.Get() : bLine.Get(), hot ? 1.4f : 1.0f);
+                drawText(b.label, b.rect, g_fmtOpt.Get(), hot ? bText.Get() : bDim.Get());
+            }
+        }
+        drawText(L"SHORTCUTS ARE SAVED TO HKCU\\Software\\Limitless AND APPLIED IMMEDIATELY.  [ + ] CHORD IS DEFAULT FOR LOCK UNDER CURSOR.",
+                 D2D1::RectF(m, 916, w - m, 940), g_fmtHint.Get(), bFaint.Get());
+        HRESULT hrS = g_rt->EndDraw();
+        if (hrS == D2DERR_RECREATE_TARGET) g_rt.Reset();
+        return;
+    }
 
     // ---------------------------------------------------------------- session block
     drawText(L"SESSION", D2D1::RectF(m, 100, 320, 118), g_fmtMono.Get(), bOnDim.Get());
@@ -7758,6 +8050,16 @@ static void uiRender() {
                 fillRR(D2D1::RectF(cc.x - 4.5f, cc.y - 4.5f, cc.x + 4.5f, cc.y + 4.5f), 1.4f, ib.Get());
             }
         }
+    }
+
+    // settings pill (opens Settings / keybind editor)
+    for (auto& b : g_buttons) {
+        if (b.id != kBtnSettings) continue;
+        bool hot = g_hotButton == b.id;
+        if (hot) fillRR(b.rect, 16, bCoreHover.Get());
+        else fillRR(b.rect, 16, bCore.Get());
+        strokeRR(b.rect, 16, hot ? bPink.Get() : bLine.Get(), hot ? 1.4f : 1.0f);
+        drawText(b.label, b.rect, g_fmtOpt.Get(), hot ? bText.Get() : bDim.Get());
     }
 
     // mode rail: DISPLAY / DECK (Performance tab removed)
@@ -8018,11 +8320,14 @@ static void uiRender() {
         float dlW = measureW(L"DISPLAY LOCK", g_fmtMonoMed.Get());
         bool dlActive = displayLockActive();
         int dlKind = displayLockKind();
-        std::wstring keyW = widenStr(g_dlHotkeyLabel);
+        std::wstring keyW = widenStr(keybindLabel(KB_DISPLAY_LOCK));
         std::wstring desc;
-        if (!g_dlHotkeyOk.load()) desc = L"HOTKEY UNAVAILABLE";
-        else if (!dlActive) desc = keyW + L" TOGGLE | CTRL+[ LAPTOP | CTRL+] TABLET | [ + ] CURSOR";
-        else {
+        if (!g_kbOk[KB_DISPLAY_LOCK].load()) desc = L"HOTKEY UNAVAILABLE";
+        else if (!dlActive) {
+            desc = keyW + L" TOGGLE | " + widenStr(keybindLabel(KB_LOCK_LAPTOP)) + L" LAPTOP | " +
+                   widenStr(keybindLabel(KB_LOCK_TABLET)) + L" TABLET | " +
+                   widenStr(keybindLabel(KB_LOCK_CURSOR)) + L" CURSOR";
+        } else {
             std::wstring target = dlKind == 1 ? L"LAPTOP" : (dlKind == 2 ? L"TABLET" : L"DISPLAY");
             desc = L"LOCKED: " + target + L" - " + keyW + L" TO UNLOCK";
         }
@@ -8064,7 +8369,7 @@ static void uiRender() {
     }
 
     // ---------------------------------------------------------------- footer hint
-    drawText(L"ISLAND / CONTROL DECK -> WHITELISTED CONTROL RPC  |  WINDOW TELEPORT HOTKEY: " + widenStr(g_tpHotkeyLabel),
+    drawText(L"ISLAND / CONTROL DECK -> WHITELISTED CONTROL RPC  |  WINDOW TELEPORT HOTKEY: " + widenStr(keybindLabel(KB_WINDOW_TELEPORT)),
              D2D1::RectF(m, 916, w - 290, 940), g_fmtHint.Get(), bFaint.Get());
     drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 916, w - m, 940), g_fmtHintR.Get(), bFaint.Get());
 
@@ -8083,7 +8388,65 @@ static int uiHitButton(float x, float y) {
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_showSettings && g_captureKb >= 0 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
+        UINT vk = (UINT)wp;
+        if (vk == VK_ESCAPE) {
+            g_captureKb = -1;
+            g_settingsMsg = "RECORDING CANCELLED";
+            g_settingsMsgOk = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (isModifierVk(vk)) return 0; // wait for the non-modifier key
+        UINT mods = 0;
+        if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+        if (GetAsyncKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+        if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+        if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+        std::string norm;
+        if (!formatHotkeySpec(mods, vk, norm)) {
+            g_settingsMsg = "UNSUPPORTED KEY - TRY ANOTHER COMBINATION OR ESC";
+            g_settingsMsgOk = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        UINT pm = 0, pvk = 0;
+        std::string pnorm;
+        if (!parseHotkeySpec(norm, pm, pvk, pnorm)) {
+            g_settingsMsg = "NEEDS CTRL / ALT / SHIFT / WIN (OR AN F-KEY ALONE)";
+            g_settingsMsgOk = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        for (int j = 0; j < KB_COUNT; j++) {
+            if (j == g_captureKb || isChordSpec(g_kbDraft[j])) continue;
+            UINT jm = 0, jv = 0;
+            std::string jn;
+            if (parseHotkeySpec(g_kbDraft[j], jm, jv, jn) && jm == pm && jv == pvk) {
+                g_settingsMsg = "DUPLICATE SHORTCUT: " + pnorm + " (ALREADY USED BY " + std::string(kKeybindDefs[j].title) + ")";
+                g_settingsMsgOk = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
+        g_kbDraft[g_captureKb] = pnorm;
+        g_captureKb = -1;
+        g_settingsMsg = "CAPTURED " + pnorm + "  -  PRESS SAVE & APPLY";
+        g_settingsMsgOk = true;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    if (g_showSettings && g_captureKb >= 0 && (msg == WM_CHAR || msg == WM_SYSCHAR || msg == WM_DEADCHAR)) return 0;
+    if (g_showSettings && msg == WM_SYSCHAR) return 0; // no system-menu beep after capturing an Alt+key shortcut
     switch (msg) {
+        case WM_KILLFOCUS:
+            if (g_captureKb >= 0) {
+                g_captureKb = -1;
+                g_settingsMsg = "RECORDING CANCELLED";
+                g_settingsMsgOk = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         case WM_SIZE: {
             if (g_rt && wp != SIZE_MINIMIZED) {
                 g_rt->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
@@ -8139,6 +8502,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == kDisplayLockTabletHotkeyId) {
                 handleDisplayLockTabletHotkey();
                 InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == kDisplayLockChordHotkeyId) {
+                handleDisplayLockChordHotkey();
+                InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == kTeleportHotkeyId) {
                 std::thread([]() {
                     std::string m;
@@ -8157,7 +8523,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& b : g_buttons) {
                 if (b.enabled && x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom) {
                     int id = b.id;
-                    if (id == 1) {
+                    if (id == kBtnSettings) {
+                        openSettingsScreen(hwnd);
+                    } else if (id == kBtnSettingsBack) {
+                        g_showSettings = false;
+                        g_captureKb = -1;
+                        g_settingsMsg.clear();
+                        g_settingsMsgOk = true;
+                        g_hotButton = -1;
+                    } else if (id == kBtnSettingsReset) {
+                        for (int i = 0; i < KB_COUNT; i++) g_kbDraft[i] = kKeybindDefs[i].def;
+                        g_captureKb = -1;
+                        g_settingsMsg = "DEFAULTS LOADED - PRESS SAVE & APPLY";
+                        g_settingsMsgOk = true;
+                    } else if (id == kBtnSettingsApply) {
+                        std::string err;
+                        g_captureKb = -1;
+                        if (commitKeybindDrafts(hwnd, err)) {
+                            g_settingsMsg = "SAVED AND APPLIED";
+                            g_settingsMsgOk = true;
+                        } else {
+                            g_settingsMsg = err;
+                            g_settingsMsgOk = false;
+                        }
+                    } else if (id >= kBtnKeybindFirst && id < kBtnKeybindFirst + KB_COUNT) {
+                        g_captureKb = id - kBtnKeybindFirst;
+                        g_settingsMsg.clear();
+                        g_settingsMsgOk = true;
+                        SetFocus(hwnd);
+                    } else if (id == 1) {
                         static ULONGLONG lastPrimaryClick = 0;
                         ULONGLONG nowTick = GetTickCount64();
                         if (nowTick - lastPrimaryClick >= 600) {
@@ -8358,10 +8752,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app.running.store(false);
             disconnectAll();
             if (g_acNotify) { UnregisterPowerSettingNotification(g_acNotify); g_acNotify = nullptr; }
-            UnregisterHotKey(hwnd, kDisplayLockHotkeyId);
-            UnregisterHotKey(hwnd, kDisplayLockLaptopHotkeyId);
-            UnregisterHotKey(hwnd, kDisplayLockTabletHotkeyId);
-            UnregisterHotKey(hwnd, kTeleportHotkeyId);
+            unregisterKeybindIds(hwnd);
             releaseDisplayLock("host exit");
             KillTimer(hwnd, 1);
             PostQuitMessage(0);
@@ -8430,8 +8821,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     detectVddDisplay();
     applyDisplayTransition(g_tabletPortrait.load(), "startup");
     applyPowerSync("startup", true);
-    registerDisplayLockHotkey(g_hwnd);
-    registerTeleportHotkey(g_hwnd);
+    registerStartupKeybinds(g_hwnd);
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     SetTimer(g_hwnd, 1, 500, nullptr);
@@ -8458,10 +8848,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_app.running.store(false);
     immersiveReset("app exit");
     releaseDisplayLock("app exit");
-    UnregisterHotKey(g_hwnd, kDisplayLockHotkeyId);
-    UnregisterHotKey(g_hwnd, kDisplayLockLaptopHotkeyId);
-    UnregisterHotKey(g_hwnd, kDisplayLockTabletHotkeyId);
-    UnregisterHotKey(g_hwnd, kTeleportHotkeyId);
+    unregisterKeybindIds(g_hwnd);
     timeEndPeriod(1);
     MFShutdown();
     WSACleanup();

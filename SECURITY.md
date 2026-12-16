@@ -129,3 +129,8 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
     telemetry and never logs media content to files. `media_seek` validates a single non-negative `positionMs`
     (<= 604800000 ms, flat JSON only) and calls `TryChangePlaybackPositionAsync` on the current session (returning
     `media seek unavailable` when no session/seek support); `media` keeps using `SendInput` media keys.
+
+16. **Keybind editor**: the host Settings screen only records shortcuts while open in its own top-level window
+    (no keyboard hook; Win32 `WM_KEYDOWN`/`WM_SYSKEYDOWN` and `GetAsyncKeyState` modifier checks), validates and
+    rejects duplicates/invalid unmodified keys, re-registers native `RegisterHotKey` bindings with rollback on busy
+    conflicts, and persists normalized strings under `HKCU\Software\Limitless`. No new privileges or network access.
