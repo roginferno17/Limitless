@@ -14,7 +14,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Android app skeleton + protocol v1 video/control/telemetry
 - [x] Host `limitless_pattern_host`; 1920×1200@120 HEVC verified 120 fps sustained, 0 drops, 11–25 ms E2E at 25–60 Mbps
 - [x] H.264 slower; bitrate ladder; charging verified during 120 fps runs (20→46 %, 2.55–3.0 A)
-- [~] 2560×1600@120 borderline (~118–120 fps @60 Mbps w/ latency drift; ~110 fps @110–120 Mbps)
+- [x] 2560x1600 max-resolution stream option (session 40): host console `RESOLUTION` row switches VDD/stream between 1920x1200 balanced and 2560x1600 MAX (tablet panel native 1600x2560@120/60 = landscape 2560x1600) via `vddApplyDisplayMode` (16:10, landscape + portrait 1600x2560, persisted `resolutionMode`), `syncGeometryFromVdd` reads actual VDD mode, credit cap 6 at max res bounds latency; verified 1920x1200 120.0 fps/0 drops, max 2560x1600 ~107-118 fps @120 target/0 drops/e2e 40-50 ms and exact 60.0 fps/~35 ms with explicit 60 FPS Power Sync, portrait max 1600x2560 0 drops, clean panel-filling screenshots (2026-12-16)
 - [x] Host-side in-flight credit limiter (VStats v1.1 44-byte `renderedSeq`, sent ~200 Hz; cap 12 with startup prime cap 6, non-blocking slot skip) + 2-slot BGRA capture jitter ring + nanosecond 8.33 ms slot grid with <=0.2 ms/frame bounded slew and >8 ms stall rebase; session 16: sent ~120.0 fps, tablet presented ~119-121, 0 drops, 0 credit skips/s, E2E 44-63 ms, SF 120.00 fps max 9.38 ms, 0 >12 ms
 - [x] 5-minute extended-display soak: 119.88 fps sent/presented, 0 drops, E2E p50 20.0 / p95 30.8 / max 38.1 ms, 0 false adaptive steps (BENCHMARKS §4)
 - [ ] 30–60 min continuous soak + external glass-to-glass latency
@@ -33,7 +33,8 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Host captures the VDD/secondary DXGI output (adapter+output enumeration, primary fallback); native 1920×1200@120, no letterbox; verified with a window placed on the extended display showing only on the tablet (120 fps, 0 drops, E2E p50 20.7 / p95 31.6 ms at 40 Mbps preset)
 - [x] Adaptive bitrate ladder (step-down on sustained credit-limiter pressure >=24 skips/3s; 3-consecutive-second hysteresis; `AUTO xx` surfaced in host UI/telemetry/logs; preset re-click resets) — verified 120→60→40 and 5-min soak at 40; threshold raised to 24 in session 14 to avoid false steps from normal non-blocking latency-cap skips
 - [x] Tablet orientation → VDD portrait/landscape sync (session 18): manifest `user` orientation, control `Orientation` msg 109, VDD rotates 1920x1200 ↔ 1200x1920@120/60 via `ChangeDisplaySettingsEx` at current refresh, dynamic stream dimensions (1200x1920 portrait / 1920x1200 landscape), GPU VideoProcessor rotation + CPU fallback rotation, stream reconnect on switch, portrait touch/cursor mapping; verified 120 fps 0 drops both orientations and Power Sync 60 in portrait (BENCHMARKS Session 18)
-- [ ] Reboot persistence check; S23/tethering unaffected sanity; 2560×1600@120 extended mode re-test with v1.1 credit limiter
+- [x] Max resolution extended mode re-test (session 40): 2560x1600@120 extended VDD + GPU zero-copy NVENC active, tablet fills 2560x1600 panel; 1920<->2560 live switches (streaming and native) work, taskbar repaint clean; see BENCHMARKS Session 40
+- [ ] Reboot persistence check; S23/tethering unaffected sanity
 
 ## Phase 4 — Instant launch, connectivity, Adaptive Power Sync `[~]`
 - [x] Native Windows tray-less app (Direct2D UI), device guard, one-click Launch → `am start` with signed token, auto-connect 3 channels
@@ -96,5 +97,5 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [x] Lean GPU/VRAM footprint (session 20): capture jitter ring 4 -> 2 slots (both slots in use; -18.4 MB VRAM), NVENC bitstream buffer 2x frameSize (~6.9 MB) -> 2 MiB, GPU path skips CPU NV12 buffer; Limitless dedicated VRAM 107.5 -> 88.7 MB streaming (~1.1% of 8 GB), 0 MB when stopped/native modes; steady 120 fps / 0 drops / skip 0, SF 120.01 fps 0 >12 ms steady (BENCHMARKS Session 20)
 - [x] Real 120 Hz feel fixes (2026-12-15): non-blocking credit cap + capture jitter ring + GL continuous vsync swap + lockstep one-frame-per-vsync decoder release + 250 Hz cursor; SurfaceFlinger --latency 120.0 fps max <9 ms, 0 outliers (BENCHMARKS Session 14)
 - [x] Constant 120 Hz tablet presentation (2026-12-15 Session 16): ns-grid host pacing + bounded slew, credit cap 12/prime 6, `VideoDecoder` `MAX_IN_FLIGHT=6`/`QUEUE_CAP=3`, rolling 1 s FPS HUD; SurfaceFlinger 7505 intervals 120.00 fps max 9.38 ms 0 >12 ms, 0 credit skips (BENCHMARKS Session 16)
-- [ ] QSV (oneVPL) encoder A/B, dynamic 2560×1600@120 stream mode, 30–60 min soak + external glass-to-glass
+- [ ] QSV (oneVPL) encoder A/B, sustained 120 fps at 2560x1600 (decoder sustains ~107-118 fps at 120 target; explicit 60 FPS Power Sync yields exact 60), 30–60 min soak + external glass-to-glass
 ## Phase 11 — Final release `[ ]`

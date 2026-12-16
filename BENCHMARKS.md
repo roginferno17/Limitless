@@ -452,3 +452,12 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Deck actions**: Display Lock locked Tablet clip `1920,0-3840,1200` and unlocked via `Ctrl+Alt+L` to `0,0-3840,1200` (switch active/inactive); screenshot + combined screenshot saved PNGs; media playpause ok; Speaker Override on/off restored PC output.
 - **Island**: host hover activation over live stream, wheel over master/brightness, mute click, slider drag, mixer open/close, app slider/mute, quick tiles, mode tabs, outside collapse all verified.
 - **Hygiene**: test windows closed, registry override removed, PC endpoint restored 0%/muted and Wallpaper64 100%, test app prefs cleared, host final build streaming ~120 fps / 0 drops.
+
+### Session 40 max-resolution stream option verification (2026-12-16)
+- **Capability**: tablet panel physical `1600x2560`, modes `1600x2560@120.00001` / `@60.000004`, landscape logical `2560x1600`; VDD lists `1920x1200@120/60`, `2560x1600@120/60`, `1600x1000@120/60` -> max stream resolution 2560x1600.
+- **Host UI**: new `RESOLUTION` row `1920x1200` / `2560x1600 MAX`; selected max survives restart (`HKCU\Software\Limitless\resolutionMode=1`), startup capture `selected DISPLAY9 2560x1600`, first frame sent +1441 ms.
+- **Balanced 1920x1200**: `sentFps 120.0`, `devFps 120.1`, `drops=0`, `e2e 43-52 ms`, `inflight=6`, `skip=0`.
+- **Max 2560x1600 @ 120 target**: `sentFps 107-118`, `devFps 107-118`, `drops=0`, `e2e 38-50 ms`, `inflight 5-6`; GPU path engaged at 2560x1600 (`enc ~4.7 ms`); adaptive bitrate `40->25`; full-bleed 2560x1600 tablet screenshot.
+- **Max 2560x1600 + explicit 60 FPS Power Sync**: `sentFps 60.0`, `devFps 59.3-60.4`, `drops=0`, `e2e 34.7-35.1 ms`, `inflight=2`, `skip=0`.
+- **Portrait max 1600x2560**: VDD `-> portrait 1600x2560@120Hz rc=0`, stream restarted, 0 drops, full-fill 1600x2560 screenshot; landscape back `rc=0`; orientation restored `wm user-rotation free`.
+- **Live switches**: streaming 1920<->2560 and native-mode resolution change + return to Display verified, rc=0, stream restarts, clean taskbar.

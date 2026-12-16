@@ -9,6 +9,7 @@ for the Xiaomi Pad 5 (Snapdragon 860) driven by an ASUS TUF F15 (i7-12700H + RTX
 - **Android app**: Kotlin, zero-dependency custom Views + hardware-accelerated Canvas UI, MediaCodec hardware decode → SurfaceTexture → GLSurfaceView RGB quad (real 120 Hz presentation at 2560x1600; median 8.33 ms frame latch).
 - **Virtual display**: release-signed IddCx Virtual Display Driver (MIT) — genuine Windows extended display.
 - **Design (Session 39, Obsidian / Burgundy)**: near-black obsidian surfaces, deep burgundy washes, signature `#EE0039` crimson accents and clean white typography; layered dark instrument cards with hairline borders, white capsules/pills, bundled Geist + Geist Mono type, expanded custom line icon set, infinity-ring app icon (Windows `.ico` + Android adaptive/legacy launcher icon). The host Direct2D console is recolored to match; Hybrid mode is removed (only DISPLAY / PERFORMANCE / DECK).
+- **Resolution**: host console `RESOLUTION` row selects `1920x1200` (balanced, 120 Hz) or `2560x1600 MAX` (Xiaomi Pad 5 native panel max, 16:10; persisted in `HKCU\Software\Limitless\resolutionMode`; works landscape/portrait; with the explicit 60 FPS Power Sync option it runs exact 60 fps at max resolution).
 - **Transport**: `adb forward` loopback tunnels (video 44001, control 44002, telemetry 44003, audio 44004, camera 44005), protocol in `protocol/protocol.md`.
 
 Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `PROGRESS.md`, `SECURITY.md`,

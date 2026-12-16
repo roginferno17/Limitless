@@ -118,15 +118,29 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 - Monitor identified via `QueryDisplayConfig` device path; layout profile (position relative to primary, scaling 100%)
   stored in `%APPDATA%\Limitless\profiles.json` and applied with `SetDisplayConfig`.
 - Mode switching (Adaptive Power Sync / settings): `ChangeDisplaySettingsEx` on the VDD monitor only
-  (same resolution, change Hz) — atomic, keeps arrangement.
+  (preserves the current resolution, changes Hz) — atomic, keeps arrangement.
+- **Resolution selector (Session 40)**: host console `RESOLUTION` row switches the VDD/stream between
+  `1920x1200` (balanced/default) and `2560x1600 MAX` (Xiaomi Pad 5 native panel max: physical 1600x2560 at
+  120/60 Hz = 2560x1600 landscape; 16:10, no letterbox; VDD exposes 2560x1600@120/60). Choice persists in
+  `HKCU\Software\Limitless\resolutionMode` (DWORD 0/1). `vddApplyDisplayMode(baseW, baseH, hz, portrait, changed)`
+  finds the matching VDD DEVMODE, builds the landscape/portrait target (DMDO_90 with swapped dims) and applies
+  `ChangeDisplaySettingsEx(CDS_UPDATEREGISTRY)` preserving position/refresh; `vddModeMatches()` avoids redundant
+  switches; `syncGeometryFromVdd()` reads the actual current VDD DEVMODE dims instead of hardcoding 1920x1200.
+  `applyDisplayTransition()` (startup, host UI resolution click, tablet orientation) stops the video worker,
+  switches VDD mode, updates geometry/DisplayInfo, repaints the secondary taskbar (`RedrawWindow` after a mode
+  change avoids stale Windows taskbar tiles), waits 150 ms and restarts the stream if it was running. Both
+  orientations work (landscape 2560x1600 or portrait 1600x2560). For streams >=2560x1600 the default in-flight
+  credit cap is 6 (env `LIMITLESS_CREDIT` still overrides) to bound latency (~40-50 ms) since the tablet decoder
+  sustains ~107-118 fps at the 120 Hz slot grid (0 drops); selecting the explicit 60 FPS Power Sync option yields
+  exact 60.0 fps / ~35 ms E2E. 1920x1200 keeps the tuned cap of 12 and 120.0 fps.
 - Adaptive Power Sync: `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST`;
   AC lost → 60 Hz VDD mode + 60 fps encode + tablet DisplayInfo(60) → panel mode 60; AC restored → 120. Events, no polling.
-- **Tablet orientation sync**: `Orientation` message 109 drives `applyTabletOrientation()` on the host UI thread:
-  stops the video worker, switches the VDD between landscape (`1920x1200@120/60` at `1920,0`) and portrait
-  (`1200x1920@120/60` at `1920,0`) via `ChangeDisplaySettingsEx` (no VDD config edit or driver restart needed),
-  updates geometry/DisplayInfo and reconnects the stream with the matching dimensions. In native modes the VDD rotates
-  without starting a stream and the next Secondary mode launch captures the new orientation. Switching 120 <-> 60 Hz
-  in either orientation keeps the display orientation (rotated modes are enumerated as 1200x1920@120/60 etc.).
+- **Tablet orientation sync**: `Orientation` message 109 drives `applyTabletOrientation()` -> `applyDisplayTransition()`
+  on the host UI thread: stops the video worker, switches the VDD between landscape and portrait at the selected
+  resolution (balanced `1920x1200 <-> 1200x1920`, max `2560x1600 <-> 1600x2560` at `1920,0`) via `ChangeDisplaySettingsEx`
+  (no VDD config edit or driver restart needed), updates geometry/DisplayInfo and reconnects the stream with the
+  matching dimensions. In native modes the VDD rotates without starting a stream and the next Secondary mode launch
+  captures the new orientation. Switching 120 <-> 60 Hz keeps the current resolution and orientation.
 - **Per-display app placement**: a host polling thread (~35 ms, no hooks/injection) with a read-only UI Automation
   (`IUIAutomation`) query of the primary/secondary taskbar descendant tree routes new top-level windows to the display
   they were opened from and moves existing windows only for classified app activations. Each left click recorded by the

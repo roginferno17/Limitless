@@ -107,6 +107,7 @@ struct AppState {
     std::atomic<int> bitrateMbps{40}; // VDD extended desktop (1920x1200@120): 40 Mbps CBR keeps tablet decode within budget
     std::atomic<int> effectiveBitrateMbps{40}; // adaptive target <= preset when the tablet decoder is under pressure
     std::atomic<int> syncMode{0}; // Adaptive Power Sync: 0=auto (AC 120 / battery 60), 1=always 120, 2=always 60
+    std::atomic<int> resolutionMode{0}; // 0 = 1920x1200 balanced, 1 = 2560x1600 tablet max (native panel)
     std::atomic<int> targetFps{120};
     std::atomic<bool> acOnline{true};
     std::atomic<uint32_t> presetNonce{0}; // bumped on every preset click so re-clicking the active preset re-applies it
@@ -331,6 +332,36 @@ static void saveSyncMode(int m) {
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"syncMode", REG_DWORD, &v, sizeof(v));
 }
 
+// Stream / VDD resolution presets. The Xiaomi Pad 5 panel is natively 1600x2560 (2560x1600 landscape)
+// at 120/60 Hz; both presets are 16:10 so the tablet fills its panel with no letterbox.
+struct ResolutionPreset {
+    int w;
+    int h;
+    const wchar_t* label;
+    const char* name;
+};
+static const ResolutionPreset kResolutionPresets[2] = {
+    {1920, 1200, L"1920x1200", "1920x1200"},
+    {2560, 1600, L"2560x1600 MAX", "2560x1600"},
+};
+static int clampResolutionMode(int m) { return m == 1 ? 1 : 0; }
+static void resolutionDims(int mode, int& w, int& h) {
+    const ResolutionPreset& p = kResolutionPresets[clampResolutionMode(mode)];
+    w = p.w;
+    h = p.h;
+}
+static int loadResolutionMode() {
+    DWORD v = 0, sz = sizeof(v), type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"resolutionMode", RRF_RT_REG_DWORD, &type, &v, &sz) == ERROR_SUCCESS) {
+        return clampResolutionMode((int)v);
+    }
+    return 0;
+}
+static void saveResolutionMode(int m) {
+    DWORD v = (DWORD)clampResolutionMode(m);
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"resolutionMode", REG_DWORD, &v, sizeof(v));
+}
+
 static void detectVddDisplay() {
     for (DWORD i = 0;; i++) {
         DISPLAY_DEVICEA dd{};
@@ -362,38 +393,49 @@ static void sendDisplayInfo() {
     sendCtrl(10, p, 12);
 }
 
-static bool vddSetRefresh(int hz) {
-    std::lock_guard<std::mutex> changeLk(g_dispChangeMu);
-    std::string dev;
+static void vddCurrentDevName(std::string& dev) {
     {
         std::lock_guard<std::mutex> lk(g_dispMu);
         dev = g_vddDisplay;
     }
+    if (dev.empty()) {
+        detectVddDisplay();
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        dev = g_vddDisplay;
+    }
+}
+
+static bool vddSetRefresh(int hz) {
+    std::lock_guard<std::mutex> changeLk(g_dispChangeMu);
+    std::string dev;
+    vddCurrentDevName(dev);
     if (dev.empty()) return false;
     DEVMODEA cur{};
     cur.dmSize = sizeof(cur);
     if (!EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &cur)) return false;
     if ((int)cur.dmDisplayFrequency == hz) return true; // already there
-    DEVMODEA target{};
+    int baseW = std::max((int)cur.dmPelsWidth, (int)cur.dmPelsHeight);
+    int baseH = std::min((int)cur.dmPelsWidth, (int)cur.dmPelsHeight);
     bool found = false;
     for (int i = 0;; i++) {
         DEVMODEA d{};
         d.dmSize = sizeof(d);
         if (!EnumDisplaySettingsA(dev.c_str(), i, &d)) break;
-        if (d.dmPelsWidth == cur.dmPelsWidth && d.dmPelsHeight == cur.dmPelsHeight && d.dmDisplayFrequency == (DWORD)hz &&
-            d.dmBitsPerPel == cur.dmBitsPerPel && d.dmDisplayOrientation == cur.dmDisplayOrientation) {
-            target = d;
+        int dw = std::max((int)d.dmPelsWidth, (int)d.dmPelsHeight);
+        int dh = std::min((int)d.dmPelsWidth, (int)d.dmPelsHeight);
+        if (dw == baseW && dh == baseH && (int)d.dmDisplayFrequency == hz && d.dmBitsPerPel == cur.dmBitsPerPel) {
             found = true;
             break;
         }
     }
     if (!found) {
-        llog("power: VDD " + std::to_string(hz) + "Hz mode not found on " + dev);
+        llog("power: VDD " + std::to_string(hz) + "Hz mode not found on " + dev + " for " +
+             std::to_string(baseW) + "x" + std::to_string(baseH));
         return false;
     }
-    target.dmPosition = cur.dmPosition;
-    target.dmDisplayOrientation = cur.dmDisplayOrientation;
-    target.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
+    DEVMODEA target = cur;
+    target.dmDisplayFrequency = (DWORD)hz;
+    target.dmFields = cur.dmFields | DM_DISPLAYFREQUENCY;
     LONG rc = ChangeDisplaySettingsExA(dev.c_str(), &target, nullptr, CDS_UPDATEREGISTRY, nullptr);
     llog("power: VDD " + dev + " " + std::to_string(cur.dmPelsWidth) + "x" + std::to_string(cur.dmPelsHeight) + " -> " + std::to_string(hz) + "Hz rc=" + std::to_string((int)rc));
     return rc == DISP_CHANGE_SUCCESSFUL;
@@ -773,52 +815,110 @@ static bool vddCurrentPortrait() {
     return dm.dmDisplayOrientation == DMDO_90 || dm.dmDisplayOrientation == DMDO_270 || dm.dmPelsWidth < dm.dmPelsHeight;
 }
 
-// Rotates the VDD output between landscape and portrait (swapping logical width/height) at the
-// current refresh rate. Uses the Windows display-orientation path validated on the signed VDD.
-static bool vddSetOrientation(bool portrait, bool& changed) {
-    changed = false;
-    std::lock_guard<std::mutex> changeLk(g_dispChangeMu);
+// Returns true when the VDD currently uses the requested 16:10 base resolution, orientation and refresh.
+static bool vddModeMatches(int baseW, int baseH, int hz, bool portrait) {
     std::string dev;
-    {
-        std::lock_guard<std::mutex> lk(g_dispMu);
-        dev = g_vddDisplay;
-    }
-    if (dev.empty()) {
-        detectVddDisplay();
-        std::lock_guard<std::mutex> lk(g_dispMu);
-        dev = g_vddDisplay;
-    }
+    vddCurrentDevName(dev);
     if (dev.empty()) return false;
     DEVMODEA cur{};
     cur.dmSize = sizeof(cur);
     if (!EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &cur)) return false;
     bool curPortrait = cur.dmDisplayOrientation == DMDO_90 || cur.dmDisplayOrientation == DMDO_270 || cur.dmPelsWidth < cur.dmPelsHeight;
-    if (curPortrait == portrait) return true;
-    int baseW = curPortrait ? (int)cur.dmPelsHeight : (int)cur.dmPelsWidth;
-    int baseH = curPortrait ? (int)cur.dmPelsWidth : (int)cur.dmPelsHeight;
-    if (baseW < baseH) std::swap(baseW, baseH);
-    int newW = portrait ? baseH : baseW;
-    int newH = portrait ? baseW : baseH;
-    DEVMODEA target = cur;
-    target.dmPelsWidth = (DWORD)newW;
-    target.dmPelsHeight = (DWORD)newH;
-    target.dmDisplayOrientation = portrait ? DMDO_90 : DMDO_DEFAULT;
-    target.dmFields = cur.dmFields | DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
+    int cw = std::max((int)cur.dmPelsWidth, (int)cur.dmPelsHeight);
+    int ch = std::min((int)cur.dmPelsWidth, (int)cur.dmPelsHeight);
+    return cw == baseW && ch == baseH && (int)cur.dmDisplayFrequency == hz && curPortrait == portrait;
+}
+
+// Switches the VDD to the requested 16:10 base resolution, orientation and refresh in one mode change.
+// Landscape logical size = (baseW, baseH); portrait logical size = (baseH, baseW) with DMDO_90.
+static bool vddApplyDisplayMode(int baseW, int baseH, int hz, bool portrait, bool& changed) {
+    changed = false;
+    std::lock_guard<std::mutex> changeLk(g_dispChangeMu);
+    std::string dev;
+    vddCurrentDevName(dev);
+    if (dev.empty()) return false;
+    DEVMODEA cur{};
+    cur.dmSize = sizeof(cur);
+    if (!EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &cur)) return false;
+    bool curPortrait = cur.dmDisplayOrientation == DMDO_90 || cur.dmDisplayOrientation == DMDO_270 || cur.dmPelsWidth < cur.dmPelsHeight;
+    int wantW = portrait ? baseH : baseW;
+    int wantH = portrait ? baseW : baseH;
+    if ((int)cur.dmPelsWidth == wantW && (int)cur.dmPelsHeight == wantH &&
+        (int)cur.dmDisplayFrequency == hz && curPortrait == portrait) {
+        return true;
+    }
+    bool found = false;
+    DWORD bits = cur.dmBitsPerPel;
+    for (int i = 0;; i++) {
+        DEVMODEA d{};
+        d.dmSize = sizeof(d);
+        if (!EnumDisplaySettingsA(dev.c_str(), i, &d)) break;
+        int dw = std::max((int)d.dmPelsWidth, (int)d.dmPelsHeight);
+        int dh = std::min((int)d.dmPelsWidth, (int)d.dmPelsHeight);
+        if (dw == baseW && dh == baseH && (int)d.dmDisplayFrequency == hz) {
+            found = true;
+            bits = d.dmBitsPerPel;
+            break;
+        }
+    }
+    if (!found) {
+        llog("display mode: VDD mode " + std::to_string(baseW) + "x" + std::to_string(baseH) + "@" + std::to_string(hz) + " not found on " + dev);
+        return false;
+    }
+    auto makeTarget = [&](bool asPortrait) {
+        DEVMODEA t = cur;
+        t.dmPelsWidth = (DWORD)(asPortrait ? baseH : baseW);
+        t.dmPelsHeight = (DWORD)(asPortrait ? baseW : baseH);
+        t.dmDisplayOrientation = asPortrait ? DMDO_90 : DMDO_DEFAULT;
+        t.dmDisplayFrequency = (DWORD)hz;
+        t.dmBitsPerPel = bits;
+        t.dmFields = cur.dmFields | DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
+        return t;
+    };
+    DEVMODEA target = makeTarget(portrait);
     LONG rc = ChangeDisplaySettingsExA(dev.c_str(), &target, nullptr, CDS_UPDATEREGISTRY, nullptr);
-    llog("display orientation: VDD " + dev + " " + std::to_string(cur.dmPelsWidth) + "x" + std::to_string(cur.dmPelsHeight) +
-         " -> " + (portrait ? "portrait " : "landscape ") + std::to_string(newW) + "x" + std::to_string(newH) + " rc=" + std::to_string((int)rc));
+    if (rc != DISP_CHANGE_SUCCESSFUL && portrait) {
+        // Some driver paths prefer resolving to landscape first, then applying the portrait rotation.
+        DEVMODEA land = makeTarget(false);
+        LONG rc1 = ChangeDisplaySettingsExA(dev.c_str(), &land, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        if (rc1 == DISP_CHANGE_SUCCESSFUL) {
+            target = makeTarget(true);
+            rc = ChangeDisplaySettingsExA(dev.c_str(), &target, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        }
+    }
+    llog("display mode: VDD " + dev + " " + std::to_string(cur.dmPelsWidth) + "x" + std::to_string(cur.dmPelsHeight) + "@" +
+         std::to_string((int)cur.dmDisplayFrequency) + "Hz -> " + (portrait ? "portrait " : "landscape ") +
+         std::to_string(wantW) + "x" + std::to_string(wantH) + "@" + std::to_string(hz) + "Hz rc=" + std::to_string((int)rc));
     if (rc != DISP_CHANGE_SUCCESSFUL) return false;
     changed = true;
     return true;
 }
 
-// Keep stream/geometry dimensions in sync with the current VDD orientation (landscape 1920x1200,
-// portrait 1200x1920). Capture rect is refreshed immediately so cursor/touch mapping stays correct
-// during the short stream reconnect.
+// Keep stream/geometry dimensions in sync with the actual current VDD mode (e.g. 1920x1200,
+// 2560x1600 or 1600x1000 base, landscape or portrait). Capture rect is refreshed immediately so
+// cursor/touch mapping stays correct during the short stream reconnect.
 static void syncGeometryFromVdd() {
-    bool portrait = vddCurrentPortrait();
-    int sw = portrait ? 1200 : 1920;
-    int sh = portrait ? 1920 : 1200;
+    int sw = 1920, sh = 1200;
+    bool haveMode = false;
+    std::string dev;
+    vddCurrentDevName(dev);
+    if (!dev.empty()) {
+        DEVMODEA dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsA(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmPelsWidth >= 100 && dm.dmPelsHeight >= 100) {
+            sw = (int)dm.dmPelsWidth;
+            sh = (int)dm.dmPelsHeight;
+            haveMode = true;
+        }
+    }
+    if (!haveMode) {
+        int rw = 1920, rh = 1200;
+        resolutionDims(g_app.resolutionMode.load(), rw, rh);
+        bool portrait = vddCurrentPortrait();
+        sw = portrait ? rh : rw;
+        sh = portrait ? rw : rh;
+    }
     g_geo.streamW.store(sw);
     g_geo.streamH.store(sh);
     DisplayTarget t;
@@ -5996,13 +6096,18 @@ static void streamWorkerThread() {
     bool resetStats = true;
     int64_t kCreditCap = 12; // max frames sent but not yet rendered on the tablet after startup (env LIMITLESS_CREDIT overrides)
     const int64_t kPrimeCap = 6; // bounded startup/prime depth: keeps latency low while filling the pipeline once
+    bool creditOverride = false;
     {
         wchar_t cb[16];
         if (GetEnvironmentVariableW(L"LIMITLESS_CREDIT", cb, 16) > 0) {
             int v = _wtoi(cb);
-            if (v >= 1 && v <= 16) kCreditCap = v;
+            if (v >= 1 && v <= 16) { kCreditCap = v; creditOverride = true; }
         }
     }
+    // At 2560x1600 the tablet decoder sustains ~115 fps at the 120 Hz slot grid; keep the in-flight
+    // window tight (6 frames ~= 52 ms) so the slower decode rate does not turn into a ~100 ms queue
+    // and extra latency while bitrate adapts. 1920x1200 keeps the tuned cap of 12.
+    if (!creditOverride && (int64_t)streamW * streamH >= 2560LL * 1600) kCreditCap = 6;
     g_app.renderedSeq.store(-1);
     g_app.creditSkips.store(0);
     g_app.effectiveBitrateMbps.store(curBitrate);
@@ -6751,33 +6856,75 @@ static bool startVideoStream() {
 
 // UI thread: rotate the VDD display to match the tablet's reported orientation, then reconnect
 // the video stream with the new dimensions. Called via WM_APP+23 / deferred WM_APP+12.
-static void applyTabletOrientation(bool wantPortrait) {
-    bool curPortrait = vddCurrentPortrait();
-    if (curPortrait == wantPortrait) {
+// Forces the secondary taskbar on the Tablet/VDD monitor to repaint after a VDD resolution /
+// orientation change so Windows does not leave stale acrylic/taskbar tiles behind at the old size.
+struct TaskbarRefreshCtx {
+    RECT tablet{};
+    bool any = false;
+};
+static BOOL CALLBACK refreshSecondaryTaskbarProc(HWND h, LPARAM lp) {
+    auto* ctx = reinterpret_cast<TaskbarRefreshCtx*>(lp);
+    wchar_t cls[64] = {};
+    GetClassNameW(h, cls, 63);
+    if (wcscmp(cls, L"Shell_SecondaryTrayWnd") != 0) return TRUE;
+    RECT r{};
+    if (!GetWindowRect(h, &r)) return TRUE;
+    RECT inter{};
+    if (!IntersectRect(&inter, &r, &ctx->tablet)) return TRUE;
+    if (IsWindowVisible(h)) {
+        RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
+        ctx->any = true;
+    }
+    return TRUE;
+}
+static void refreshSecondaryTaskbarOnTablet() {
+    DisplayTarget t;
+    if (!resolveTabletDisplay(t)) return;
+    TaskbarRefreshCtx ctx;
+    ctx.tablet = t.rect;
+    EnumWindows(refreshSecondaryTaskbarProc, (LPARAM)&ctx);
+}
+
+// Applies the selected stream resolution (1920x1200 balanced or 2560x1600 tablet max), tablet
+// orientation and target refresh to the VDD, then reconnects the video stream if it was running.
+static void applyDisplayTransition(bool wantPortrait, const std::string& why) {
+    int rw = 1920, rh = 1200;
+    resolutionDims(g_app.resolutionMode.load(), rw, rh);
+    int hz = g_app.targetFps.load();
+    if (hz != 60 && hz != 120) hz = 120;
+    if (vddModeMatches(rw, rh, hz, wantPortrait)) {
         syncGeometryFromVdd();
         if (g_app.connected.load()) sendDisplayInfo();
+        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
     bool wasStreaming = g_app.streaming.load() || g_streamThread.joinable();
-    llog(std::string("display orientation: tablet -> ") + (wantPortrait ? "portrait" : "landscape") +
-         " (wasStreaming=" + std::to_string(wasStreaming ? 1 : 0) + ")");
+    llog("display mode (" + why + "): target " + std::to_string(rw) + "x" + std::to_string(rh) + " base, " +
+         (wantPortrait ? "portrait" : "landscape") + " @" + std::to_string(hz) + "Hz, wasStreaming=" + std::to_string(wasStreaming ? 1 : 0));
     if (g_app.streaming.load() || g_streamThread.joinable() || g_videoSock.load() != INVALID_SOCKET) {
         stopStreaming(true);
     }
     bool changed = false;
-    bool ok = vddSetOrientation(wantPortrait, changed);
+    bool ok = vddApplyDisplayMode(rw, rh, hz, wantPortrait, changed);
     if (!ok) {
-        llog("display orientation: failed to switch VDD; keeping current display mode");
-        setStatus("Display orientation switch failed", "VDD did not accept the rotated mode");
+        llog("display mode: failed to switch VDD; keeping current display mode");
+        setStatus("Display mode switch failed", "VDD did not accept " + std::to_string(rw) + "x" + std::to_string(rh) + " mode");
     }
     syncGeometryFromVdd();
     if (g_app.connected.load()) sendDisplayInfo();
-    if (ok && changed) Sleep(120); // let DWM/Desktop Duplication settle on the new output geometry
+    if (ok && changed) {
+        Sleep(150); // let DWM/Desktop Duplication settle on the new output geometry
+        refreshSecondaryTaskbarOnTablet();
+    }
     if (wasStreaming && g_app.connected.load() && g_app.mode.load() == 0 && g_wantStreaming.load()) {
         bool vs = startVideoStream();
-        llog(std::string("display orientation: restarted video stream=") + (vs ? "true" : "false"));
+        llog(std::string("display mode: restarted video stream=") + (vs ? "true" : "false"));
     }
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void applyTabletOrientation(bool wantPortrait) {
+    applyDisplayTransition(wantPortrait, "tablet orientation");
 }
 
 
@@ -6976,11 +7123,19 @@ static void uiBuildButtons(float w) {
         float x = 40.0f + i * 176.0f;
         g_buttons.push_back({20 + i, D2D1::RectF(x, 206, x + 176, 256), modes[i], active ? 2 : (conn ? 0 : 3), conn});
     }
+    // Resolution selector: 1920x1200 balanced (default) or 2560x1600 tablet max (native panel).
+    {
+        int rm = clampResolutionMode(g_app.resolutionMode.load());
+        const float rBtnA = 132.0f, rBtnB = 172.0f, rGap = 8.0f;
+        const float rx0 = w - 40 - 26 - (rBtnA + rBtnB + rGap);
+        g_buttons.push_back({100, D2D1::RectF(rx0, 584, rx0 + rBtnA, 620), L"1920x1200", rm == 0 ? 2 : 0, true});
+        g_buttons.push_back({101, D2D1::RectF(rx0 + rBtnA + rGap, 584, rx0 + rBtnA + rGap + rBtnB, 620), L"2560x1600 MAX", rm == 1 ? 2 : 0, true});
+    }
     const wchar_t* pmodes[3] = {L"AUTO", L"120 FPS", L"60 FPS"};
     const float optX0P = w - 40 - 26 - 360;
     for (int i = 0; i < 3; i++) {
         bool active = g_app.syncMode.load() == i;
-        g_buttons.push_back({60 + i, D2D1::RectF(optX0P + i * 122.0f, 664, optX0P + i * 122.0f + 116, 704), pmodes[i], active ? 2 : 0, true});
+        g_buttons.push_back({60 + i, D2D1::RectF(optX0P + i * 122.0f, 720, optX0P + i * 122.0f + 116, 756), pmodes[i], active ? 2 : 0, true});
     }
     const int rates[5] = {25, 40, 60, 80, 120};
     const float optX0 = w - 40 - 26 - 456;
@@ -6988,7 +7143,7 @@ static void uiBuildButtons(float w) {
         bool active = g_app.bitrateMbps.load() == rates[i];
         wchar_t lbl[8];
         swprintf(lbl, 8, L"%d", rates[i]);
-        g_buttons.push_back({40 + i, D2D1::RectF(optX0 + i * 92.0f, 588, optX0 + i * 92.0f + 88, 628), lbl, active ? 2 : 0, true});
+        g_buttons.push_back({40 + i, D2D1::RectF(optX0 + i * 92.0f, 652, optX0 + i * 92.0f + 88, 688), lbl, active ? 2 : 0, true});
     }
     // Display lock: pick laptop or tablet; unlock only via the global hotkey.
     bool dlActive = displayLockActive();
@@ -6996,16 +7151,16 @@ static void uiBuildButtons(float w) {
     bool hotkeyOk = g_dlHotkeyOk.load();
     const float dlBtnW = 124.0f, dlGap = 8.0f;
     const float dlX0 = w - 40 - 26 - (dlBtnW * 2 + dlGap);
-    g_buttons.push_back({80, D2D1::RectF(dlX0, 738, dlX0 + dlBtnW, 778), L"LAPTOP",
+    g_buttons.push_back({80, D2D1::RectF(dlX0, 788, dlX0 + dlBtnW, 824), L"LAPTOP",
                          dlKind == 1 ? 2 : ((dlActive || !hotkeyOk) ? 3 : 0), !dlActive && hotkeyOk});
-    g_buttons.push_back({81, D2D1::RectF(dlX0 + dlBtnW + dlGap, 738, dlX0 + dlBtnW * 2 + dlGap, 778), L"TABLET",
+    g_buttons.push_back({81, D2D1::RectF(dlX0 + dlBtnW + dlGap, 788, dlX0 + dlBtnW * 2 + dlGap, 824), L"TABLET",
                          dlKind == 2 ? 2 : ((dlActive || !hotkeyOk) ? 3 : 0), !dlActive && hotkeyOk});
     // Camera override: tablet camera as PC webcam, laptop webcam disabled while active.
     bool camActive = g_camActive.load();
     bool camBusy = g_camBusy.load();
     const float camBtnW = 160.0f;
     const float camX0 = w - 40 - 26 - camBtnW;
-    g_buttons.push_back({82, D2D1::RectF(camX0, 814, camX0 + camBtnW, 854), camActive ? L"TABLET CAM ON" : L"TABLET CAM",
+    g_buttons.push_back({82, D2D1::RectF(camX0, 856, camX0 + camBtnW, 892), camActive ? L"TABLET CAM ON" : L"TABLET CAM",
                          camActive ? 2 : 0, !camBusy});
 }
 
@@ -7365,24 +7520,49 @@ static void uiRender() {
         drawText(L"FPS HISTORY - START A STREAM TO SAMPLE BOTH SCREENS", D2D1::RectF(px, sy0, pr, sy1), g_fmtMono.Get(), bOnFaint.Get());
     }
 
+    // ---------------------------------------------------------------- resolution row
+    {
+        D2D1_RECT_F rr = D2D1::RectF(m, 572, w - m, 632);
+        panel(rr, 20);
+        drawText(L"RESOLUTION", D2D1::RectF(m + 28, 584, m + 180, 624), g_fmtMonoMed.Get(), bDim.Get());
+        float rw = measureW(L"RESOLUTION", g_fmtMonoMed.Get());
+        int rm = clampResolutionMode(g_app.resolutionMode.load());
+        int rwx = 1920, rhy = 1200;
+        resolutionDims(rm, rwx, rhy);
+        std::wstring rdesc = rm == 1 ? L"TABLET MAX 2560x1600 (NATIVE 16:10)" : L"BALANCED 1920x1200 (16:10)";
+        drawText(rdesc, D2D1::RectF(m + 28 + rw + 18, 584, w - 40 - 26 - 330, 624), g_fmtMono.Get(), rm == 1 ? bAccent.Get() : bFaint.Get());
+        for (auto& b : g_buttons) {
+            if (b.id < 100 || b.id > 101) continue;
+            bool active = b.style == 2;
+            bool hot = g_hotButton == b.id;
+            if (active) {
+                activePill(b.rect, 18);
+            } else if (hot) {
+                fillRR(b.rect, 18, bCoreHover.Get());
+                strokeRR(b.rect, 18, bLine.Get(), 1.0f);
+            }
+            drawText(b.label, b.rect, g_fmtOpt.Get(), active ? bOn.Get() : (hot ? bText.Get() : bDim.Get()));
+        }
+    }
+
     // ---------------------------------------------------------------- bitrate preset row
-    D2D1_RECT_F br = D2D1::RectF(m, 572, w - m, 644);
+    D2D1_RECT_F br = D2D1::RectF(m, 640, w - m, 700);
     panel(br, 20);
-    drawText(L"BITRATE PRESET", D2D1::RectF(m + 28, 584, m + 200, 632), g_fmtMonoMed.Get(), bDim.Get());
+    drawText(L"BITRATE PRESET", D2D1::RectF(m + 28, 652, m + 200, 696), g_fmtMonoMed.Get(), bDim.Get());
     float bpW = measureW(L"BITRATE PRESET", g_fmtMonoMed.Get());
-    drawText(L"CBR / HEVC ULL", D2D1::RectF(m + 28 + bpW + 18, 584, m + 380, 632), g_fmtMono.Get(), bFaint.Get());
+    drawText(L"CBR / HEVC ULL", D2D1::RectF(m + 28 + bpW + 18, 652, m + 380, 696), g_fmtMono.Get(), bFaint.Get());
     {
         int effBr = g_app.effectiveBitrateMbps.load();
         int preBr = g_app.bitrateMbps.load();
         if (streaming && effBr != preBr) {
             wchar_t ab[32];
             swprintf(ab, 32, L"AUTO %d", effBr);
-            drawText(ab, D2D1::RectF(m + 28 + bpW + 120, 584, w - 40 - 26 - 456 - 70, 632), g_fmtMonoRight.Get(), bAccent.Get());
+            drawText(ab, D2D1::RectF(m + 28 + bpW + 120, 652, w - 40 - 26 - 456 - 70, 696), g_fmtMonoRight.Get(), bAccent.Get());
         }
     }
     const int rates[5] = {25, 40, 60, 80, 120};
     const float optX0 = w - 40 - 26 - 456;
-    drawText(L"Mbps", D2D1::RectF(optX0 - 62, 584, optX0 - 12, 632), g_fmtMonoRight.Get(), bDim.Get());
+    drawText(L"Mbps", D2D1::RectF(optX0 - 62, 652, optX0 - 12, 696), g_fmtMonoRight.Get(), bDim.Get());
     for (auto& b : g_buttons) {
         if (b.id < 40 || b.id > 44) continue;
         bool active = g_app.bitrateMbps.load() == rates[b.id - 40];
@@ -7397,20 +7577,20 @@ static void uiRender() {
     }
 
     // ---------------------------------------------------------------- Adaptive Power Sync row
-    D2D1_RECT_F pwr = D2D1::RectF(m, 652, w - m, 716);
+    D2D1_RECT_F pwr = D2D1::RectF(m, 708, w - m, 768);
     panel(pwr, 20);
-    drawText(L"POWER SYNC", D2D1::RectF(m + 28, 664, m + 180, 704), g_fmtMonoMed.Get(), bDim.Get());
+    drawText(L"POWER SYNC", D2D1::RectF(m + 28, 720, m + 180, 764), g_fmtMonoMed.Get(), bDim.Get());
     float psW = measureW(L"POWER SYNC", g_fmtMonoMed.Get());
     {
         int sm = g_app.syncMode.load();
         const wchar_t* psDesc = sm == 0 ? L"AC 120 / BATTERY 60" : (sm == 1 ? L"ALWAYS 120 FPS" : L"ALWAYS 60 FPS");
-        drawText(psDesc, D2D1::RectF(m + 28 + psW + 18, 664, m + 360, 704), g_fmtMono.Get(), bFaint.Get());
+        drawText(psDesc, D2D1::RectF(m + 28 + psW + 18, 720, m + 360, 764), g_fmtMono.Get(), bFaint.Get());
         wchar_t live[48];
         int tf = g_app.targetFps.load();
         bool ac = g_app.acOnline.load();
         swprintf(live, 48, L"%s  LIVE %d FPS", ac ? L"AC" : L"BATTERY", tf);
         const float optX0P = w - 40 - 26 - 360;
-        drawText(live, D2D1::RectF(m + 250, 664, optX0P - 16, 704), g_fmtMonoRight.Get(), tf == 60 ? bAccent.Get() : bText.Get());
+        drawText(live, D2D1::RectF(m + 250, 720, optX0P - 16, 764), g_fmtMonoRight.Get(), tf == 60 ? bAccent.Get() : bText.Get());
     }
     for (auto& b : g_buttons) {
         if (b.id < 60 || b.id > 62) continue;
@@ -7428,9 +7608,9 @@ static void uiRender() {
 
     // ---------------------------------------------------------------- Display Lock row
     {
-        D2D1_RECT_F dl = D2D1::RectF(m, 724, w - m, 792);
+        D2D1_RECT_F dl = D2D1::RectF(m, 776, w - m, 836);
         panel(dl, 20);
-        drawText(L"DISPLAY LOCK", D2D1::RectF(m + 28, 736, m + 220, 780), g_fmtMonoMed.Get(), bDim.Get());
+        drawText(L"DISPLAY LOCK", D2D1::RectF(m + 28, 788, m + 220, 832), g_fmtMonoMed.Get(), bDim.Get());
         float dlW = measureW(L"DISPLAY LOCK", g_fmtMonoMed.Get());
         bool dlActive = displayLockActive();
         int dlKind = displayLockKind();
@@ -7442,7 +7622,7 @@ static void uiRender() {
             std::wstring target = dlKind == 1 ? L"LAPTOP" : (dlKind == 2 ? L"TABLET" : L"DISPLAY");
             desc = L"LOCKED: " + target + L" - " + keyW + L" TO UNLOCK";
         }
-        drawText(desc, D2D1::RectF(m + 28 + dlW + 18, 736, w - 40 - 26 - 264, 780), g_fmtMono.Get(), dlActive ? bAccent.Get() : bFaint.Get());
+        drawText(desc, D2D1::RectF(m + 28 + dlW + 18, 788, w - 40 - 26 - 264, 832), g_fmtMono.Get(), dlActive ? bAccent.Get() : bFaint.Get());
         for (auto& b : g_buttons) {
             if (b.id < 80 || b.id > 81) continue;
             bool active = b.style == 2;
@@ -7459,15 +7639,15 @@ static void uiRender() {
 
     // ---------------------------------------------------------------- Camera override row
     {
-        D2D1_RECT_F cr = D2D1::RectF(m, 800, w - m, 868);
+        D2D1_RECT_F cr = D2D1::RectF(m, 844, w - m, 904);
         panel(cr, 20);
-        drawText(L"CAMERA OVERRIDE", D2D1::RectF(m + 28, 812, m + 240, 856), g_fmtMonoMed.Get(), bDim.Get());
+        drawText(L"CAMERA OVERRIDE", D2D1::RectF(m + 28, 856, m + 240, 900), g_fmtMonoMed.Get(), bDim.Get());
         float cw = measureW(L"CAMERA OVERRIDE", g_fmtMonoMed.Get());
         bool camActive = g_camActive.load();
         bool camBusy = g_camBusy.load();
         std::wstring cdesc = camBusy ? L"STARTING / STOPPING..." :
             (camActive ? L"ON - TABLET FRONT CAMERA (LAPTOP CAM DISABLED)" : L"OFF - LAPTOP WEBCAM ACTIVE");
-        drawText(cdesc, D2D1::RectF(m + 28 + cw + 18, 812, w - 40 - 26 - 174, 856), g_fmtMono.Get(),
+        drawText(cdesc, D2D1::RectF(m + 28 + cw + 18, 856, w - 40 - 26 - 174, 900), g_fmtMono.Get(),
                  camActive ? bAccent.Get() : (camBusy ? bDim.Get() : bFaint.Get()));
         for (auto& b : g_buttons) {
             if (b.id != 82) continue;
@@ -7481,8 +7661,8 @@ static void uiRender() {
 
     // ---------------------------------------------------------------- footer hint
     drawText(L"ISLAND / CONTROL DECK -> WHITELISTED CONTROL RPC  |  WINDOW TELEPORT HOTKEY: " + widenStr(g_tpHotkeyLabel),
-             D2D1::RectF(m, 880, w - 290, 906), g_fmtHint.Get(), bFaint.Get());
-    drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 880, w - m, 906), g_fmtHintR.Get(), bFaint.Get());
+             D2D1::RectF(m, 916, w - 290, 940), g_fmtHint.Get(), bFaint.Get());
+    drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 916, w - m, 940), g_fmtHintR.Get(), bFaint.Get());
 
     HRESULT hr = g_rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -7631,6 +7811,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
                             }).detach();
                         }
+                    } else if (id == 100 || id == 101) {
+                        int rm = clampResolutionMode(id - 100);
+                        if (g_app.resolutionMode.load() != rm) {
+                            g_app.resolutionMode.store(rm);
+                            saveResolutionMode(rm);
+                            int rw = 1920, rh = 1200;
+                            resolutionDims(rm, rw, rh);
+                            llog("display resolution: selected " + std::to_string(rw) + "x" + std::to_string(rh) +
+                                 (rm == 1 ? " (tablet max 2560x1600)" : " (balanced)"));
+                            applyDisplayTransition(g_tabletPortrait.load(), "resolution select");
+                        }
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                     break;
@@ -7775,6 +7966,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     loadUiFonts();
     g_app.syncMode.store(loadSyncMode());
+    g_app.resolutionMode.store(loadResolutionMode());
     g_app.acOnline.store(queryAcOnline());
     {
         int sm = g_app.syncMode.load();
@@ -7794,7 +7986,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"LimitlessWindow";
     wc.hbrBackground = CreateSolidBrush(RGB(9, 7, 8));
     RegisterClassExW(&wc);
-    RECT wr = {0, 0, 940, 920};
+    RECT wr = {0, 0, 940, 956};
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     g_hwnd = CreateWindowExW(0, L"LimitlessWindow", L"Limitless", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                              CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, inst, nullptr);
@@ -7810,7 +8002,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     g_acNotify = RegisterPowerSettingNotification(g_hwnd, &kGuidAcdcPowerSource, DEVICE_NOTIFY_WINDOW_HANDLE);
     detectVddDisplay();
-    syncGeometryFromVdd();
+    applyDisplayTransition(g_tabletPortrait.load(), "startup");
     applyPowerSync("startup", true);
     registerDisplayLockHotkey(g_hwnd);
     registerTeleportHotkey(g_hwnd);

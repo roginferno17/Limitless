@@ -1386,3 +1386,35 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
   reported in the log/result.
 - Camera Override runtime permission routing was kept intact (Island/Deck `camera_override` -> MainActivity
   `requestCameraToggle`), but the camera/VDD merge itself was not re-toggled in this session.
+
+## 2026-12-16 - Session 40 (Max-resolution stream option from desktop app)
+
+### Request
+- Make it possible to run the tablet at its maximum supported resolution through an option in the desktop app; look up the tablet's max resolution support and expose that setting.
+
+### Tablet / display capability findings
+- Xiaomi Pad 5 (`dd5697a0`) display (`dumpsys display`): physical `1600x2560` (landscape `2560x1600`), supported panel modes `1600x2560@120.00001` and `1600x2560@60.000004` (mode 1 = 120 Hz active), rotation 1 landscape logical `2560x1600`; native panel max stream resolution is therefore **2560x1600** (16:10) at up to 120 Hz.
+- Signed VDD `\\.\DISPLAY9` enumerates: `1920x1200@120/60`, `2560x1600@120/60`, `1600x1000@120/60` (all 32 bpp, orient 0 landscape base modes). 2560x1600@120/60 is available, so max-resolution streaming is possible with no VDD config edit.
+
+### Implementation (`windows/src/app/limitless.cpp` only; Android already handles dynamic DisplayInfo dimensions)
+- **Host console RESOLUTION row** (new row between hero and bitrate; window client grew 920 -> 956 px, rows compacted to 60 px): label `RESOLUTION`, description (`BALANCED 1920x1200 (16:10)` / `TABLET MAX 2560x1600 (NATIVE 16:10)`), two pill buttons `1920x1200` (id 100) and `2560x1600 MAX` (id 101) with active gradient/hover states.
+- **Persistence**: `AppState::resolutionMode` in `HKCU\Software\Limitless\resolutionMode` (DWORD 0 = 1920x1200, 1 = 2560x1600 max; default 0 for fresh installs; `loadResolutionMode/saveResolutionMode`, `kResolutionPresets`).
+- **VDD mode switching**: added `vddCurrentDevName`, `vddModeMatches(baseW,baseH,hz,portrait)`, `vddApplyDisplayMode(baseW,baseH,hz,portrait,changed)`; enumerates matching base DEVMODE, constructs landscape or portrait (`DMDO_90`, swapped logical dims) target preserving position/refresh/bits, calls `ChangeDisplaySettingsExA(CDS_UPDATEREGISTRY)` (landscape-first fallback if needed). Rewrote `vddSetRefresh` to work at any resolution/orientation via target=cur freq change; rewrote `syncGeometryFromVdd` to read actual VDD DEVMODE dims instead of hardcoded 1920x1200/1200x1920.
+- **Unified transition** `applyDisplayTransition(wantPortrait, why)` replaces orientation-only path: checks `vddModeMatches`, stops video worker if running, switches VDD mode, syncs geometry + sends `DisplayInfo`, repaints secondary taskbar on Tablet display (`refreshSecondaryTaskbarOnTablet` via `RedrawWindow(RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW|RDW_FRAME)`), waits 150 ms, restarts stream if it was running; used for startup (`loadResolutionMode` applied before first launch), host UI resolution clicks (ids 100/101 log `display resolution: selected ...`) and tablet orientation changes (`applyTabletOrientation` wrapper).
+- **Latency tuning at max resolution**: in `streamWorkerThread`, when no env `LIMITLESS_CREDIT` override and `streamW*streamH >= 2560*1600`, default in-flight credit cap is 6 instead of 12 (bounds queue latency ~40-50 ms vs ~90-100 ms at cap 12 while decoder sustains ~107-118 fps at the 120 Hz slot grid); 1920x1200 keeps cap 12.
+- Existing GPU zero-copy capture+NVENC path automatically engages at 2560x1600 (`w==streamW && h==streamH`), now with 2560x1600 BGRA capture ring/NV12 texture/NVENC session; bitrate adaptive ladder and explicit Power Sync 60 FPS remain independent user-controlled options. Android decoder/GL path picks up new dimensions from `DisplayInfo` + `VFrame` width/height with no APK change.
+- **Docs**: ARCHITECTURE §6, protocol video dimensions, PIPELINE Phase 1/3/10, README, PROGRESS, BENCHMARKS.
+
+### Verified (live host + dd5697a0; host restarted multiple times)
+- **Build**: host `cmake --build --preset windows-x64 --target Limitless` OK; no Android source change.
+- **Default/balanced 1920x1200**: after switching back from max, `sentFps 120.0`, `devFps 120.1`, `drops=0`, `inflight=6`, `skip=0`, `e2e ~43-52 ms`; host log `display mode: VDD DISPLAY9 2560x1600@120Hz -> landscape 1920x1200@120Hz rc=0`, stream restarted `true`.
+- **Max 2560x1600 selected (host UI click `2560x1600 MAX`)**: log `display resolution: selected 2560x1600 (tablet max 2560x1600)`, `display mode: VDD DISPLAY9 1920x1200@120Hz -> landscape 2560x1600@120Hz rc=0`, capture `selected DISPLAY9 2560x1600 ... GPU NV12 path enabled`, Android logcat `host display info 2560x1600@120Hz`, tablet screenshot `ui_max_final.png` (2560x1600) shows full-bleed native-resolution desktop with sharp text and no letterbox; stream stats at 120 target: `sentFps 107-118`, `devFps 107-118`, `drops=0`, `e2e 38-50 ms`, `inflight 5-6` (credit cap 6), adaptive bitrate steps `40->25`; host UI row shows `2560x1600 MAX` active.
+- **Max 2560x1600 + explicit 60 FPS Power Sync**: host click `60 FPS` -> `power sync (manual mode 2): targetFps=60`, `stream fps 120->60 (reconfigure ok)`; stats `sentFps 60.0`, `devFps 59.3-60.4`, `drops=0`, `e2e 34.7-35.1 ms`, `inflight=2`, `skip=0`; `AUTO` restored target 120 (`stream fps 60->120`).
+- **Persistence + startup**: `resolutionMode=1` saved; fresh host restart with `--autolaunch` applied max at startup: log `capture: selected DISPLAY9 2560x1600`, `first frame sent +1441ms`, streaming max without clicking again.
+- **Live switches**: 1920 -> 2560 and 2560 -> 1920 while streaming, plus native-mode Deck -> change resolution to 1920 -> Display -> max, all switched VDD mode, restarted stream, no crash; tablet screenshot clean, no stale taskbar tiles (taskbar repaint helper added after observing a Windows stale-taskbar repaint glitch on an early switch).
+- **Portrait max**: `wm user-rotation lock 0` -> log `tablet orientation: 1600x2560 rotation=0 -> portrait`, `display mode: VDD DISPLAY9 2560x1600@120Hz -> portrait 1600x2560@120Hz rc=0`, restarted stream `true`; portrait screenshot `ui_max_portrait.png` (1600x2560) full-fill 0 drops (~94 fps at 120 target); back to landscape `display mode ... 1600x2560@120Hz -> landscape 2560x1600@120Hz rc=0` 0 drops; `wm user-rotation free` restored auto-rotate.
+- **Final state**: host console latest build running with `resolutionMode=1` (2560x1600 max active) streaming ~109-115 fps / 0 drops at 120 target (or exact 60 with Power Sync 60 FPS); host window 940x956 client fits within 1920x1080 usable area; test env var removed; no Android changes/install needed.
+
+### Notes / limits
+- Tablet hardware decoder sustains ~107-118 fps at 2560x1600 (120 Hz slot grid) vs exact 120.0 at 1920x1200; this is reported honestly in host stats (no silent 60 fps switch). Selecting the explicit `60 FPS` Power Sync option gives exact 60.0 fps, 0 drops, lower latency for max resolution.
+- Adaptive bitrate still steps down toward 25 Mbps on sustained credit pressure at 120 target/max resolution; user can pick a higher preset; at explicit 60 FPS no credit pressure occurs.
