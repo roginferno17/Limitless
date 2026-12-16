@@ -154,7 +154,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.4.2 (versionCode 14; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.4.3 (versionCode 15; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms) and `GetCursorInfo` only when connected; telemetry caches friendly exe names (icons already cached); host console repaints 1 Hz only while visible;
@@ -360,7 +360,7 @@ Performance charts were deleted from Android. `DashboardView` no longer contains
 - RPC over control channel: `{id, op, args}` -> `{id, ok, error}`; whitelist ops only, strict flat JSON schemas.
 - Ops: launch app, open URL/folder, master volume `volume` / `set_volume` / `set_mute` / `mute_toggle` via
   `IAudioEndpointVolume`, `set_app_volume` / `set_app_mute` via `ISimpleAudioVolume`, `audio_to_tablet`,
-  `immersive`, screenshot (`screenshot` cursor display, `screenshot_combined` virtual desktop; WIC PNG),
+  `audio_fx` (ON/bypass, profile select or effect tweak), `immersive`, screenshot (`screenshot` cursor display, `screenshot_combined` virtual desktop; WIC PNG),
   task_manager, display_lock, power_profile,
   sleep/restart/shutdown (explicit `{"confirm":true}`), stream_stop/start, mic_mute/asus_profile (N/A).
   Nothing is passed to a shell.
@@ -376,7 +376,9 @@ Performance charts were deleted from Android. `DashboardView` no longer contains
   - right column: link pill; overlapping stacked cards = **MASTER AUDIO** (volume %, mute disc, iPhone-style
     white-fill capsule slider with inline volume/mute icon, knob capsule),
     **DISPLAY** (compact LOCK + IMMERSIVE glass toggle buttons), light cream **TABLET** card (36-px-tall brightness
-    capsule slider with sun icon, battery/charging, temp/current/refresh/stream rows);
+    capsule slider with sun icon, battery/charging, temp/current/refresh/stream rows), and bottom-right **TABLET SOUND FX**
+    card (audio-route status dot, ON/BYPASS pill, profile selector with prev/next chevrons, and five compact sliders
+    CLARITY/AMBIENCE/SURROUND/DYNAMIC/BASS showing 0.0-10.0; touch or PC-mouse drag, live sync via `AudioFxState`);
   - footer echoes link state / action results / `EXPAND BEYOND THE LIMITS.`
 - All deck/tile/card controls are touch-interactive and PC-mouse-interactive; action results echo in the footer.
   Tablet brightness is device-local via fullscreen `LayoutParams.screenBrightness` (5-100%, persisted in
@@ -386,12 +388,12 @@ Performance charts were deleted from Android. `DashboardView` no longer contains
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 14 / 0.4.2), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 15 / 0.4.3), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
   (Release, static MSVC CRT via `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`, only Windows system DLL imports).
-  Output: `dist\Limitless.exe` (~14.5 MB) + Desktop shortcut `Limitless.lnk`.
+  Output: `dist\Limitless.exe` (~14.6 MB) + Desktop shortcut `Limitless.lnk`.
 - **Runtime extraction**: `prepareRuntimePayload()` runs before anything else on startup, compares the embedded
   stamp resource with `%LOCALAPPDATA%\Limitless\runtime\.stamp` (or checks file sizes), and writes the payload to
   `runtime\` (`fonts\*`, `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `limitless.apk`, `limitless_camtool.exe`,
@@ -403,12 +405,12 @@ Performance charts were deleted from Android. `DashboardView` no longer contains
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 14 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 15 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.4.2 / versionCode 14; handshake appVersion string updated to 0.4.2.
+  app version is 0.4.3 / versionCode 15; handshake appVersion string updated to 0.4.3.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
@@ -487,6 +489,22 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   and extra Bluetooth endpoints (old single-entry format remains compatible). Stop/disconnect/control-loss/host-exit
   joins the thread, restores the original mute state of all muted endpoints, and clears the backup;
   `restoreStaleAudioMuteOnStartup()` undoes all leftover mutes after a forced kill.
+- **Tablet Sound FX (Session 59)**: an in-house header-only C++ DSP engine (`windows/src/app/audio_fx.h`) runs inside
+  `audioSendPcm` on the host WASAPI-loopback stream only while the TABLET AUDIO route is active, so every routed PC
+  sound automatically carries the active FX profile. Nine profiles (`GENERAL`, `MUSIC`, `VOICE`, `STREAMING`,
+  `GAMING`, `MOVIES`, `CLASSIC`, `LIGHT`, `BASS BOOST`) each define five effect levels (Clarity/Fidelity, Ambience,
+  Surround, Dynamic Boost, Bass; 0.0-10.0) plus a 10-band peaking EQ curve (115 Hz-13 kHz). Per-sample chain:
+  20 Hz high-pass -> 10-band profile EQ -> Clarity presence peak/high shelf (up to ~+4.5 dB measured at 5 kHz for Clarity 10) -> Bass
+  peak/low shelf (up to ~+7.2 dB measured at 80 Hz for Bass 10) -> mid/side surround widening with 7.5 ms side-only decorrelation
+  (mono mid preserved) -> stereo ambience reverb (4 damped comb filters + 2 allpasses per channel, feedback 0.80,
+  wet up to 0.42) -> RMS upward Dynamic Boost leveler (quiet passages up to +8.5 dB at 10, loud unchanged) -> 2 ms
+  lookahead safety limiter with 0.92 ceiling (-0.72 dBFS) so boosts never clip. Config changes crossfade over 35 ms
+  to avoid clicks; bypass is exact passthrough. Settings persist in `HKCU\Software\Limitless` (`audioFxEnabled`,
+  `audioFxProfile`, `audioFxValues` comma list) and load at startup; `audio_fx` RPC strict schemas update them and
+  broadcast `AudioFxState` (control type 20; 8 bytes) on connect/change. Deck bottom-right TABLET SOUND FX card reads
+  `AppState.audioFx*` and sends `audio_fx` with touch/PC-mouse interaction; profile selection resets effect levels to
+  profile defaults, while slider drags tweak the active profile's effect levels (0..100 = 0.0-10.0). No FxSound
+  binaries/code, driver/APO or system changes are used; DSP measurements and CPU cost are in BENCHMARKS Session 59.
 - **Android (`net/AudioServer.kt`)**: listens on loopback `127.0.0.1:44004` with the standard handshake (channel 4),
   reads the `AUDL` config, creates an `AudioTrack` (USAGE_MEDIA/MUSIC, PCM16 stereo, source sample rate, low-latency
   fast track, ~80 ms buffer), and writes incoming PCM chunks with urgent-audio thread priority. Before playing it

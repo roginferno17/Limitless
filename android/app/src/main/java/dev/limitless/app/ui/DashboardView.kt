@@ -47,9 +47,13 @@ class DashboardView(context: Context) : View(context) {
     private var downHit: Hit? = null
     private var pendingAppPid = -1
     private var downX = 0f
-    private var dragKind = 0 // 1 master, 2 brightness, 3 app
+    private var dragKind = 0 // 1 master, 2 brightness, 3 app, 4 sound fx
     private var dragPid = -1
+    private var dragFxIdx = -1
     private var dragVal = 0
+    private var lastFxMs = 0L
+    private var lastFxIdx = -1
+    private var lastFxVal = -1
     private var lastRpcMs = 0L
     private var lastBrightMs = 0L
     private var lastSentMaster = -1
@@ -69,7 +73,10 @@ class DashboardView(context: Context) : View(context) {
     private val deckFrameCore = 0xFF0F0B0E.toInt()
     private val masterTrack = RectF()
     private val brightTrack = RectF()
+    private val fxTracks = Array(5) { RectF() }
     private val appTracks = HashMap<Int, RectF>()
+    private val fxProfileNames = arrayOf("GENERAL", "MUSIC", "VOICE", "STREAMING", "GAMING", "MOVIES", "CLASSIC", "LIGHT", "BASS BOOST")
+    private val fxLabels = arrayOf("CLARITY", "AMBIENCE", "SURROUND", "DYNAMIC", "BASS")
 
     // smooth press feedback (Choreographer only while pressed)
     private val press = HashMap<String, Float>()
@@ -247,6 +254,7 @@ class DashboardView(context: Context) : View(context) {
         val card1 = rect(507f, 189f, 620f, 330f)
         val card2 = rect(507f, 240f, 620f, 365f)
         val card3 = rect(507f, 290f, 620f, 377f)
+        val fxPanel = rect(507f, 388f, 620f, 497f)
     }
 
     private fun drawDeck(c: Canvas, u: Float) {
@@ -596,6 +604,7 @@ class DashboardView(context: Context) : View(context) {
         drawDeckMaster(c, g, u)
         drawDeckDisplay(c, g, u)
         drawDeckTablet(c, g, u)
+        drawDeckSoundFx(c, g, u)
     }
 
     private fun drawDeckKnob(c: Canvas, card: RectF, top: Float, h: Float, u: Float, lit: Boolean) {
@@ -771,6 +780,128 @@ class DashboardView(context: Context) : View(context) {
         }
     }
 
+    private fun drawDeckSoundFx(c: Canvas, g: DeckGeo, u: Float) {
+        val r = g.fxPanel
+        Art.panel(c, r, 46f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt())
+        val left = r.left + 22f * u
+        val right = r.right - 22f * u
+        val enabled = AppState.audioFxEnabled
+        val profIdx = AppState.audioFxProfile.coerceIn(0, fxProfileNames.size - 1)
+        val vals = AppState.audioFxValues
+
+        // header + bypass toggle
+        val hy = r.top + 30f * u
+        Art.dot(c, r.left + 18f * u, hy, 3.2f * u, if (AppState.audioToTablet) Palette.ACCENT_BRIGHT else Palette.TEXT_FAINT)
+        Art.textC(c, "TABLET SOUND FX", r.left + 30f * u, hy, 12.6f * u,
+            if (enabled) Palette.TEXT else Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.09f)
+        val tg = RectF(right - 82f * u, r.top + 15f * u, right, r.top + 43f * u)
+        hits.add(Hit(K_FX_TOGGLE, "fx:toggle",
+            RectF(tg.left - 6f * u, tg.top - 4f * u, tg.right + 6f * u, tg.bottom + 4f * u)))
+        val tp = pOf("fx:toggle")
+        c.save()
+        val tsc = 1f - 0.04f * tp
+        c.scale(tsc, tsc, tg.centerX(), tg.centerY())
+        Art.fill.shader = null
+        Art.fill.alpha = 255
+        Art.fill.color = if (enabled) 0xFF2B1A21.toInt() else 0xFF171114.toInt()
+        c.drawRoundRect(tg, tg.height() / 2f, tg.height() / 2f, Art.fill)
+        if (enabled) {
+            Art.fill.shader = LinearGradient(tg.left, tg.top, tg.right, tg.bottom,
+                intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            c.drawRoundRect(tg, tg.height() / 2f, tg.height() / 2f, Art.fill)
+            Art.fill.shader = null
+        }
+        Art.stroke.pathEffect = null
+        Art.stroke.style = Paint.Style.STROKE
+        Art.stroke.color = if (enabled) 0x66FFFFFF else Palette.LINE_SOFT
+        Art.stroke.strokeWidth = 1.2f * u
+        c.drawRoundRect(tg, tg.height() / 2f, tg.height() / 2f, Art.stroke)
+        Art.textC(c, if (enabled) "ON" else "BYPASS", tg.centerX(), tg.centerY(), 9.4f * u,
+            if (enabled) Palette.TEXT else Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.CENTER, 0.12f)
+        c.restore()
+
+        // profile selector with prev/next chevrons
+        val prow = RectF(left, r.top + 52f * u, right, r.top + 92f * u)
+        Art.inset(c, prow, prow.height() / 2f, u, 0xFF151014.toInt(), Palette.LINE_SOFT)
+        val prevKey = "fx:prev"
+        val nextKey = "fx:next"
+        hits.add(Hit(K_FX_PREV, prevKey, RectF(prow.left, prow.top, prow.left + 40f * u, prow.bottom)))
+        hits.add(Hit(K_FX_NEXT, nextKey, RectF(prow.right - 40f * u, prow.top, prow.right, prow.bottom)))
+        val pPrev = pOf(prevKey)
+        val pNext = pOf(nextKey)
+        fun chevron(cx: Float, cy: Float, dir: Float, col: Int) {
+            val path = Path()
+            path.moveTo(cx - dir * 3.2f * u, cy - 6f * u)
+            path.lineTo(cx + dir * 3.2f * u, cy)
+            path.lineTo(cx - dir * 3.2f * u, cy + 6f * u)
+            Art.stroke.pathEffect = null
+            Art.stroke.style = Paint.Style.STROKE
+            Art.stroke.strokeCap = Paint.Cap.ROUND
+            Art.stroke.strokeJoin = Paint.Join.ROUND
+            Art.stroke.color = col
+            Art.stroke.strokeWidth = 2.1f * u
+            c.drawPath(path, Art.stroke)
+        }
+        chevron(prow.left + 24f * u, prow.centerY(), -1f, if (pPrev > 0.05f) Palette.TEXT else Palette.TEXT_DIM)
+        chevron(prow.right - 24f * u, prow.centerY(), 1f, if (pNext > 0.05f) Palette.TEXT else Palette.TEXT_DIM)
+        Art.textC(c, fxProfileNames[profIdx], prow.centerX(), prow.centerY(), 13.4f * u,
+            if (enabled) Palette.TEXT else Palette.TEXT_DIM, Fonts.semi, Paint.Align.CENTER, 0.1f)
+
+        // five compact FX sliders (0..10.0)
+        val fxTop = prow.bottom + 9f * u
+        val rowH = (r.bottom - 14f * u - fxTop) / 5f
+        for (i in 0 until 5) {
+            val y = fxTop + i * rowH
+            val key = "fx:$i"
+            val p = pOf(key)
+            hits.add(Hit(K_FX_SLIDER, key, RectF(left - 4f * u, y, right + 4f * u, y + rowH - 4f * u), pid = i))
+            val v = vals.getOrElse(i) { 0 }.coerceIn(0, 100)
+            val labelCol = if (enabled) (if (p > 0.05f) Palette.TEXT else Palette.TEXT_DIM) else Palette.TEXT_FAINT
+            val valCol = if (enabled) Palette.TEXT else Palette.TEXT_FAINT
+            val textCy = y + 10f * u
+            Art.textC(c, fxLabels[i], left + 2f * u, textCy, 10.2f * u, labelCol, Fonts.monoMedium, spacing = 0.1f)
+            Art.textC(c, String.format(Locale.US, "%.1f", v / 10f), right - 2f * u, textCy, 10.2f * u, valCol,
+                Fonts.monoMedium, Paint.Align.RIGHT, 0.04f)
+            val track = RectF(left, y + 21f * u, right, y + 32f * u)
+            fxTracks[i].set(track)
+            Art.fill.shader = null
+            Art.fill.alpha = 255
+            Art.fill.color = 0xFF130E12.toInt()
+            c.drawRoundRect(track, track.height() / 2f, track.height() / 2f, Art.fill)
+            val frac = v / 100f
+            if (frac > 0.002f) {
+                val fillR = RectF(track.left, track.top, track.left + maxOf(track.width() * frac, track.height()), track.bottom)
+                c.save()
+                val clip = Path()
+                clip.addRoundRect(track, track.height() / 2f, track.height() / 2f, Path.Direction.CW)
+                c.clipPath(clip)
+                if (enabled) {
+                    Art.fill.shader = LinearGradient(track.left, track.centerY(), track.right, track.centerY(),
+                        intArrayOf(Palette.ACCENT, Palette.ACCENT_BRIGHT, Palette.PINK),
+                        floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+                } else {
+                    Art.fill.shader = null
+                    Art.fill.color = 0xFF3A2B33.toInt()
+                }
+                c.drawRect(fillR, Art.fill)
+                Art.fill.shader = null
+                c.restore()
+            }
+            Art.stroke.pathEffect = null
+            Art.stroke.style = Paint.Style.STROKE
+            Art.stroke.color = if (p > 0.05f) 0x55FFFFFF else Palette.LINE_SOFT
+            Art.stroke.strokeWidth = 1.0f * u
+            c.drawRoundRect(track, track.height() / 2f, track.height() / 2f, Art.stroke)
+            if (frac > 0.002f && enabled) {
+                val kx = (track.left + track.width() * frac).coerceIn(track.left + track.height() / 2f, track.right - track.height() / 2f)
+                Art.fill.shader = null
+                Art.fill.alpha = 255
+                Art.fill.color = Palette.TEXT
+                c.drawCircle(kx, track.centerY(), (5.0f + 1.0f * p) * u, Art.fill)
+            }
+        }
+    }
     // ------------------------------------------------------------------ entry points / input
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -826,6 +957,12 @@ class DashboardView(context: Context) : View(context) {
                         K_MASTER_SLIDER -> beginDrag(1, -1, AppState.masterVolume, x)
                         K_BRIGHT_SLIDER -> beginDrag(2, -1, AppState.tabletBrightness, x)
                         K_APP_SLIDER -> pendingAppPid = h.pid // tap = mute, horizontal drag = volume
+                        K_FX_SLIDER -> {
+                            dragKind = 4
+                            dragFxIdx = h.pid
+                            dragVal = AppState.audioFxValues.getOrElse(h.pid) { 0 }
+                            updateDrag(x, true)
+                        }
                     }
                 }
                 startAnim()
@@ -945,6 +1082,19 @@ class DashboardView(context: Context) : View(context) {
                 }
                 sendApp(dragPid, v, force)
             }
+            4 -> {
+                if (dragFxIdx !in 0 until 5) return
+                val track = fxTracks[dragFxIdx]
+                val v = sliderValue(track, x)
+                if (v != dragVal) {
+                    dragVal = v
+                    val copy = AppState.audioFxValues.copyOf()
+                    copy[dragFxIdx] = v
+                    AppState.audioFxValues = copy
+                    invalidate()
+                }
+                sendFx(dragFxIdx, dragVal, force)
+            }
 
         }
     }
@@ -970,6 +1120,25 @@ class DashboardView(context: Context) : View(context) {
         listener?.onDeck("App volume", "set_app_volume", "{\"pid\":$pid,\"level\":$v}")
     }
 
+    private fun sendFx(idx: Int, v: Int, force: Boolean) {
+        if (idx !in 0 until 5) return
+        val now = SystemClock.uptimeMillis()
+        if (!force && now - lastFxMs < 45) return
+        if (idx == lastFxIdx && v == lastFxVal && now - lastFxMs < 350) return
+        lastFxMs = now
+        lastFxIdx = idx
+        lastFxVal = v
+        listener?.onDeck("Sound FX", "audio_fx", "{\"effect\":$idx,\"value\":$v}")
+    }
+
+    private fun cycleFxProfile(delta: Int) {
+        val n = fxProfileNames.size
+        val next = ((AppState.audioFxProfile + delta) % n + n) % n
+        AppState.audioFxProfile = next
+        listener?.onDeck("Sound FX profile", "audio_fx", "{\"profile\":$next}")
+        invalidate()
+    }
+
     private fun endDragInternal(sendFinal: Boolean) {
         if (dragKind == 0) return
         if (sendFinal) {
@@ -983,10 +1152,14 @@ class DashboardView(context: Context) : View(context) {
                     appOverrideUntil = SystemClock.uptimeMillis() + 1600
                     sendApp(dragPid, dragVal, true)
                 }
+                4 -> if (dragFxIdx in 0 until 5) {
+                    sendFx(dragFxIdx, AppState.audioFxValues.getOrElse(dragFxIdx) { dragVal }, true)
+                }
             }
         }
         dragKind = 0
         dragPid = -1
+        dragFxIdx = -1
     }
 
     private fun fire(h: Hit) {
@@ -997,6 +1170,13 @@ class DashboardView(context: Context) : View(context) {
                 AppState.masterMuted = next
                 listener?.onDeck("Master mute", "set_mute", "{\"muted\":$next}")
             }
+            K_FX_TOGGLE -> {
+                val next = !AppState.audioFxEnabled
+                AppState.audioFxEnabled = next
+                listener?.onDeck("Sound FX", "audio_fx", "{\"enabled\":$next}")
+            }
+            K_FX_PREV -> cycleFxProfile(-1)
+            K_FX_NEXT -> cycleFxProfile(1)
         }
     }
 
@@ -1006,5 +1186,9 @@ class DashboardView(context: Context) : View(context) {
         private const val K_BRIGHT_SLIDER = 3
         private const val K_APP_SLIDER = 4
         private const val K_MASTER_MUTE = 5
+        private const val K_FX_SLIDER = 6
+        private const val K_FX_TOGGLE = 7
+        private const val K_FX_PREV = 8
+        private const val K_FX_NEXT = 9
     }
 }

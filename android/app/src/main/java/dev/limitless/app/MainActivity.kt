@@ -442,6 +442,17 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         }
     }
 
+    override fun onAudioFxState(enabled: Boolean, profile: Int, values: IntArray) {
+        runOnUiThread {
+            AppState.audioFxEnabled = enabled
+            AppState.audioFxProfile = profile.coerceIn(0, 8)
+            AppState.audioFxValues = values.copyOf()
+            AppState.audioFxKnown = true
+            dashboard.invalidate()
+            island.invalidate()
+        }
+    }
+
     override fun onIslandScroll(steps: Int) {
         runOnUiThread { island.onWheel(steps) }
     }

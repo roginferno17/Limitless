@@ -39,6 +39,7 @@ object Proto {
     const val T_AUDIO_LEVEL = 17 // host -> device: u8 master (0-100); u8 muted; u8 reserved[2]
     const val T_IMMERSIVE_STATE = 18 // host -> device: u8 active; u8 reserved[3]
     const val T_ISLAND_SCROLL = 19 // host -> device: i16 wheel steps over Island panel
+    const val T_AUDIO_FX_STATE = 20 // host -> device: u8 enabled; u8 profile; u8 values[5] (0..100); u8 reserved
 
     // control message types (device -> host)
     const val T_PONG = 101
@@ -58,5 +59,5 @@ object Proto {
     const val MODE_SECONDARY = 0
     const val MODE_DECK = 2
 
-    const val VERSION_NAME = "0.4.2"
+    const val VERSION_NAME = "0.4.3"
 }

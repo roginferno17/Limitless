@@ -63,6 +63,11 @@ object AppState {
     @Volatile var immersive: Boolean = false
     @Volatile var displayLockActive: Boolean = false
     @Volatile var displayLockTarget: String = ""
+    /** Host tablet-audio FX state (SOUND FX card / audio_fx RPC). values are 0..100 = slider 0.0..10.0. */
+    @Volatile var audioFxEnabled: Boolean = true
+    @Volatile var audioFxProfile: Int = 0
+    @Volatile var audioFxValues: IntArray = intArrayOf(45, 20, 35, 45, 40)
+    @Volatile var audioFxKnown: Boolean = false
     /** Tablet panel brightness override (percent 1..100), applied to this fullscreen window. */
     @Volatile var tabletBrightness: Int = 50
     @Volatile var controlConnected: Boolean = false
@@ -101,6 +106,7 @@ object AppState {
         immersive = false
         displayLockActive = false
         displayLockTarget = ""
+        audioFxKnown = false
         masterKnown = false
     }
 }

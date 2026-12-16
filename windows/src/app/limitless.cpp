@@ -42,6 +42,7 @@
 #include <wrl/client.h>
 
 #include "vcam/cam_shared.h"
+#include "audio_fx.h"
 
 #include <ffnvcodec/nvEncodeAPI.h>
 
@@ -60,6 +61,7 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -148,7 +150,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 14; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 15; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -299,7 +301,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.4.2", 5);
+            memcpy(hs + 12, "0.4.3", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -1963,6 +1965,134 @@ static bool ensureTabletAppInstalled(std::string& err) {
 // Streams the current Windows default render endpoint (speakers, headphones, Bluetooth, ...) to the
 // tablet speakers over loopback port 44004. While active the PC endpoint is muted so audio comes only
 // from the tablet; stopping restores its original mute state (also recovered at startup after a crash).
+static std::mutex g_audioFxMu;
+static AudioFx::Config g_audioFxCfg = AudioFx::defaultConfig();
+static std::atomic<uint32_t> g_audioFxRevision{1};
+static const char* kAudioFxEffectNames[AudioFx::kEffectCount] = {"CLARITY", "AMBIENCE", "SURROUND", "DYNAMIC", "BASS"};
+
+static AudioFx::Config audioFxSnapshot() {
+    std::lock_guard<std::mutex> lk(g_audioFxMu);
+    return g_audioFxCfg;
+}
+
+static void audioFxValuesText(const AudioFx::Config& cfg, char* buf, size_t n) {
+    snprintf(buf, n, "%d/%d/%d/%d/%d", cfg.values[0], cfg.values[1], cfg.values[2], cfg.values[3], cfg.values[4]);
+}
+
+static void audioFxLog(const char* what, const AudioFx::Config& cfg) {
+    const AudioFx::Profile& p = AudioFx::kProfiles[cfg.profile];
+    char vals[64];
+    audioFxValuesText(cfg, vals, sizeof(vals));
+    llog(std::string("audio fx: ") + what + " enabled=" + (cfg.enabled ? "1" : "0") + " profile=" + p.name +
+         " (" + p.id + ") values=" + vals + (g_audioActive.load() ? " [active tablet audio route]" : ""));
+}
+
+static void audioFxSaveLocked(const AudioFx::Config& cfg) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Limitless", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    DWORD en = cfg.enabled ? 1 : 0;
+    DWORD prof = (DWORD)AudioFx::clampProfile(cfg.profile);
+    RegSetValueExW(k, L"audioFxEnabled", 0, REG_DWORD, (const BYTE*)&en, sizeof(en));
+    RegSetValueExW(k, L"audioFxProfile", 0, REG_DWORD, (const BYTE*)&prof, sizeof(prof));
+    char vals[64];
+    snprintf(vals, sizeof(vals), "%d,%d,%d,%d,%d", cfg.values[0], cfg.values[1], cfg.values[2], cfg.values[3], cfg.values[4]);
+    wchar_t wvals[96] = {};
+    MultiByteToWideChar(CP_UTF8, 0, vals, -1, wvals, 96);
+    RegSetValueExW(k, L"audioFxValues", 0, REG_SZ, (const BYTE*)wvals, (DWORD)((wcslen(wvals) + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
+
+static void loadAudioFxSettings() {
+    AudioFx::Config cfg = AudioFx::defaultConfig();
+    DWORD v = 0, sz = sizeof(v), type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"audioFxEnabled", RRF_RT_REG_DWORD, &type, &v, &sz) == ERROR_SUCCESS)
+        cfg.enabled = v != 0;
+    v = 0; sz = sizeof(v); type = 0;
+    int prof = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"audioFxProfile", RRF_RT_REG_DWORD, &type, &v, &sz) == ERROR_SUCCESS)
+        prof = AudioFx::clampProfile((int)v);
+    AudioFx::applyProfile(cfg, prof);
+    wchar_t wbuf[128] = {};
+    DWORD wsz = sizeof(wbuf); type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"audioFxValues", RRF_RT_REG_SZ, &type, wbuf, &wsz) == ERROR_SUCCESS) {
+        char mb[128] = {};
+        WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, mb, sizeof(mb), nullptr, nullptr);
+        int a = 0, b = 0, c = 0, d = 0, e = 0;
+        if (sscanf(mb, "%d,%d,%d,%d,%d", &a, &b, &c, &d, &e) == 5) {
+            int vals[5] = {a, b, c, d, e};
+            bool valid = true;
+            for (int i = 0; i < 5; i++) if (vals[i] < 0 || vals[i] > 100) valid = false;
+            if (valid) for (int i = 0; i < 5; i++) cfg.values[i] = vals[i];
+        }
+    }
+    cfg = AudioFx::sanitizedConfig(cfg);
+    {
+        std::lock_guard<std::mutex> lk(g_audioFxMu);
+        g_audioFxCfg = cfg;
+    }
+    g_audioFxRevision.fetch_add(1);
+    audioFxLog("loaded", cfg);
+}
+
+static void sendAudioFxState() {
+    if (!g_app.connected.load()) return;
+    AudioFx::Config cfg = audioFxSnapshot();
+    uint8_t p[8] = {};
+    p[0] = cfg.enabled ? 1 : 0;
+    p[1] = (uint8_t)AudioFx::clampProfile(cfg.profile);
+    for (int i = 0; i < AudioFx::kEffectCount; i++) p[2 + i] = (uint8_t)AudioFx::clampEffectValue(cfg.values[i]);
+    p[7] = 0;
+    sendCtrl(20, p, 8);
+}
+
+static bool audioFxSetEnabled(bool enabled, std::string& msg) {
+    AudioFx::Config cfg;
+    {
+        std::lock_guard<std::mutex> lk(g_audioFxMu);
+        g_audioFxCfg.enabled = enabled;
+        cfg = g_audioFxCfg;
+        audioFxSaveLocked(cfg);
+    }
+    g_audioFxRevision.fetch_add(1);
+    sendAudioFxState();
+    audioFxLog("updated", cfg);
+    msg = enabled ? "Sound FX ON" : "Sound FX bypass";
+    return true;
+}
+
+static bool audioFxSetProfile(int profile, std::string& msg) {
+    if (profile < 0 || profile >= AudioFx::kProfileCount) return false;
+    AudioFx::Config cfg;
+    {
+        std::lock_guard<std::mutex> lk(g_audioFxMu);
+        AudioFx::applyProfile(g_audioFxCfg, profile);
+        cfg = g_audioFxCfg;
+        audioFxSaveLocked(cfg);
+    }
+    g_audioFxRevision.fetch_add(1);
+    sendAudioFxState();
+    audioFxLog("updated", cfg);
+    msg = std::string("Sound FX profile ") + AudioFx::kProfiles[cfg.profile].name;
+    return true;
+}
+
+static bool audioFxSetEffect(int effect, int value, std::string& msg) {
+    if (effect < 0 || effect >= AudioFx::kEffectCount || value < 0 || value > 100) return false;
+    AudioFx::Config cfg;
+    {
+        std::lock_guard<std::mutex> lk(g_audioFxMu);
+        g_audioFxCfg.values[effect] = value;
+        cfg = g_audioFxCfg;
+        audioFxSaveLocked(cfg);
+    }
+    g_audioFxRevision.fetch_add(1);
+    sendAudioFxState();
+    audioFxLog("updated", cfg);
+    char vb[16];
+    snprintf(vb, sizeof(vb), "%.1f", value / 10.0);
+    msg = std::string("Sound FX ") + kAudioFxEffectNames[effect] + " " + vb;
+    return true;
+}
 static void sendAudioState() {
     if (!g_app.connected.load()) return;
     uint8_t p[4] = {(uint8_t)(g_audioActive.load() ? 1 : 0), 0, 0, 0};
@@ -2435,6 +2565,8 @@ struct AudioCap {
     bool isFloat = false;
     bool mutedByUs = false;
     bool originalMuted = false;
+    std::unique_ptr<AudioFx::Engine> fx;
+    uint32_t fxRev = 0;
 
     void close() {
         if (client) client->Stop();
@@ -2460,6 +2592,8 @@ struct AudioCap {
         isFloat = false;
         mutedByUs = false;
         originalMuted = false;
+        fx.reset();
+        fxRev = 0;
     }
 };
 
@@ -2610,6 +2744,13 @@ static bool audioOpenEndpoint(IMMDeviceEnumerator* en, AudioCap& cap, std::strin
     hr = cap.client->GetMixFormat(&cap.mix);
     if (FAILED(hr) || !cap.mix) { err = "WASAPI mix format failed"; return false; }
     if (!audioParseFormat(cap.mix, cap.isFloat, err)) return false;
+    cap.fx = std::make_unique<AudioFx::Engine>(cap.mix->nSamplesPerSec);
+    {
+        AudioFx::Config fxc = audioFxSnapshot();
+        cap.fx->setConfig(fxc);
+        cap.fxRev = g_audioFxRevision.load();
+        audioFxLog("route start", fxc);
+    }
     hr = cap.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 300000, 0, cap.mix, nullptr);
     if (FAILED(hr)) { err = "WASAPI loopback init failed (" + std::to_string((int)hr) + ")"; return false; }
     hr = cap.client->GetService(IID_PPV_ARGS(&cap.capture));
@@ -2655,16 +2796,13 @@ static bool audioGetDefaultId(IMMDeviceEnumerator* en, std::wstring& id) {
 
 static bool audioSendPcm(AudioCap& cap, const BYTE* data, UINT32 frames, DWORD flags) {
     static thread_local std::vector<uint8_t> out;
+    static thread_local std::vector<float> fl, fr;
     out.resize((size_t)frames * 4);
-    uint8_t* o = out.data();
+    fl.resize(frames);
+    fr.resize(frames);
     const int ch = cap.mix->nChannels;
     const int bits = cap.mix->wBitsPerSample;
     const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
-    auto clampSample = [](float v) -> int16_t {
-        if (v > 1.0f) v = 1.0f;
-        if (v < -1.0f) v = -1.0f;
-        return (int16_t)lrintf(v * 32767.0f);
-    };
     for (UINT32 i = 0; i < frames; i++) {
         float l = 0.0f, r = 0.0f;
         if (!silent) {
@@ -2691,8 +2829,26 @@ static bool audioSendPcm(AudioCap& cap, const BYTE* data, UINT32 frames, DWORD f
                 r = ch > 1 ? p[1] / 2147483648.0f : l;
             }
         }
-        int16_t lv = clampSample(l);
-        int16_t rv = clampSample(r);
+        fl[i] = l;
+        fr[i] = r;
+    }
+    if (cap.fx) {
+        const uint32_t rev = g_audioFxRevision.load();
+        if (cap.fxRev != rev) {
+            cap.fx->setConfig(audioFxSnapshot());
+            cap.fxRev = rev;
+        }
+        cap.fx->process(fl.data(), fr.data(), (int)frames);
+    }
+    uint8_t* o = out.data();
+    auto clampSample = [](float v) -> int16_t {
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        return (int16_t)lrintf(v * 32767.0f);
+    };
+    for (UINT32 i = 0; i < frames; i++) {
+        int16_t lv = clampSample(fl[i]);
+        int16_t rv = clampSample(fr[i]);
         o[0] = (uint8_t)(lv & 0xFF);
         o[1] = (uint8_t)((lv >> 8) & 0xFF);
         o[2] = (uint8_t)(rv & 0xFF);
@@ -2701,7 +2857,6 @@ static bool audioSendPcm(AudioCap& cap, const BYTE* data, UINT32 frames, DWORD f
     }
     return sendAll(cap.sock, out.data(), out.size());
 }
-
 static void audioSetInit(bool ok, const std::string& err) {
     {
         std::lock_guard<std::mutex> lk(g_audioCvMu);
@@ -5033,6 +5188,32 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
     } else if (op == "audio_to_tablet") {
         if (!noArgs()) msg = "audio_to_tablet blocked: invalid args";
         else ok = toggleAudioToTablet(msg);
+    } else if (op == "audio_fx") {
+        if (!argsOk) msg = "audio_fx blocked: invalid args";
+        else if (am.size() == 1) {
+            auto ie = am.find("enabled");
+            auto ip = am.find("profile");
+            if (ie != am.end() && ie->second.type == 3) {
+                ok = audioFxSetEnabled(ie->second.b, msg);
+            } else if (ip != am.end() && ip->second.type == 2 && ip->second.n >= 0 && ip->second.n < AudioFx::kProfileCount &&
+                       std::floor(ip->second.n) == ip->second.n) {
+                ok = audioFxSetProfile((int)ip->second.n, msg);
+            } else {
+                msg = "audio_fx blocked: invalid args";
+            }
+        } else if (am.size() == 2) {
+            auto ie = am.find("effect");
+            auto iv = am.find("value");
+            if (ie != am.end() && iv != am.end() && ie->second.type == 2 && iv->second.type == 2 &&
+                ie->second.n >= 0 && ie->second.n < AudioFx::kEffectCount && std::floor(ie->second.n) == ie->second.n &&
+                iv->second.n >= 0 && iv->second.n <= 100 && std::floor(iv->second.n) == iv->second.n) {
+                ok = audioFxSetEffect((int)ie->second.n, (int)iv->second.n, msg);
+            } else {
+                msg = "audio_fx blocked: invalid args";
+            }
+        } else {
+            msg = "audio_fx blocked: invalid args";
+        }
     } else if (op == "camera_override") {
         if (!noArgs()) msg = "camera_override blocked: invalid args";
         else ok = toggleCameraOverride(msg);
@@ -7973,6 +8154,7 @@ static void doLaunch() {
     sendCameraState();
     sendImmersiveState();
     sendAudioLevel(true);
+    sendAudioFxState();
     g_wantStreaming.store(true);
     bool vs = startVideoStream();
     g_lastLaunchFailed.store(!vs);
@@ -9526,6 +9708,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     MFStartup(MF_VERSION);
     restoreStaleAudioMuteOnStartup();
+    loadAudioFxSettings();
     restoreStaleCameraOverrideOnStartup();
     restoreStaleImmersiveOnStartup();
     timeBeginPeriod(1);

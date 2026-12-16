@@ -31,6 +31,7 @@ interface ControlListener {
     fun onCameraPermissionRequest() {}
     fun onIslandDismiss() {}
     fun onAudioLevel(master: Int, muted: Boolean) {}
+    fun onAudioFxState(enabled: Boolean, profile: Int, values: IntArray) {}
     fun onImmersiveState(active: Boolean) {}
     fun onIslandScroll(steps: Int) {}
     fun onControlDisconnected() {}
@@ -211,6 +212,12 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                     }
                     Proto.T_ISLAND_SCROLL -> if (p.size >= 2) {
                         listener?.onIslandScroll(bb.getShort(0).toInt())
+                    }
+                    Proto.T_AUDIO_FX_STATE -> if (p.size >= 8) {
+                        val fxEnabled = (p[0].toInt() and 0xFF) != 0
+                        val fxProfile = p[1].toInt() and 0xFF
+                        val fxValues = IntArray(5) { i -> (p[2 + i].toInt() and 0xFF).coerceIn(0, 100) }
+                        listener?.onAudioFxState(fxEnabled, fxProfile, fxValues)
                     }
                     else -> Log.d(TAG, "control msg type=${msg.type} len=${p.size}")
                 }
