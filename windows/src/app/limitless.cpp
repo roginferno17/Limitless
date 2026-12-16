@@ -153,7 +153,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 9; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 10; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -304,7 +304,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.3.7", 5);
+            memcpy(hs + 12, "0.3.8", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -430,6 +430,35 @@ static int loadAutoLiteMode() {
 static void saveAutoLiteMode(int enabled) {
     DWORD v = enabled ? 1 : 0;
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"autoLiteMode", REG_DWORD, &v, sizeof(v));
+}
+
+// ============================================================================ Experimental UI themes (Island)
+// Persisted in HKCU\Software\Limitless\islandTheme. 0 = Obsidian/Burgundy, 1 = Violet Glass.
+static constexpr int kIslandThemeCount = 2;
+static const wchar_t* kIslandThemeLabels[2] = {L"OBSIDIAN BURGUNDY", L"VIOLET GLASS"};
+static std::atomic<int> g_islandThemeMode{0};
+static int clampIslandTheme(int t) { return (t >= 0 && t < kIslandThemeCount) ? t : 0; }
+static int loadIslandTheme() {
+    DWORD v = 0, sz = sizeof(v), type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"islandTheme", RRF_RT_REG_DWORD, &type, &v, &sz) == ERROR_SUCCESS) {
+        return clampIslandTheme((int)v);
+    }
+    return 0;
+}
+static void saveIslandTheme(int th) {
+    DWORD v = (DWORD)clampIslandTheme(th);
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"islandTheme", REG_DWORD, &v, sizeof(v));
+}
+static void sendIslandConfig() {
+    uint8_t ic[16] = {};
+    putU16(ic + 0, 500);  // zone center permille
+    putU16(ic + 2, 340);  // zone width permille
+    putU16(ic + 4, 64);   // zone height px
+    putU16(ic + 6, 250);  // hover ms
+    putU16(ic + 8, 400);  // dismiss ms
+    putU16(ic + 10, 220); // anim ms
+    ic[12] = (uint8_t)(clampIslandTheme(g_islandThemeMode.load()) & 0xFF); // Island theme
+    sendCtrl(6, ic, 16);
 }
 static std::string liteReasonText(int mask) {
     int m = mask & 3;
@@ -8851,15 +8880,8 @@ static void doLaunch() {
     uint8_t ping[8];
     putU64(ping, nowUs());
     sendCtrl(1, ping, 8);
-    // island defaults from host
-    uint8_t ic[16] = {};
-    putU16(ic + 0, 500);  // zone center permille
-    putU16(ic + 2, 340);  // zone width permille
-    putU16(ic + 4, 64);   // zone height px
-    putU16(ic + 6, 250);  // hover ms
-    putU16(ic + 8, 400);  // dismiss ms
-    putU16(ic + 10, 220); // anim ms
-    sendCtrl(6, ic, 16);
+    // island config (zone geometry, timing + experimental theme)
+    sendIslandConfig();
     llog("control connected; telSock=" + std::to_string((long long)ts));
     g_app.connected.store(true);
     g_app.mode.store(0);
@@ -8940,6 +8962,7 @@ static constexpr int kBtnSettingsBack = 121;
 static constexpr int kBtnSettingsReset = 122;
 static constexpr int kBtnSettingsApply = 123;
 static constexpr int kBtnAutoLite = 124;
+static constexpr int kBtnThemeFirst = 125;
 static constexpr int kBtnKeybindFirst = 130;
 static bool g_showSettings = false;
 static int g_captureKb = -1;
@@ -8957,6 +8980,17 @@ static D2D1_RECT_F uiAutoLitePillRect(float w) {
 static D2D1_RECT_F uiKeybindRowRect(float w, int i) {
     float top = 272.0f + i * 86.0f;
     return D2D1::RectF(40.0f, top, w - 40.0f, top + 78.0f);
+}
+static D2D1_RECT_F uiThemeRowRect(float w) {
+    return D2D1::RectF(40.0f, 812.0f, w - 40.0f, 902.0f);
+}
+static D2D1_RECT_F uiThemePillRect(float w, int i) {
+    const float bw = 230.0f, bh = 46.0f, gap = 10.0f;
+    const float total = bw * kIslandThemeCount + gap * (kIslandThemeCount - 1);
+    const float x0 = (w - 40.0f - 24.0f) - total;
+    const float y0 = 834.0f;
+    float x = x0 + i * (bw + gap);
+    return D2D1::RectF(x, y0, x + bw, y0 + bh);
 }
 
 static void openSettingsScreen(HWND hwnd) {
@@ -9037,6 +9071,10 @@ static void uiBuildButtons(float w) {
         g_buttons.push_back({kBtnAutoLite, uiAutoLitePillRect(w), liteOn ? L"ENABLED" : L"DISABLED", liteOn ? 2 : 0, true});
         for (int i = 0; i < KB_COUNT; i++) {
             g_buttons.push_back({kBtnKeybindFirst + i, uiKeybindRowRect(w, i), L"", 0, true});
+        }
+        for (int i = 0; i < kIslandThemeCount; i++) {
+            g_buttons.push_back({kBtnThemeFirst + i, uiThemePillRect(w, i), kIslandThemeLabels[i],
+                g_islandThemeMode.load() == i ? 2 : 0, true});
         }
         const float btnY0 = 744.0f, btnY1 = 796.0f;
         g_buttons.push_back({kBtnSettingsReset, D2D1::RectF(40.0f, btnY0, 250.0f, btnY1), L"RESET DEFAULTS", 0, true});
@@ -9255,8 +9293,8 @@ static void uiRender() {
     // ---------------------------------------------------------------- settings / auto lite + keybinds screen
     if (g_showSettings) {
         drawText(L"SETTINGS", D2D1::RectF(m, 96, 320, 112), g_fmtMono.Get(), bOnDim.Get());
-        drawText(L"AUTO LITE & KEYBINDS", D2D1::RectF(m, 112, w - 300, 150), g_fmtTitle.Get(), bOn.Get());
-        drawText(L"AUTO LITE + GLOBAL KEYBINDS  /  CLICK A SHORTCUT TO RECORD  /  ESC CANCELS  /  F-KEYS CAN BE USED ALONE",
+        drawText(L"AUTO LITE, THEMES & KEYBINDS", D2D1::RectF(m, 112, w - 300, 150), g_fmtTitle.Get(), bOn.Get());
+        drawText(L"AUTO LITE + EXPERIMENTAL ISLAND THEMES + GLOBAL KEYBINDS  /  CLICK A SHORTCUT TO RECORD",
                  D2D1::RectF(m, 152, w - m, 170), g_fmtMono.Get(), bOnDim.Get());
         {
             D2D1_RECT_F lr = uiAutoLiteRowRect(w);
@@ -9308,6 +9346,16 @@ static void uiRender() {
                 drawText(label, pill, g_fmtOpt.Get(), bBlack.Get());
             }
         }
+        // Experimental Island themes section
+        {
+            D2D1_RECT_F tr = uiThemeRowRect(w);
+            panel(tr, 20);
+            drawText(L"EXPERIMENTAL THEMES", D2D1::RectF(tr.left + 28, tr.top + 12, tr.left + 380, tr.top + 36), g_fmtMonoMed.Get(), bOn.Get());
+            const wchar_t* thDesc = g_islandThemeMode.load() == 0
+                ? L"LIMITLESS ISLAND: OBSIDIAN / BURGUNDY GLASS"
+                : L"LIMITLESS ISLAND: VIOLET GLASS 3D  /  APPLIED LIVE";
+            drawText(thDesc, D2D1::RectF(tr.left + 28, tr.top + 42, tr.left + 410, tr.top + 68), g_fmtMono.Get(), bOnDim.Get());
+        }
         std::wstring msg;
         bool msgOk = g_settingsMsgOk;
         if (g_captureKb >= 0) {
@@ -9334,6 +9382,33 @@ static void uiRender() {
                 }
                 continue;
             }
+            if (b.id >= kBtnThemeFirst && b.id < kBtnThemeFirst + kIslandThemeCount) {
+                int th = b.id - kBtnThemeFirst;
+                bool sel = g_islandThemeMode.load() == th;
+                bool hot = g_hotButton == b.id;
+                if (sel && th == 1) {
+                    D2D1_GRADIENT_STOP gs[4] = {
+                        {0.0f, col(0xFFF4FF)}, {0.35f, col(0xD9C2FF)}, {0.72f, col(0xA276FF)}, {1.0f, col(0xE05BFF)}
+                    };
+                    ComPtr<ID2D1GradientStopCollection> gsc;
+                    g_rt->CreateGradientStopCollection(gs, 4, &gsc);
+                    ComPtr<ID2D1LinearGradientBrush> gb;
+                    if (SUCCEEDED(g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(b.rect.left, b.rect.top), D2D1::Point2F(b.rect.right, b.rect.bottom)), gsc.Get(), &gb))) {
+                        fillRR(b.rect, 22, gb.Get());
+                    } else {
+                        activePill(b.rect, 22);
+                    }
+                    drawText(b.label, b.rect, g_fmtOpt.Get(), bBlack.Get());
+                } else if (sel) {
+                    activePill(b.rect, 22);
+                    drawText(b.label, b.rect, g_fmtOpt.Get(), bOn.Get());
+                } else {
+                    if (hot) fillRR(b.rect, 22, bCoreHover.Get()); else fillRR(b.rect, 22, bCore.Get());
+                    strokeRR(b.rect, 22, hot ? bPink.Get() : bLine.Get(), hot ? 1.4f : 1.0f);
+                    drawText(b.label, b.rect, g_fmtOpt.Get(), hot ? bText.Get() : bDim.Get());
+                }
+                continue;
+            }
             if (b.id != kBtnSettingsBack && b.id != kBtnSettingsReset && b.id != kBtnSettingsApply) continue;
             bool hot = g_hotButton == b.id;
             if (b.id == kBtnSettingsApply) {
@@ -9348,7 +9423,7 @@ static void uiRender() {
                 drawText(b.label, b.rect, g_fmtOpt.Get(), hot ? bText.Get() : bDim.Get());
             }
         }
-        drawText(L"AUTO LITE SETTING + SHORTCUTS ARE SAVED TO HKCU\\Software\\Limitless AND APPLIED IMMEDIATELY.",
+        drawText(L"AUTO LITE, THEMES + SHORTCUTS ARE SAVED TO HKCU\\Software\\Limitless AND APPLIED IMMEDIATELY.",
                  D2D1::RectF(m, 916, w - m, 940), g_fmtHint.Get(), bFaint.Get());
         HRESULT hrS = g_rt->EndDraw();
         if (hrS == D2DERR_RECREATE_TARGET) g_rt.Reset();
@@ -10119,6 +10194,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         applyPowerSync("auto lite setting", false);
                         g_settingsMsg = next ? "AUTO LITE MODE ENABLED - SAVED AND APPLIED" : "AUTO LITE MODE DISABLED - SAVED AND APPLIED";
                         g_settingsMsgOk = true;
+                    } else if (id >= kBtnThemeFirst && id < kBtnThemeFirst + kIslandThemeCount) {
+                        int th = clampIslandTheme(id - kBtnThemeFirst);
+                        g_islandThemeMode.store(th);
+                        saveIslandTheme(th);
+                        sendIslandConfig();
+                        g_settingsMsg = th == 1 ? "ISLAND THEME: VIOLET GLASS (EXPERIMENTAL) - APPLIED LIVE"
+                                                : "ISLAND THEME: OBSIDIAN BURGUNDY - APPLIED LIVE";
+                        g_settingsMsgOk = true;
+                        llog(std::string("theme: island -> ") + (th == 1 ? "VIOLET GLASS (experimental)" : "OBSIDIAN BURGUNDY"));
+                        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
                     } else if (id >= kBtnKeybindFirst && id < kBtnKeybindFirst + KB_COUNT) {
                         g_captureKb = id - kBtnKeybindFirst;
                         g_settingsMsg.clear();
@@ -10381,6 +10466,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_app.resolutionMode.store(loadResolutionMode());
     g_app.acOnline.store(queryAcOnline());
     g_autoLiteEnabled.store(loadAutoLiteMode());
+    g_islandThemeMode.store(loadIslandTheme());
     g_liteTestMask = 0;
     {
         wchar_t lb[32] = {};

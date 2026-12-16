@@ -344,8 +344,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         }
     }
 
-    override fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int) {
-        runOnUiThread { island.configure(zoneCenterPermille, zoneWidthPermille, zoneHeightPx, hoverMs, dismissMs, animMs) }
+    override fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int, theme: Int) {
+        runOnUiThread { island.configure(zoneCenterPermille, zoneWidthPermille, zoneHeightPx, hoverMs, dismissMs, animMs, theme) }
     }
 
     override fun onControlDisconnected() {

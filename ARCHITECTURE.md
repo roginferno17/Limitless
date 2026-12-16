@@ -154,7 +154,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.3.7 (versionCode 9; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.3.8 (versionCode 10; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms),
@@ -177,7 +177,11 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   collapse/hidden while unchanged), live header and hover/pressed overlays, uniform scale+fade content morph
   inside the rounded clip (no sliced cards/text), spring-driven shell/mixer states, and panel-only partial
   invalidation; measured open/close cycle jank dropped from ~30% to ~0.4% with zero slow bitmap uploads on
-  steady cycles (BENCHMARKS Session 52). Measured impact and methodology are in `BENCHMARKS.md` Session 49.
+  steady cycles (BENCHMARKS Session 52). **Session 53 (experimental themes)**: heavy Violet Glass content/shell
+  rendering moved to a coalescing background worker with pooled bitmaps (`VioletGlassRenderer` instances +
+  thread-local `Art`/`Icons` paints), hidden-idle prewarm and hidden GPU warm-up frame; UI animation `onDraw`
+  measured 1-5 ms while worker snapshot render ~39 ms warm and shell ~31 ms off-thread (BENCHMARKS Session 53).
+  Measured impact and methodology are in `BENCHMARKS.md` Session 49.
 - **Tablet orientation sync**: `Orientation` message 109 drives `applyTabletOrientation()` -> `applyDisplayTransition()`
   on the host UI thread: stops the video worker, switches the VDD between landscape and portrait at the selected
   resolution (balanced `1920x1200 <-> 1200x1920`, max `2560x1600 <-> 1600x2560` at `1920,0`) via `ChangeDisplaySettingsEx`
@@ -351,6 +355,25 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   collapses it and passes the same tap through to the underlying UI. Never steals focus; unhooks on
   collapse/dismiss/disconnect/host exit; collapses after dismiss timer, outside tap or 9 s touch idle. Touch/PC drag
   updates throttle RPC/brightness (~45/30 ms) and dedupe identical values.
+- **Experimental themes + Violet Glass Island theme (Session 53)**: host **SETTINGS** now includes an
+  `EXPERIMENTAL THEMES` row with `OBSIDIAN BURGUNDY` (default theme 0) and `VIOLET GLASS` (experimental theme 1);
+  selection persists in `HKCU\Software\Limitless\islandTheme`, sends immediately over `IslandConfig` byte 12
+  (`u8 theme; u8 reserved[3]`, same 16-byte payload, old clients ignore it) and re-sends on every connect. Tablet
+  `configure(... theme)` stores `islandTheme`, invalidates caches and re-renders live. Violet Glass (`ui/VioletGlass.kt`
+  `VioletGlassRenderer` + `ui/VioletRender.kt`) styles every Island element after the reference violet glassmorphism
+  artwork: chunky rounded dark-violet glass slabs with thick layered refractive walls (dark optical band, icy
+  white-cyan outer rim, cyan->lilac->pink inner refracted rim, bright top-left curved glints + corner star glints,
+  diagonal sheen, colored outer bloom and deep purple shadows), glossy circular glass orbs with clear housing rings
+  for the six quick tiles/master mute/app mute, frosted white-lilac active pills for selected tabs/mixer toggle,
+  violet glass capsule sliders with luminous lilac fills and glowing inline icons, gradient dividers, subtle
+  lavender botanical sprigs/blossoms in the expanded mixer and drifting star sparkles in the shell. Rendering is
+  off-thread: `VioletPanelData` snapshots (mode, quick states, slider values/drags, mixer apps/overrides) are built
+  on the UI thread and rendered by a coalescing `LimitlessIslandRender` worker (`VioletRender.renderPanel`) into
+  pooled ARGB bitmaps; shell frames are also pre-rendered off-thread. Hidden-idle prewarm debounces 120 ms after
+  content changes, `Art`/`Icons` use thread-local Paints so UI and worker can draw concurrently, and a tiny hidden
+  warm-up frame compiles GPU shaders/uploads the snapshot texture before first open. Hover/pressed overlays remain
+  lightweight live UI drawing (`hotOutline`/`hotTileOverlay`/orb/pill/panel accents) and the default Obsidian theme
+  keeps its existing synchronous cache path untouched.
 - Pointer Bridge (video suspended): PC pointer events over the confirmed Tablet/VDD display are forwarded as
   schema-fixed `Touch` packets into the Control Deck view (`DashboardView.remoteTouch`); no extra hook is installed.
 
@@ -408,7 +431,7 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 9 / 0.3.7), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 10 / 0.3.8), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -425,12 +448,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 9, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 10, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.3.7 / versionCode 9; handshake appVersion string updated to 0.3.7.
+  app version is 0.3.8 / versionCode 10; handshake appVersion string updated to 0.3.8.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
