@@ -1650,6 +1650,7 @@ struct LastClickState {
     std::atomic<int> doubleClick{0}; // true when this click repeated the previous click point within 600 ms
 };
 static LastClickState g_lastClick;
+static HANDLE g_clickWake = nullptr; // auto-reset event: wakes placement polling immediately on a new click
 static std::atomic<uint64_t> g_clickInjectGuardNs{0}; // ignore synthetic cursor-thread clicks caused by our own touch injection
 static std::atomic<uint64_t> g_escapeNs{0};           // last Escape key edge (pressed after a click cancels its placement intent)
 static std::atomic<uint64_t> g_deckLaunchNs{0};
@@ -1747,6 +1748,7 @@ static void recordLaunchClick(POINT pt) {
     g_lastClick.y.store(pt.y);
     g_lastClick.doubleClick.store(repeated ? 1 : 0);
     g_lastClick.ns.store(now);
+    if (g_clickWake) SetEvent(g_clickWake);
 }
 
 static void setDeckLaunchIntent() {
@@ -1814,8 +1816,62 @@ static bool monitorAtPoint(POINT pt, MONITORINFOEXW& mi, HMONITOR& hmOut) {
 
 enum class MoveResult { AlreadyOnTarget, Moved, Failed };
 
-// Moves a window so it is fully inside the work area of the monitor containing `source`.
-static MoveResult moveWindowToTarget(HWND hwnd, POINT source) {
+struct WindowTargetPlan {
+    RECT visibleTo{};   // window rect at the end of the slide (maximized extended frame when maximize=true)
+    RECT finalNormal{}; // normal placement rect stored when maximizing on the target display
+    POINT targetCenter{};
+    bool maximize = false;
+    bool unmaximizeFirst = false;
+    bool crossMonitor = false;
+    int refreshHz = 120; // highest refresh of source/target display for frame pacing
+    bool crossDpi = false;
+    int srcDpi = 96;
+    int dstDpi = 96;
+};
+
+static int displayRefreshHzForDevice(const wchar_t* device) {
+    if (!device || !*device) return 0;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &dm)) return 0;
+    int hz = (int)dm.dmDisplayFrequency;
+    return (hz >= 30 && hz <= 480) ? hz : 0;
+}
+
+static int monitorRefreshHz(HMONITOR hm) {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hm || !GetMonitorInfoW(hm, &mi)) return 0;
+    return displayRefreshHzForDevice(mi.szDevice);
+}
+
+static int monitorDpi(HMONITOR hm) {
+    if (!hm) return 96;
+    using Fn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static Fn fn = []() -> Fn {
+        HMODULE mod = GetModuleHandleW(L"shcore.dll");
+        if (!mod) mod = LoadLibraryW(L"shcore.dll");
+        return mod ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(mod, "GetDpiForMonitor"))) : nullptr;
+    }();
+    if (fn) {
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(fn(hm, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx >= 48 && dx <= 960) return (int)dx;
+    }
+    return 96;
+}
+
+static int windowDpi(HWND hwnd) {
+    if (hwnd) {
+        UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi >= 48 && dpi <= 960) return (int)dpi;
+    }
+    HMONITOR hm = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    return monitorDpi(hm);
+}
+
+// Computes where a window should go so it is fully inside the target monitor's work area.
+// The caller feeds the plan into the smooth window animator (or skips when already on target).
+static MoveResult evaluateWindowTarget(HWND hwnd, POINT source, WindowTargetPlan& plan) {
     if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return MoveResult::Failed;
     MONITORINFOEXW mi{};
     HMONITOR targetHm = nullptr;
@@ -1830,12 +1886,28 @@ static MoveResult moveWindowToTarget(HWND hwnd, POINT source) {
     bool zoomed = IsZoomed(hwnd) != FALSE;
     bool within = wr.left >= work.left && wr.top >= work.top && wr.right <= work.right && wr.bottom <= work.bottom;
     if (sameMon && (zoomed || within)) return MoveResult::AlreadyOnTarget;
+    int srcDpi = windowDpi(hwnd);
+    int dstDpi = monitorDpi(targetHm);
+    // Cross-DPI moves keep the same logical (apparent) size, like Windows' own per-monitor DPI
+    // behavior: the target physical size scales with the destination monitor DPI.
+    double dpiScale = (!sameMon && srcDpi > 0 && dstDpi > 0) ? (double)dstDpi / (double)srcDpi : 1.0;
     int w = wr.right - wr.left, h = wr.bottom - wr.top;
     if (w < 200) w = 800;
     if (h < 120) h = 600;
-    int nw = std::min(w, workW), nh = std::min(h, workH);
+    int nw = std::min(std::max(1, (int)std::lround(w * dpiScale)), workW);
+    int nh = std::min(std::max(1, (int)std::lround(h * dpiScale)), workH);
     int nx = work.left + (workW - nw) / 2;
     int ny = work.top + (workH - nh) / 2;
+    plan = WindowTargetPlan{};
+    plan.crossMonitor = !sameMon;
+    plan.crossDpi = !sameMon && srcDpi != dstDpi;
+    plan.srcDpi = srcDpi;
+    plan.dstDpi = dstDpi;
+    plan.targetCenter = POINT{work.left + workW / 2, work.top + workH / 2};
+    int srcHz = monitorRefreshHz(curHm);
+    int dstHz = monitorRefreshHz(targetHm);
+    int hz = std::max(srcHz, dstHz);
+    plan.refreshHz = hz >= 30 ? std::clamp(hz, 60, 240) : 120;
     if (zoomed) {
         WINDOWPLACEMENT wp{};
         wp.length = sizeof(wp);
@@ -1843,26 +1915,367 @@ static MoveResult moveWindowToTarget(HWND hwnd, POINT source) {
             RECT normal = wp.rcNormalPosition;
             int rw = normal.right - normal.left, rh = normal.bottom - normal.top;
             if (rw >= 200 && rh >= 120) {
-                nw = std::min(rw, workW);
-                nh = std::min(rh, workH);
+                int snw = std::max(1, (int)std::lround(rw * dpiScale));
+                int snh = std::max(1, (int)std::lround(rh * dpiScale));
+                nw = std::min(snw, workW);
+                nh = std::min(snh, workH);
                 nx = work.left + (workW - nw) / 2;
                 ny = work.top + (workH - nh) / 2;
             }
-            wp.rcNormalPosition = RECT{nx, ny, nx + nw, ny + nh};
-            wp.showCmd = SW_SHOWMAXIMIZED;
-            wp.flags = 0;
-            SetWindowPlacement(hwnd, &wp);
-            if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == targetHm) return MoveResult::Moved;
         }
-        // Fallback for frames that ignore cross-monitor SetWindowPlacement.
-        ShowWindow(hwnd, SW_RESTORE);
-        BOOL ok = SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(hwnd, SW_MAXIMIZE);
-        return ok ? MoveResult::Moved : MoveResult::Failed;
+        plan.finalNormal = RECT{nx, ny, nx + nw, ny + nh};
+        plan.maximize = true;
+        plan.unmaximizeFirst = IsZoomed(hwnd) != FALSE;
+        // Match the invisible-frame overshoot of a maximized window on the target work area (at the
+        // target DPI) so the final maximize lands with no visible snap.
+        MONITORINFOEXW srcMi{};
+        srcMi.cbSize = sizeof(srcMi);
+        long ml = 0, mt = 0, mr = 0, mb = 0;
+        if (curHm && GetMonitorInfoW(curHm, &srcMi)) {
+            const RECT& sw = srcMi.rcWork;
+            ml = std::clamp<long>((long)sw.left - (long)wr.left, 0, 48);
+            mt = std::clamp<long>((long)sw.top - (long)wr.top, 0, 48);
+            mr = std::clamp<long>((long)wr.right - (long)sw.right, 0, 48);
+            mb = std::clamp<long>((long)wr.bottom - (long)sw.bottom, 0, 48);
+        }
+        long tml = (long)std::lround(ml * dpiScale), tmt = (long)std::lround(mt * dpiScale);
+        long tmr = (long)std::lround(mr * dpiScale), tmb = (long)std::lround(mb * dpiScale);
+        plan.visibleTo = RECT{work.left - tml, work.top - tmt, work.right + tmr, work.bottom + tmb};
+        return MoveResult::Moved;
     }
-    return SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE) != FALSE
-               ? MoveResult::Moved
-               : MoveResult::Failed;
+    plan.finalNormal = RECT{nx, ny, nx + nw, ny + nh};
+    plan.visibleTo = plan.finalNormal;
+    plan.maximize = false;
+    return MoveResult::Moved;
+}
+
+// ---------------------------------------------------------------- smooth window move animator
+// Cross-display window moves (taskbar activation/new-window placement) slide/resize with a
+// 120 Hz easeInOutCubic tween instead of snapping. SetWindowPos/SetWindowPlacement are the only
+// APIs used (documented Win32, no hooks/injection); the animation is a separate high-resolution
+// thread so placement/UIA polling can never stutter the motion.
+struct WindowAnimJob {
+    HWND hwnd = nullptr;
+    uint64_t id = 0;
+    uint64_t startNs = 0;
+    uint64_t lastFrameNs = 0;
+    uint64_t progressNs = 0;
+    uint64_t nextFrameNs = 0;
+    uint64_t durNs = 260000000ULL;
+    uint64_t periodNs = 8333333ULL;
+    RECT from{};
+    RECT to{};
+    RECT finalNormal{};
+    POINT targetCenter{};
+    bool maximize = false;
+    bool unmaximizeFirst = false;
+    bool crossDpi = false;
+    bool dpiSwitched = false;
+    int srcDpi = 96;
+    int dstDpi = 96;
+    int lastDpi = 0;
+    uint64_t switchProgressNs = 0;
+    bool started = false;
+    int frames = 0;
+    uint64_t clickStamp = 0;
+    std::string title;
+    std::string why;
+};
+static std::mutex g_winAnimMu;
+static std::unordered_map<HWND, WindowAnimJob> g_winAnims;
+static std::atomic<uint64_t> g_winAnimSeq{1};
+static HANDLE g_winAnimWake = nullptr;
+static std::atomic<int> g_winAnimActive{0};
+
+static std::string winRectStr(const RECT& r) {
+    return std::to_string(r.left) + "," + std::to_string(r.top) + "-" + std::to_string(r.right) + "," + std::to_string(r.bottom);
+}
+
+static bool isWindowAnimating(HWND hwnd) {
+    if (!hwnd) return false;
+    std::lock_guard<std::mutex> lk(g_winAnimMu);
+    return g_winAnims.find(hwnd) != g_winAnims.end();
+}
+
+static bool submitWindowMoveAnimation(HWND hwnd, const WindowTargetPlan& plan, const RECT& from,
+                                      uint64_t clickStamp, const char* why, uint64_t durNs) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t title[256] = {};
+    GetWindowTextW(hwnd, title, 255);
+    WindowAnimJob job;
+    job.hwnd = hwnd;
+    job.id = g_winAnimSeq.fetch_add(1);
+    job.durNs = durNs;
+    job.from = from;
+    job.to = plan.visibleTo;
+    job.finalNormal = plan.finalNormal;
+    job.targetCenter = plan.targetCenter;
+    job.maximize = plan.maximize;
+    job.unmaximizeFirst = plan.unmaximizeFirst;
+    job.crossDpi = plan.crossDpi;
+    job.srcDpi = plan.srcDpi;
+    job.dstDpi = plan.dstDpi;
+    job.lastDpi = plan.srcDpi;
+    int hz = plan.refreshHz >= 30 ? std::clamp(plan.refreshHz, 60, 240) : 120;
+    job.periodNs = (uint64_t)(1000000000.0 / (double)hz);
+    job.clickStamp = clickStamp;
+    job.title = wideToUtf8Small(title);
+    job.why = why ? why : "";
+    bool retarget = false;
+    {
+        std::lock_guard<std::mutex> lk(g_winAnimMu);
+        retarget = g_winAnims.find(hwnd) != g_winAnims.end();
+        g_winAnims[hwnd] = job;
+        g_winAnimActive.store((int)g_winAnims.size());
+    }
+    if (g_winAnimWake) SetEvent(g_winAnimWake);
+    llog("window anim: start '" + job.title + "' " + winRectStr(from) + " -> " + winRectStr(job.to) +
+         (job.maximize ? " [max]" : "") + " " + std::to_string(durNs / 1000000ULL) + "ms" +
+         (retarget ? " retarget" : "") + " (" + job.why + ")");
+    return true;
+}
+
+static float winAnimEase(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t < 0.5f ? 4.0f * t * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 3.0f) * 0.5f;
+}
+
+static RECT winAnimLerpRect(const RECT& a, const RECT& b, float e) {
+    RECT r{};
+    r.left = (LONG)std::lround(a.left + (b.left - a.left) * e);
+    r.top = (LONG)std::lround(a.top + (b.top - a.top) * e);
+    r.right = (LONG)std::lround(a.right + (b.right - a.right) * e);
+    r.bottom = (LONG)std::lround(a.bottom + (b.bottom - a.bottom) * e);
+    return r;
+}
+
+static MoveResult requestAnimatedWindowMove(HWND hwnd, POINT source, const char* why, uint64_t clickStamp) {
+    if (!hwnd || !IsWindow(hwnd)) return MoveResult::Failed;
+    if (isWindowAnimating(hwnd)) return MoveResult::AlreadyOnTarget;
+    WindowTargetPlan plan;
+    MoveResult mr = evaluateWindowTarget(hwnd, source, plan);
+    if (mr != MoveResult::Moved) return mr;
+    RECT from{};
+    if (!GetWindowRect(hwnd, &from)) return MoveResult::Failed;
+    uint64_t durNs = plan.crossMonitor ? 250000000ULL : 190000000ULL;
+    if (!submitWindowMoveAnimation(hwnd, plan, from, clickStamp, why, durNs)) return MoveResult::Failed;
+    return MoveResult::Moved;
+}
+
+static void windowAnimThread() {
+    setCurrentThreadName(L"WinAnim");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!hTimer) hTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    struct Frame {
+        HWND hwnd = nullptr;
+        RECT rect{};
+        RECT from{};
+        RECT finalNormal{};
+        POINT targetCenter{};
+        uint64_t startNs = 0;
+        bool first = false;
+        bool unmaximizeFirst = false;
+        bool finish = false;
+        bool maximize = false;
+        int frameNo = 0;
+        std::string title;
+        std::string why;
+    };
+    while (g_app.running.load()) {
+        uint64_t now = nowNs();
+        std::vector<Frame> frames;
+        std::vector<std::string> cancelLogs;
+        uint64_t nextDueNs = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_winAnimMu);
+            for (auto it = g_winAnims.begin(); it != g_winAnims.end();) {
+                WindowAnimJob& job = it->second;
+                if (!IsWindow(job.hwnd) || !IsWindowVisible(job.hwnd) || IsIconic(job.hwnd) || IsHungAppWindow(job.hwnd)) {
+                    cancelLogs.push_back("window anim: cancelled '" + job.title + "' (window gone/minimized/hung)");
+                    it = g_winAnims.erase(it);
+                    continue;
+                }
+                if (!job.started) {
+                    job.started = true;
+                    job.startNs = now;
+                    job.lastFrameNs = now;
+                    job.progressNs = 0;
+                    job.nextFrameNs = now;
+                }
+                if (job.crossDpi) {
+                    int winDpi = windowDpi(job.hwnd);
+                    if (winDpi != job.lastDpi) {
+                        job.lastDpi = winDpi;
+                        if (winDpi == job.dstDpi && !job.dpiSwitched) {
+                            job.dpiSwitched = true;
+                            job.switchProgressNs = job.progressNs;
+                        }
+                    }
+                }
+                if (now >= job.nextFrameNs) {
+                    // Integrate animation time per applied frame with a capped step: if the target
+                    // app stalls briefly (e.g. WM_DPICHANGED UI rescale) the motion pauses smoothly
+                    // and resumes instead of jumping ahead to catch up with wall-clock time.
+                    if (job.frames > 0 && now > job.lastFrameNs) {
+                        uint64_t dt = now - job.lastFrameNs;
+                        uint64_t cap = job.periodNs + job.periodNs / 4;
+                        job.progressNs += std::min(dt, cap);
+                    }
+                    job.lastFrameNs = now;
+                    double t = job.durNs > 0 ? (double)job.progressNs / (double)job.durNs : 1.0;
+                    bool interrupted = job.clickStamp && g_lastClick.ns.load() != job.clickStamp &&
+                                       now > job.startNs + 50000000ULL;
+                    bool finish = t >= 1.0 || interrupted;
+                    if (finish) t = 1.0;
+                    float e = winAnimEase((float)t);
+                    RECT tween = winAnimLerpRect(job.from, job.to, e);
+                    if (job.crossDpi) {
+                        // Keep the source physical size until Windows switches the window to the
+                        // destination monitor DPI. Apps apply WM_DPICHANGED's suggested rect
+                        // (current rect x DPI ratio, same top-left); after that, morph smoothly
+                        // from the scaled source size to the destination rect (they match for
+                        // ordinary clamped/windowed moves; maximized moves converge over the
+                        // remaining flight instead of snapping).
+                        LONG left = (LONG)std::lround(job.from.left + (job.to.left - job.from.left) * e);
+                        LONG top = (LONG)std::lround(job.from.top + (job.to.top - job.from.top) * e);
+                        double fromW = (double)(job.from.right - job.from.left);
+                        double fromH = (double)(job.from.bottom - job.from.top);
+                        double toW = (double)(job.to.right - job.to.left);
+                        double toH = (double)(job.to.bottom - job.to.top);
+                        double sw = fromW, sh = fromH;
+                        if (job.dpiSwitched) {
+                            double ratio = job.srcDpi > 0 ? (double)job.dstDpi / (double)job.srcDpi : 1.0;
+                            double s0w = fromW * ratio, s0h = fromH * ratio;
+                            double f = 1.0;
+                            if (!finish) {
+                                uint64_t total = job.durNs > job.switchProgressNs ? job.durNs - job.switchProgressNs : 1;
+                                uint64_t doneP = job.progressNs > job.switchProgressNs ? job.progressNs - job.switchProgressNs : 0;
+                                f = std::clamp((double)doneP / (double)total, 0.0, 1.0);
+                                f = f * f * (3.0 - 2.0 * f);
+                            }
+                            sw = s0w + (toW - s0w) * f;
+                            sh = s0h + (toH - s0h) * f;
+                        }
+                        LONG rw = std::max<LONG>(1, (LONG)std::lround(sw));
+                        LONG rh = std::max<LONG>(1, (LONG)std::lround(sh));
+                        tween = RECT{left, top, left + rw, top + rh};
+                        if (finish) tween = job.to;
+                    }
+                    Frame f;
+                    f.hwnd = job.hwnd;
+                    f.rect = tween;
+                    f.from = job.from;
+                    f.finalNormal = job.finalNormal;
+                    f.targetCenter = job.targetCenter;
+                    f.startNs = job.startNs;
+                    f.first = job.frames == 0;
+                    f.unmaximizeFirst = job.unmaximizeFirst;
+                    f.finish = finish;
+                    f.maximize = job.maximize;
+                    f.frameNo = job.frames;
+                    f.title = job.title;
+                    f.why = job.why;
+                    job.frames++;
+                    frames.push_back(f);
+                    if (finish) {
+                        it = g_winAnims.erase(it);
+                        continue;
+                    }
+                    job.nextFrameNs = now + job.periodNs;
+                }
+                if (!nextDueNs || job.nextFrameNs < nextDueNs) nextDueNs = job.nextFrameNs;
+                ++it;
+            }
+            g_winAnimActive.store((int)g_winAnims.size());
+        }
+        for (auto& s : cancelLogs) llog(s);
+        for (Frame& f : frames) {
+            if (!IsWindow(f.hwnd) || !IsWindowVisible(f.hwnd) || IsHungAppWindow(f.hwnd)) continue;
+            if (f.first && f.unmaximizeFirst) {
+                // Convert a maximized window to normal at its current maximized visible rect in the
+                // same tick so the slide starts without a resize flash.
+                WINDOWPLACEMENT wp{};
+                wp.length = sizeof(wp);
+                if (GetWindowPlacement(f.hwnd, &wp)) {
+                    wp.flags = 0;
+                    wp.showCmd = SW_SHOWNORMAL;
+                    wp.rcNormalPosition = f.from;
+                    SetWindowPlacement(f.hwnd, &wp);
+                }
+                SetWindowPos(f.hwnd, nullptr, f.from.left, f.from.top,
+                             f.from.right - f.from.left, f.from.bottom - f.from.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+            int w = f.rect.right - f.rect.left, h = f.rect.bottom - f.rect.top;
+            if (w < 40 || h < 30) continue;
+            if (f.finish) {
+                if (f.maximize) {
+                    // The tween already grew the unmaximized frame to the target work area extents.
+                    // Enter the maximized state directly so the window never flashes through the
+                    // smaller centered normal rect that SetWindowPlacement(SW_SHOWMAXIMIZED) applies.
+                    if (!IsZoomed(f.hwnd)) ShowWindow(f.hwnd, SW_MAXIMIZE);
+                    WINDOWPLACEMENT wp{};
+                    wp.length = sizeof(wp);
+                    if (GetWindowPlacement(f.hwnd, &wp)) {
+                        if (wp.rcNormalPosition.left != f.finalNormal.left ||
+                            wp.rcNormalPosition.top != f.finalNormal.top ||
+                            wp.rcNormalPosition.right != f.finalNormal.right ||
+                            wp.rcNormalPosition.bottom != f.finalNormal.bottom) {
+                            wp.flags = 0;
+                            wp.showCmd = SW_SHOWMAXIMIZED;
+                            wp.rcNormalPosition = f.finalNormal;
+                            SetWindowPlacement(f.hwnd, &wp);
+                        }
+                    }
+                    HMONITOR targetHm = MonitorFromPoint(f.targetCenter, MONITOR_DEFAULTTONEAREST);
+                    if (targetHm && MonitorFromWindow(f.hwnd, MONITOR_DEFAULTTONEAREST) != targetHm) {
+                        ShowWindow(f.hwnd, SW_RESTORE);
+                        SetWindowPos(f.hwnd, nullptr, f.finalNormal.left, f.finalNormal.top,
+                                     f.finalNormal.right - f.finalNormal.left, f.finalNormal.bottom - f.finalNormal.top,
+                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                        ShowWindow(f.hwnd, SW_MAXIMIZE);
+                    }
+                } else {
+                    SetWindowPos(f.hwnd, nullptr, f.rect.left, f.rect.top, w, h,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                }
+                RECT done{};
+                GetWindowRect(f.hwnd, &done);
+                uint64_t spanMs = (nowNs() - f.startNs) / 1000000ULL;
+                llog("window anim: done '" + f.title + "' " + winRectStr(done) + " frames=" + std::to_string(f.frameNo + 1) +
+                     " " + std::to_string(spanMs) + "ms" + (f.maximize ? " [max]" : "") + " (" + f.why + ")");
+            } else if (!f.first || !f.unmaximizeFirst) {
+                // Synchronous moves give back-pressure: a busy app slows the tween evenly instead of
+                // building a backlog of queued async positions that would snap at the end.
+                SetWindowPos(f.hwnd, nullptr, f.rect.left, f.rect.top, w, h,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+            }
+        }
+        if (!g_app.running.load()) break;
+        if (g_winAnimWake && hTimer) {
+            if (nextDueNs) {
+                uint64_t cur = nowNs();
+                uint64_t delayNs = nextDueNs > cur ? nextDueNs - cur : 1000000ULL;
+                LARGE_INTEGER due{};
+                due.QuadPart = -(LONGLONG)std::max<uint64_t>(delayNs / 100ULL, 1);
+                SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE);
+                HANDLE waits[2] = {g_winAnimWake, hTimer};
+                WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            } else {
+                WaitForSingleObject(g_winAnimWake, 250);
+            }
+        } else {
+            Sleep(nextDueNs ? 1 : 10);
+        }
+    }
+    if (hTimer) CloseHandle(hTimer);
+    std::lock_guard<std::mutex> lk(g_winAnimMu);
+    g_winAnims.clear();
+    g_winAnimActive.store(0);
 }
 
 // Window teleport: move the currently focused app/game window to the other display (Laptop <-> Tablet),
@@ -1970,8 +2383,11 @@ static bool teleportFocusedWindow(std::string& msg) {
     double cyFrac = ((ref.top + ref.bottom) * 0.5 - srcWork.top) / (double)srcH;
     cxFrac = std::clamp(cxFrac, 0.08, 0.92);
     cyFrac = std::clamp(cyFrac, 0.08, 0.92);
-    int nw = std::min(refW, dstW);
-    int nh = std::min(refH, dstH);
+    int srcDpi = windowDpi(fg);
+    int dstDpi = monitorDpi(dstHm);
+    double dpiScale = (srcDpi > 0 && dstDpi > 0) ? (double)dstDpi / (double)srcDpi : 1.0;
+    int nw = std::min(std::max(1, (int)std::lround(refW * dpiScale)), dstW);
+    int nh = std::min(std::max(1, (int)std::lround(refH * dpiScale)), dstH);
     // For maximized windows preserve the normal size proportionally when it does not fit the target.
     if (zoomed) {
         double wFrac = std::clamp(refW / (double)srcW, 0.25, 1.0);
@@ -1987,26 +2403,31 @@ static bool teleportFocusedWindow(std::string& msg) {
     nx = std::clamp(nx, (int)dstWork.left, (int)std::max((LONG)dstWork.left, (LONG)dstWork.right - nw));
     ny = std::clamp(ny, (int)dstWork.top, (int)std::max((LONG)dstWork.top, (LONG)dstWork.bottom - nh));
     RECT newNormal{nx, ny, nx + nw, ny + nh};
-    WINDOWPLACEMENT np = wp;
-    np.length = sizeof(np);
-    np.flags = 0;
-    np.showCmd = zoomed ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
-    np.rcNormalPosition = newNormal;
-    BOOL placed = SetWindowPlacement(fg, &np);
-    bool arrived = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == dstHm;
-    if (!arrived && zoomed) {
-        // Some frames ignore cross-monitor SetWindowPlacement with SW_SHOWMAXIMIZED; restore -> move -> maximize.
-        ShowWindow(fg, SW_RESTORE);
-        SetWindowPos(fg, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(fg, SW_MAXIMIZE);
-        arrived = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == dstHm;
-    } else if (!arrived && !zoomed) {
-        SetWindowPos(fg, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
-        arrived = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == dstHm;
+    WindowTargetPlan plan;
+    plan.crossMonitor = true;
+    plan.crossDpi = srcDpi != dstDpi;
+    plan.srcDpi = srcDpi;
+    plan.dstDpi = dstDpi;
+    plan.targetCenter = POINT{dstWork.left + dstW / 2, dstWork.top + dstH / 2};
+    int hz = std::max(displayRefreshHzForDevice(srcMi.szDevice), displayRefreshHzForDevice(dstMi.szDevice));
+    plan.refreshHz = hz >= 30 ? std::clamp(hz, 60, 240) : 120;
+    plan.finalNormal = newNormal;
+    plan.maximize = zoomed;
+    if (zoomed) {
+        long ml = std::clamp<long>((long)srcWork.left - (long)wr.left, 0, 48);
+        long mt = std::clamp<long>((long)srcWork.top - (long)wr.top, 0, 48);
+        long mr = std::clamp<long>((long)wr.right - (long)srcWork.right, 0, 48);
+        long mb = std::clamp<long>((long)wr.bottom - (long)srcWork.bottom, 0, 48);
+        long tml = (long)std::lround(ml * dpiScale), tmt = (long)std::lround(mt * dpiScale);
+        long tmr = (long)std::lround(mr * dpiScale), tmb = (long)std::lround(mb * dpiScale);
+        plan.visibleTo = RECT{dstWork.left - tml, dstWork.top - tmt, dstWork.right + tmr, dstWork.bottom + tmb};
+        plan.unmaximizeFirst = IsZoomed(fg) != FALSE;
+    } else {
+        plan.visibleTo = newNormal;
     }
-    if (!arrived) {
-        msg = "window teleport failed (elevated/app window?)";
-        llog("window teleport: FAILED placed=" + std::to_string((int)placed) + " hwnd=" + std::to_string((uintptr_t)fg));
+    if (!submitWindowMoveAnimation(fg, plan, wr, 0, "teleport", 300000000ULL)) {
+        msg = "window teleport failed";
+        llog("window teleport: FAILED submit hwnd=" + std::to_string((uintptr_t)fg));
         return false;
     }
     if (GetForegroundWindow() != fg) SetForegroundWindow(fg);
@@ -2084,25 +2505,56 @@ static TaskbarButtonHit queryTaskbarButton(POINT pt, HWND tray, IUIAutomation* u
     if (!tray || !uia) return hit;
     ComPtr<IUIAutomationElement> root;
     if (FAILED(uia->ElementFromHandle(tray, &root)) || !root) return hit;
-    ComPtr<IUIAutomationCondition> cond;
-    if (FAILED(uia->CreateTrueCondition(&cond)) || !cond) return hit;
+    ComPtr<IUIAutomationCondition> trueCond;
+    if (FAILED(uia->CreateTrueCondition(&trueCond)) || !trueCond) return hit;
+    ComPtr<IUIAutomationCondition> cond = trueCond;
+    // Taskbar app/Start/Search buttons are ControlType Button; prune pane/non-button descendants
+    // to shrink the cross-process payload. If a shell build exposes none, fall back to all nodes.
+    VARIANT btnVar{};
+    btnVar.vt = VT_I4;
+    btnVar.lVal = UIA_ButtonControlTypeId;
+    ComPtr<IUIAutomationCondition> btnCond;
+    bool pruned = SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, btnVar, &btnCond)) && btnCond;
+    if (pruned) cond = btnCond;
+    // Cache the properties needed for classification in one provider traversal. Reading Current*
+    // properties per element caused ~25 x 3 cross-process UIA round-trips (~130 ms), delaying
+    // taskbar activation until well after the click; cached reads are local and fast.
+    ComPtr<IUIAutomationCacheRequest> cache;
+    if (SUCCEEDED(uia->CreateCacheRequest(&cache)) && cache) {
+        cache->put_TreeScope(TreeScope_Element);
+        cache->AddProperty(UIA_BoundingRectanglePropertyId);
+        cache->AddProperty(UIA_AutomationIdPropertyId);
+    }
     ComPtr<IUIAutomationElementArray> arr;
-    if (FAILED(root->FindAll(TreeScope_Descendants, cond.Get(), &arr)) || !arr) return hit;
+    HRESULT hrFind = cache
+        ? root->FindAllBuildCache(TreeScope_Descendants, cond.Get(), cache.Get(), &arr)
+        : root->FindAll(TreeScope_Descendants, cond.Get(), &arr);
     int len = 0;
-    arr->get_Length(&len);
+    if (SUCCEEDED(hrFind) && arr) arr->get_Length(&len);
+    if ((FAILED(hrFind) || !arr || len <= 0) && pruned) {
+        arr.Reset();
+        len = 0;
+        hrFind = cache
+            ? root->FindAllBuildCache(TreeScope_Descendants, trueCond.Get(), cache.Get(), &arr)
+            : root->FindAll(TreeScope_Descendants, trueCond.Get(), &arr);
+        if (SUCCEEDED(hrFind) && arr) arr->get_Length(&len);
+    }
+    if (FAILED(hrFind) || !arr) return hit;
     // An empty tree means the taskbar UIA provider is unavailable/stale (observed after Start
     // open/close on the secondary taskbar); caller falls back to conservative click handling.
     if (len <= 0) return hit;
     hit.queryOk = true;
+    bool cached = cache != nullptr;
     double bestAppArea = 0;
     for (int i = 0; i < len; i++) {
         ComPtr<IUIAutomationElement> el;
         if (FAILED(arr->GetElement(i, &el)) || !el) continue;
         RECT r{};
-        if (FAILED(el->get_CurrentBoundingRectangle(&r))) continue;
+        HRESULT hrRect = cached ? el->get_CachedBoundingRectangle(&r) : el->get_CurrentBoundingRectangle(&r);
+        if (FAILED(hrRect)) continue;
         if (pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom) continue;
         BSTR aidB = nullptr;
-        HRESULT hr = el->get_CurrentAutomationId(&aidB);
+        HRESULT hr = cached ? el->get_CachedAutomationId(&aidB) : el->get_CurrentAutomationId(&aidB);
         std::wstring aid = (SUCCEEDED(hr) && aidB) ? bstrToWString(aidB) : L"";
         if (aid.rfind(L"Appid:", 0) == 0) {
             double area = (double)(r.right - r.left) * (double)(r.bottom - r.top);
@@ -2334,7 +2786,8 @@ static bool routeNewAppWindow(HWND hwnd, std::unordered_map<HWND, PendingPlaceme
     std::string targetLabel = "display";
     DisplayTarget dt;
     if (resolveDisplayAtPoint(source, dt)) targetLabel = dt.label;
-    MoveResult mr = moveWindowToTarget(hwnd, source);
+    uint64_t clickStamp = g_lastClick.ns.load();
+    MoveResult mr = requestAnimatedWindowMove(hwnd, source, how.c_str(), clickStamp);
     wchar_t title[256] = {};
     GetWindowTextW(hwnd, title, 255);
     const char* result = mr == MoveResult::Moved ? " moved" : (mr == MoveResult::AlreadyOnTarget ? " ok" : " move failed (elevated window?)");
@@ -2342,10 +2795,10 @@ static bool routeNewAppWindow(HWND hwnd, std::unordered_map<HWND, PendingPlaceme
          " (" + how + ")" + result);
     PendingPlacement pp;
     pp.source = source;
-    pp.nextNs = now + 120000000ULL;
-    pp.deadlineNs = now + 1200000000ULL;
+    pp.nextNs = now + 130000000ULL;
+    pp.deadlineNs = now + 1400000000ULL;
     pp.checksLeft = 3;
-    pp.clickStamp = g_lastClick.ns.load();
+    pp.clickStamp = clickStamp;
     pending[hwnd] = pp;
     return true;
 }
@@ -2362,7 +2815,7 @@ static void moveExistingForeground(HWND fg, const ClickContext& ctx, std::unorde
     GetWindowTextW(fg, title, 255);
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
-    MoveResult mr = moveWindowToTarget(fg, cp);
+    MoveResult mr = requestAnimatedWindowMove(fg, cp, "taskbar/shell click", ctx.ns);
     if (mr == MoveResult::Failed) {
         llog("app placement: existing '" + wideToUtf8Small(title) + "' pid=" + std::to_string(pid) + " -> " + dt.label +
              " move failed (elevated window?)");
@@ -2374,8 +2827,8 @@ static void moveExistingForeground(HWND fg, const ClickContext& ctx, std::unorde
     PendingPlacement pp;
     pp.source = cp;
     uint64_t now = nowNs();
-    pp.nextNs = now + 180000000ULL;
-    pp.deadlineNs = now + 800000000ULL;
+    pp.nextNs = now + 280000000ULL;
+    pp.deadlineNs = now + 1250000000ULL;
     pp.checksLeft = 2;
     pp.clickStamp = g_lastClick.ns.load();
     pending[fg] = pp;
@@ -2393,6 +2846,11 @@ static void processPendingPlacements(std::unordered_map<HWND, PendingPlacement>&
             it = pending.erase(it);
             continue;
         }
+        if (isWindowAnimating(h)) {
+            it->second.nextNs = now + 60000000ULL;
+            ++it;
+            continue;
+        }
         if (now >= it->second.nextNs) {
             bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
             if (ldown) {
@@ -2401,7 +2859,8 @@ static void processPendingPlacements(std::unordered_map<HWND, PendingPlacement>&
             } else if (IsIconic(h)) {
                 it->second.nextNs = now + 120000000ULL;
             } else {
-                if (isRoutableAppWindow(h)) moveWindowToTarget(h, it->second.source);
+                if (isRoutableAppWindow(h))
+                    requestAnimatedWindowMove(h, it->second.source, "reinforce", it->second.clickStamp);
                 it->second.checksLeft--;
                 if (it->second.checksLeft <= 0) {
                     it = pending.erase(it);
@@ -3090,6 +3549,18 @@ static void windowPlacementThread() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IUIAutomation* uia = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia)))) uia = nullptr;
+    if (uia) {
+        // Warm the taskbar UIA providers off the critical path: the first cross-process query
+        // costs ~100 ms (cold COM/provider init) versus ~35 ms warm; clicks start on mouse-down
+        // and should classify before the button is released.
+        static const wchar_t* warmClasses[] = {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
+        for (auto* cls : warmClasses) {
+            HWND tray = FindWindowW(cls, nullptr);
+            RECT tr{};
+            if (tray && GetWindowRect(tray, &tr))
+                queryTaskbarButton(POINT{(tr.left + tr.right) / 2, (tr.top + tr.bottom) / 2}, tray, uia);
+        }
+    }
     std::unordered_set<HWND> seen;
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
         reinterpret_cast<std::unordered_set<HWND>*>(lp)->insert(h);
@@ -3245,10 +3716,13 @@ static void windowPlacementThread() {
         }
         processPendingPlacements(pending, nowNs());
         uint64_t nowTail = nowNs();
-        bool hot = !pending.empty() || g_winDBusy.load() ||
-                   (clickNs && nowTail - clickNs < 1500000000ULL) ||
-                   (ctx.ns && nowTail - ctx.ns < 1500000000ULL);
-        Sleep(hot ? 20 : 60);
+        bool recentClick = clickNs && nowTail >= clickNs && nowTail - clickNs < 300000000ULL;
+        bool hot = !pending.empty() || g_winAnimActive.load() > 0 || g_winDBusy.load() ||
+                   (clickNs && nowTail >= clickNs && nowTail - clickNs < 1500000000ULL) ||
+                   (ctx.ns && nowTail >= ctx.ns && nowTail - ctx.ns < 1500000000ULL);
+        DWORD waitMs = recentClick ? 4 : (hot ? 20 : 30);
+        if (g_clickWake) WaitForSingleObject(g_clickWake, waitMs);
+        else Sleep(waitMs);
     }
     if (uia) uia->Release();
     CoUninitialize();
@@ -5914,16 +6388,63 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
         if (!noArgs()) msg = "move_window blocked: invalid args";
         else {
             HWND fg = GetForegroundWindow();
-            if (fg && fg != g_hwnd) {
-                RECT wr;
-                GetWindowRect(fg, &wr);
-                int w = wr.right - wr.left, h = wr.bottom - wr.top;
+            if (fg && fg != g_hwnd && IsWindow(fg) && IsWindowVisible(fg) && !IsIconic(fg)) {
                 RECT cr{g_geo.capL.load(), g_geo.capT.load(), g_geo.capR.load(), g_geo.capB.load()};
-                int x = cr.left + ((cr.right - cr.left) - w) / 2;
-                int y = cr.top + ((cr.bottom - cr.top) - h) / 2;
-                BOOL moved = SetWindowPos(fg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                ok = moved != FALSE;
-                msg = ok ? "window moved" : "window move failed (elevated window?)";
+                if (cr.right <= cr.left || cr.bottom <= cr.top) {
+                    msg = "window move failed (display bounds unavailable)";
+                } else {
+                    RECT wr{};
+                    if (!GetWindowRect(fg, &wr)) {
+                        msg = "window move failed (window rect unavailable)";
+                    } else if (isWindowAnimating(fg)) {
+                        ok = true;
+                        msg = "window already moving";
+                    } else if (IsZoomed(fg)) {
+                        int w = wr.right - wr.left, h = wr.bottom - wr.top;
+                        int x = cr.left + ((cr.right - cr.left) - w) / 2;
+                        int y = cr.top + ((cr.bottom - cr.top) - h) / 2;
+                        BOOL moved = SetWindowPos(fg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        ok = moved != FALSE;
+                        msg = ok ? "window moved" : "window move failed (elevated window?)";
+                    } else {
+                        HMONITOR srcHm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                        POINT targetPt{(cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2};
+                        HMONITOR targetHm = MonitorFromPoint(targetPt, MONITOR_DEFAULTTONEAREST);
+                        bool crossMonitor = srcHm && targetHm && srcHm != targetHm;
+                        int srcDpi = windowDpi(fg);
+                        int dstDpi = monitorDpi(targetHm);
+                        double scale = (crossMonitor && srcDpi > 0 && dstDpi > 0) ? (double)dstDpi / (double)srcDpi : 1.0;
+                        int wSrc = wr.right - wr.left, hSrc = wr.bottom - wr.top;
+                        if (wSrc < 40 || hSrc < 30) {
+                            msg = "window move failed (window too small)";
+                        } else {
+                            int crW = cr.right - cr.left, crH = cr.bottom - cr.top;
+                            int w = std::min(std::max(1, (int)std::lround(wSrc * scale)), crW);
+                            int h = std::min(std::max(1, (int)std::lround(hSrc * scale)), crH);
+                            int x = cr.left + (crW - w) / 2;
+                            int y = cr.top + (crH - h) / 2;
+                            if (x == wr.left && y == wr.top && w == wSrc && h == hSrc) {
+                                ok = true;
+                                msg = "window already centered";
+                            } else {
+                                WindowTargetPlan plan;
+                                plan.visibleTo = RECT{x, y, x + w, y + h};
+                                plan.finalNormal = plan.visibleTo;
+                                plan.targetCenter = targetPt;
+                                plan.crossMonitor = crossMonitor;
+                                plan.crossDpi = crossMonitor && srcDpi != dstDpi;
+                                plan.srcDpi = srcDpi;
+                                plan.dstDpi = dstDpi;
+                                int hz = std::max(monitorRefreshHz(srcHm), monitorRefreshHz(targetHm));
+                                plan.refreshHz = hz >= 30 ? std::clamp(hz, 60, 240) : 120;
+                                bool submitted = submitWindowMoveAnimation(fg, plan, wr, 0, "deck move",
+                                                                           crossMonitor ? 250000000ULL : 190000000ULL);
+                                ok = submitted;
+                                msg = submitted ? "window moved" : "window move failed (elevated window?)";
+                            }
+                        }
+                    }
+                }
             } else {
                 msg = "no foreground window";
             }
@@ -10544,9 +11065,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         llog("auto-launch disabled by --no-autolaunch");
     }
 
+    g_clickWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_winAnimWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_winDKeyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::thread([]() { cursorSenderThread(); }).detach();
     std::thread([]() { windowPlacementThread(); }).detach();
+    std::thread([]() { windowAnimThread(); }).detach();
     std::thread([]() { winDKeyThread(); }).detach();
     std::thread([]() { winDThread(); }).detach();
 

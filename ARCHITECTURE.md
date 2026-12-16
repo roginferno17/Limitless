@@ -188,9 +188,13 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (no VDD config edit or driver restart needed), updates geometry/DisplayInfo and reconnects the stream with the
   matching dimensions. In native modes the VDD rotates without starting a stream and the next Secondary mode launch
   captures the new orientation. Switching 120 <-> 60 Hz keeps the current resolution and orientation.
-- **Per-display app placement**: a host polling thread (~35 ms, no hooks/injection) with a read-only UI Automation
+- **Per-display app placement**: a host polling thread (adaptive 30 ms idle / 20 ms hot / 4 ms near-click, woken immediately by the auto-reset `g_clickWake` event on a new click; no hooks/injection) with a read-only UI Automation
   (`IUIAutomation`) query of the primary/secondary taskbar descendant tree routes new top-level windows to the display
-  they were opened from and moves existing windows only for classified app activations. Each left click recorded by the
+  they were opened from and moves existing windows only for classified app activations. Each taskbar click query uses
+  an `IUIAutomationCacheRequest` (`TreeScope_Element`, cached bounding rect + automation id via `FindAllBuildCache`)
+  pruned to `UIA_ButtonControlTypeId` (fallback `TrueCondition` if empty/failed), reads `CurrentName` only for the
+  matched app button, and warms both taskbar providers at startup off the critical path (~34-64 ms warm vs
+  ~100-132 ms uncached; first cold query no longer delays the first click). Each left click recorded by the
   4 ms cursor thread (`GetAsyncKeyState`; mouse and tablet touch clicks, the latter recorded explicitly in `injectTouch`
   with a synthetic-click guard) is classified into a typed `ClickContext` (`ClickKind`: `TaskbarApp` from `Appid:`
   buttons with running/pinned state, `TaskbarLauncher` Start/Search, `TaskbarUnknown` conservative fallback when UIA is
@@ -200,10 +204,12 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   New-window routing precedence: Control Deck launch intent → Tablet/VDD; fresh classified click context → clicked
   display (a single plain desktop click is weak and defers to same-process windows for background popups, while a
   desktop double-click keeps explicit launch intent); otherwise another window of the same process (background popups
-  stay with their app), then the foreground app/shell monitor for keyboard launches. Placement keeps the window fully
-  inside the target work area, centers/clamps as needed, reinforces for ~1.2 s with drag guard and cancels reinforcement
-  on any newer click. Existing-window behavior: clicking an app's taskbar button on the other display moves/restores it
-  there (maximized preserved via `SetWindowPlacement`); clicking the active app's taskbar button on its own display
+  stay with their app), then the foreground app/shell monitor for keyboard launches. Target planning keeps the window
+  fully inside the target work area, centers/clamps as needed and preserves logical size across per-monitor DPI
+  (`dstDpi/srcDpi` scaling via `GetDpiForWindow`/`GetDpiForMonitor`), then reinforces for ~1.4 s with drag guard and
+  cancels reinforcement on any newer click; pending checks defer while a window is animating and verify afterward.
+  Existing-window behavior: clicking an app's taskbar button on the other display moves/restores it
+  there (maximized preserved); clicking the active app's taskbar button on its own display
   keeps the minimize and leaves the next foreground window untouched, while clicking it on the other display's taskbar
   restores and moves the app there; grouped taskbar buttons open a thumbnail overlay (`XamlExplorerHostIslandWindow`)
   and selecting a thumbnail routes the selected window to the clicked display through the ShellOverlay click context.
@@ -215,6 +221,18 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   Limitless window is never moved (clicks on its taskbar button are consumed). Windows open before host start are
   untouched; elevated windows cannot be moved by the non-elevated host (Windows UIPI) and stay under OS placement
   (logged as failed).
+- **Smooth cross-display window animation (`windowAnimThread`)**: placement, Window Teleport and Deck `move_window`
+  submit target plans to a dedicated `WinAnim` thread (`THREAD_PRIORITY_ABOVE_NORMAL`) instead of snapping windows.
+  Jobs run a 250 ms cross-monitor / 190 ms same-monitor / 300 ms teleport `easeInOutCubic` tween paced by a
+  high-resolution waitable timer at the highest refresh of the source/target displays (Laptop 144 Hz / Tablet VDD
+  120 Hz; `g_winAnimWake` wakes new jobs immediately). Each applied frame integrates progress with a capped step
+  (`min(dt, 1.25 * period)`) so `WM_DPICHANGED` or app stalls pause the slide smoothly instead of jumping ahead;
+  intermediate frames use synchronous `SetWindowPos` (`SWP_NOSENDCHANGING`) for back-pressure, final frames place
+  exact geometry, maximized targets enter `ShowWindow(SW_MAXIMIZE)` directly and update `rcNormalPosition` to the
+  scaled centered rect without a normal-rect flash. Cross-DPI moves hold source physical size until the window's DPI
+  switches (matching the OS `WM_DPICHANGED` suggested rect), then morph smoothly from scaled-source size to target
+  size; target maximized extents use destination `rcWork` plus DPI-scaled invisible-frame overshoot. A newer click
+  interrupts/finishes after 50 ms. No hooks/injection; only documented `SetWindowPos`/`SetWindowPlacement`/`ShowWindow`.
 
 ## 7. Input, cursor, Island
 
@@ -283,8 +301,9 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   keybinds and display lock). `WM_ENDSESSION` sets `g_exiting` so Windows shutdown exits cleanly. No new privilege or
   elevation is involved.
 - **Window Teleport**: moves the currently focused app/game window between Laptop/primary and Tablet/VDD displays via
-  `GetWindowPlacement`/`SetWindowPlacement` (preserving maximized vs normal state, relative center/proportion and
-  foreground; fallback `ShowWindow`/`SetWindowPos`/`SW_MAXIMIZE` for frames that ignore cross-monitor placement). The
+  the same `windowAnimThread` (300 ms DPI-aware smooth slide, preserving maximized vs normal state, relative
+  center/proportion, DPI-scaled logical size and foreground; final maximized state uses direct `ShowWindow(SW_MAXIMIZE)`
+  + `rcNormalPosition`). The
   tablet triggers it with Deck hero `WINDOW TELEPORT`, Island `TELEPORT`, or the configurable host global hotkey
   `HKCU\Software\Limitless\teleportHotkey` (default `Ctrl+Alt+T`; editable in host Settings; `WM_HOTKEY` path runs on a worker thread). If the foreground window is the Limitless console, the
   desktop/shell, minimized or otherwise not a normal app window, it falls back to the most recent real app window tracked by the cursor thread (`g_lastAppFg`), then to the topmost visible app window in Z order, so the hotkey/Deck button still teleports the app the user was last using; success/failure is shown in the host console status line (`Window Teleport: ...` / `Window Teleport failed`). The targeted app window, cursor, Display Lock and other windows are untouched; the teleported window stays foreground.
