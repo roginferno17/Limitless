@@ -1194,3 +1194,195 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
   PTestT max `1909,-11,3851,1139` and PTestL max `-9,-9,1929,1029` visible, zero minimized leftovers.
 - **Final state**: host latest build streaming ~120 fps / 0 drops; test windows closed; user windows (Brave max,
   OpenCode, Limitless, NVIDIA overlay) visible; cursor unlocked neutral.
+
+## 2026-12-16 - Session 39 (Complete Island / Performance / Deck redesign + Hybrid removal)
+
+### Request
+- Complete redesign of **Limitless Island**, the **Performance tab** (formerly Six Eyes) and the **Control Deck**.
+- Keep the overall theme black, burgundy and white; clean, premium, minimal, responsive, low overhead.
+- Local reference image `64b7d277f909aa5b5084805d0926f82f.jpg` as the Deck layout/style reference (modular dark frame,
+  left icon rail, large hero + bottom capsule bar, right stacked cards, bottom control/mixer grid).
+- Remove the **Hybrid** option completely.
+- Island keeps Display Lock, Screenshot, Camera Override and Speaker Override, and adds/redesigns:
+  Dynamic Volume Slider (real Windows sync, mute, drag + scroll), Per-Application Audio Mixer (icons, per-app
+  sliders + mutes, expandable), Window Teleport (focused app/game between displays, configurable hotkey, state
+  preserved), Immersive Mode (secondary display), Tablet Brightness Control (actual panel brightness, dynamic slider).
+- Deck contains the per-app mixer, Window Teleport, Immersive Mode and Tablet Brightness (plus Display Lock,
+  Screenshot/Combined Shot, Camera Override, Speaker Override in the rail/master card).
+
+### Implementation
+
+#### Theme / visual system (Android + host console)
+- `android/.../ui/Theme.kt` rewritten to **Obsidian / Burgundy**: near-black `#090708`/`#120C0F` background with
+  restrained burgundy radial glows/vignette/grain, layered dark cards (`#1E1519`/`#130F11`, hairline `#3B2B32`,
+  top highlight, burgundy rim), signature `#EE0039 -> #54091B` gradient cards/capsules, white text `#F5EFF1`,
+  muted `#B3A6AB`/`#7C6F75`, pink accent `#FFB1C4`; new `Art.inset()`, `Art.slider()` (recessed track, crimson
+  gradient fill, halo, white knob) and `Art.switch()`.
+- `Icons.kt` expanded with SPEAKER, BRIGHTNESS, MIXER, TELEPORT, IMMERSIVE, VOLUME, MONITOR, CHEVRON, SPARK, LOCK.
+- `AppIcons.kt` added: decodes/caches host telemetry base64 32x32 PNG app icons (bounded 40-entry cache).
+- Windows host Direct2D console recolored to match: obsidian background with subdued burgundy header wave, dark
+  caption/DWM attrs, dark panels, white capsule CTA with dark ink + crimson trailing circle, dark active pills;
+  mode rail now SECONDARY / PERFORMANCE / DECK (Hybrid button removed); footer shows Window Teleport hotkey.
+
+#### Hybrid removal (complete)
+- `Proto.kt`: `MODE_HYBRID` removed; `MODE_SIXEYES` renamed `MODE_PERFORMANCE`; `TelemetryChannel` reports
+  `Performance`/`ControlDeck`/`SecondaryDisplay`; `OverlayView` updated.
+- `MainActivity`: mode clamp 0..2, hotkey mode cycle `% 3`, comments/UI labels updated; `ControlChannel` clamps
+  incoming `SetMode` to 0..2.
+- `DashboardView` rewritten with 3 tabs; all Hybrid items, draw paths and stats removed; `IslandView` 3-tab segmented
+  rail (DISPLAY / PERFORMANCE / DECK); host `controlReaderThread`, `WModeChanged`, host UI buttons/rail/mode arrays
+  and click handling updated to 3 modes (mode 3 coerced to 0).
+
+#### Host backend (`windows/src/app/limitless.cpp`)
+- **Master volume / mute**: `IAudioEndpointVolume` helpers (`audioMasterGet/SetVolume/SetMute/Adjust`) on the default
+  render endpoint (`eRender/eConsole`); `volume` (delta) and `mute_toggle` now use the endpoint API; new strict RPCs
+  `set_volume {"level":0..100}` and `set_mute {"muted":bool}`. `AudioLevel` control message (type 17) sent on connect,
+  after every change, and polled every ~200 ms by the telemetry thread so external Windows volume/mute changes sync
+  back to the tablet sliders.
+- **Per-application audio mixer**: `enumerateAudioMixer()` via `IMMDeviceEnumerator -> IAudioSessionManager2 ->
+  IAudioSessionEnumerator -> IAudioSessionControl2/ISimpleAudioVolume` (non-expired sessions, deduped by PID,
+  active-first, up to 12). Process executable base name + `FileDescription` via version API; 32x32 icon extracted
+  (`SHGetFileInfoW` + `DrawIconEx` into DIB with alpha fix) and PNG-encoded via WIC (`CreateStreamOnHGlobal`) +
+  base64, cached per executable path. Strict RPCs `set_app_volume {"pid":int,"level":0..100}` and
+  `set_app_mute {"pid":int,"muted":bool}` using `ISimpleAudioVolume::SetMasterVolume/SetMute` for all sessions of
+  that PID. Telemetry JSON adds `"audio":{"master":..,"muted":..,"mixer":[{pid,app,name,vol,muted,active,icon}]}`.
+- **Window Teleport**: `teleportFocusedWindow()` moves the focused app window Laptop <-> Tablet using
+  `GetWindowPlacement`/`SetWindowPlacement` preserving maximized vs normal, relative center/proportion (maximized
+  normal rect scaled proportionally to target work area), clamped inside target work rect; fallback restore ->
+  `SetWindowPos` -> `Sw_MAXIMIZE`/`SetWindowPos` if cross-monitor placement is ignored; re-asserts foreground. Skips
+  shell/own/minimized/cloaked windows; reports errors (elevated windows stay UIPI-bound). New RPC `window_teleport {}`
+  and global hotkey `RegisterHotKey` id `0x4C47`, configurable `HKCU\Software\Limitless\teleportHotkey` (default
+  `Ctrl+Alt+T`, fallbacks `Ctrl+Alt+Shift+T`, `Ctrl+Alt+F9`, `Ctrl+Alt+F11`), worker-thread execution on `WM_HOTKEY`;
+  telemetry exposes `"teleportKey"`.
+- **Immersive Mode**: `toggleImmersive()` finds visible `Shell_SecondaryTrayWnd` windows intersecting the Tablet/VDD
+  monitor rect via `EnumWindows`/`GetWindowRect`, stores handles + original visibility, hides them with `ShowWindow`
+  (re-hides rewritten taskbars on every hide), restores with `SW_SHOWNOACTIVATE` on toggle-off, disconnect, control
+  loss and host exit; primary taskbar/windows untouched. RPC `immersive {}`, control message `ImmersiveState` (type 18,
+  sent on connect/toggle), telemetry `"immersive"`.
+- **Display Lock telemetry**: `displayLock.{active,target}` snapshot added (mutex-protected `displayLockSnapshot()`).
+- **Island host input**: `MouseHookProc` now captures left-button down inside the panel and always forwards the
+  matching up even if dragged outside (slider drags cannot stick), and swallows/forwards wheel notches over the panel
+  as `IslandScroll` (type 19, `i16 steps`); cursor stream drives slider dragging. Right-click peek unchanged.
+- **Telemetry JSON**: dynamic `std::string` builder (grows with mixer + icons) adds `audio`, `immersive`,
+  `displayLock`, `teleportKey`; existing fields unchanged. `sendImmersiveState()`/`sendAudioLevel(true)` sent on
+  connect.
+- **Host console UI**: 3-mode buttons/rail; recolored dark theme; footer shows teleport hotkey and control RPC hint.
+
+#### Android backend / protocol / MainActivity
+- `Proto.kt`: added `T_AUDIO_LEVEL = 17`, `T_IMMERSIVE_STATE = 18`, `T_ISLAND_SCROLL = 19`; removed `MODE_HYBRID`.
+- `ControlChannel.kt`: parses 17/18/19, clamps SetMode to 0..2, new `ControlListener` callbacks
+  `onAudioLevel/onImmersiveState/onIslandScroll`; clears host state on disconnect.
+- `PcTelemetry.kt`: `MixerApp` data class; `PcTelemetry` adds `audioMaster/audioMuted/mixer/immersive/lockActive/
+  lockTarget/teleportKey`; parses telemetry audio/displayLock/immersion; updates shared `AppState`; optimistic
+  `patchMixer(pid, vol/muted)` for immediate UI feedback.
+- `State.kt`: shared `masterVolume`, `masterMuted`, `masterKnown`, `immersive`, `displayLockActive/Target`,
+  `teleportKey`, `tabletBrightness`; `resetHostState()` on link loss.
+- `MainActivity.kt`: new `ControlListener` handlers; central `requestCameraToggle()`; Island/Dashboard listeners
+  (`onIslandAction`, `onTabletBrightness`/`onDeckBrightness`, `onIslandGeometry`); touch `ACTION_MOVE` forwarded to
+  Island drag; `onHotkey` cycles `% 3`; tablet brightness `initTabletBrightness/applyTabletBrightness` using
+  fullscreen `LayoutParams.screenBrightness` 5..100%, persisted in SharedPreferences `limitless.tabletBrightness`
+  (saved on >=2% steps + onPause), initialized from saved value or system `SCREEN_BRIGHTNESS`; logs changes.
+
+#### Limitless Island (`IslandView.kt` full rewrite)
+- Compact obsidian/burgundy pill (infinity mark + LIMITLESS + live dot) expands via a single Choreographer animator
+  (easeOutCubic open / easeInOutCubic close, smooth width/height/radius morph) into a 1320-design-px panel; mixer opens
+  with its own smooth height animation; no periodic redraws while hidden (250 ms ticker only while expanded).
+- Header: brand + live status (`LIVE fps ms battery`) or transient action result from `onDeckResult`.
+- 3-mode segmented rail DISPLAY / PERFORMANCE / DECK (selected white pill with dark ink).
+- Master Volume card: real Windows volume %, mute button, slider drag (touch + host cursor) and host mouse wheel over
+  the card; optimistic local value + throttled `set_volume`/`set_mute` RPCs; deduped sends; syncs from `AudioLevel`.
+- Tablet Brightness card: brightness %, sun icon, slider drag + wheel; applies window brightness directly (5-100%).
+- Quick tiles: LOCK (`display_lock`, active from telemetry), SHOT (`screenshot`), CAMERA (`camera_override` + runtime
+  permission), SPEAKER (`audio_to_tablet`), TELEPORT (`window_teleport`, sub-label shows configured hotkey), IMMERSIVE
+  (`immersive`) with gradient active state.
+- Expandable App Audio Mixer (MIXER button with rotating chevron): 2x2 cells, host-sent app icon decode/fallback
+  monogram, active dot, name, %, mute button + slider; drag + wheel support; `set_app_volume`/`set_app_mute` RPCs;
+  message when no active apps; +N MORE counter in header.
+- Host pointer: click-down starts slider drag; `onHostCursor` updates value while dragging; up from host hook ends it
+  even outside panel; right-click peek dismiss preserved.
+
+#### Performance tab (`DashboardView.kt` full rewrite)
+- Shared dark chrome: brand + `LIMITLESS | 01 PERFORMANCE / 02 CONTROL DECK`, 3-tab header with press animation,
+  footer link/fps/latency + transient action result.
+- Performance layout: burgundy FPS hero (Game FPS when PresentMon exists; stream FPS while streaming; otherwise
+  honest GAME FPS N/A) with target chart + capture/encode/drops or target/avg/1%-low; GPU card (big util + temp,
+  power, VRAM, clock, utilization bar); System card (CPU util/temp/clock, RAM bar + GB, laptop battery/AC + tablet
+  battery/charging); full-width Stream Pipeline strip (Capture/Encode/Send/Present bars vs target, in-flight/target/
+  encoder); bottom LINK (latency, bitrate, ping, drops, in-flight, preset), ACTIVE WINDOW (app, mode, encoder, power
+  sync, teleport key), TABLET (battery/charging/temp, brightness, charge current, refresh/stream, presented fps).
+- N/A for missing fields; local battery refreshed 1 s; history sampled 400 ms; ticker 250 ms only while visible.
+
+#### Control Deck (`DashboardView.kt` Deck tab)
+- Outer obsidian frame with rounded rail/hero/side cards following the reference layout:
+  left rail: white spark brand circle; 7 tool buttons SHOT, BOTH (`screenshot_combined`), LOCK, MOVE
+  (`window_teleport`), FULL (`immersive`), SPKR (`audio_to_tablet`), CAM (`camera_override`) with active gradient
+  states + labels; bottom DISPLAY button returns to display mode.
+  centre hero: burgundy gradient panel with watermark infinity mark, ACTIVE WINDOW / PC + link state, large focused app
+  name, white WINDOW TELEPORT capsule + global hotkey hint pill, and reference-style bottom media transport bar
+  (white play/pause circle, prev/next, real stream FPS/latency/encoder label + health bar).
+  centre bottom App Audio Mixer: 2x3 grid cards with icons, ACTIVE/IDLE SESSION, value, mute button, large slider
+  (drag + optimistic patch + `set_app_volume`/`set_app_mute`), +N MORE count.
+  right column: link pill; Master Audio card (large %, mute button, draggable real Windows volume slider, Speaker
+  Override row with switch); Display card (Display Lock + Immersive toggle rows with real telemetry states);
+  Tablet card (big brightness % + battery/charging, draggable brightness slider, temp/current/panel/stream rows).
+- Press feedback via Choreographer only while pressed; hit shapes built during draw; sliders throttle RPC (~45 ms)
+  / brightness (~30 ms) and dedupe identical values; drag never sticks on cancel.
+
+### Verified (live host + dd5697a0, 2560x1600 tablet)
+- **Build/install**: `gradlew.bat assembleDebug` BUILD SUCCESSFUL; host cmake build OK (`Limitless.exe`); APK
+  streamed-installed on `dd5697a0` (`Success`); cleared test app data and relaunched via host `--autolaunch`:
+  `first frame sent +1540ms`, streaming `sentFps 120.0`, `devFps 120.1`, `drops=0`.
+- **Visual checks (tablet screenshots)**:
+  - Performance: obsidian/burgundy layout renders with GPU/CPU/RAM/ping/live active window/tablet battery+temp;
+    no Hybrid tab; header tabs DISPLAY / PERFORMANCE / DECK; active window `OpenCode.exe`; N/A for stopped stream.
+  - Deck: rail + burgundy hero + right cards + 2x3 mixer renders; app icons decoded (Wallpaper64, Windows Explorer,
+    OpenCode, Brave Browser); Master Audio 30%/75% etc; Tablet brightness/battery; active gradients for Immersive and
+    Display Lock states; action result line in footer.
+  - Island: compact pill panel over Deck and over live Secondary Display stream (header `LIVE 120.0 FPS 64.2 MS`),
+    mixer expands smoothly (2x2 cells with icons/sliders/mutes), collapses back to compact panel, quick tile labels
+    show configured hotkey, transient results in header; clean Secondary Display stream after collapse.
+- **Master volume / mute**: `set_volume` from Island tap 50% -> host `deck result set_volume ok=1` and independent
+  Core Audio query `master=50%`; host-pointer drag 15% -> 75% streamed logs 15,20,25,29,40,50,55,65,70,75 with final
+  AudQ `75%`; Deck swipe `75% -> 76%`; `set_mute` toggled `muted=True`/`False` reflected in AudQ; **external** Windows
+  endpoint change to 30% (independent COM helper) synced to tablet UI within 900 ms (`30%` screenshot) via
+  `AudioLevel` polling; Island host-wheel over master card `50% -> 60%` (logs 55,60); mute click unmuted via AudQ.
+- **Per-app mixer**: Island `set_app_volume pid=2884` throttle stream 33..64%, Deck app mute/unmute
+  (`set_app_mute ok=1 ... unmuted`) and slider 15..60% then restored to 100% (`level=94`, `level=100`); telemetry
+  refreshed telemetry/patched UI (Wallpaper64 64% muted shown in both Island and Deck background); host enumerate
+  shows 4 sessions active-first with decoded icons.
+- **Window Teleport**: default hotkey `Ctrl+Alt+T` moved PTestL Laptop `300,200-940,680` -> Tablet
+  `2220,247-2860,727` (foreground stayed PTestL, PTestT untouched), second hotkey returned exact
+  `300,200-940,680`; maximized PTestL `-9,-9,1929,1029` -> Tablet `1909,-11,3851,1139` (zoomed=True) and back exact
+  zoomed; Deck hero button (`window_teleport {}`) did the same round-trip; configurable keybind test: set
+  `HKCU\Software\Limitless\teleportHotkey = Ctrl+Alt+Shift+Y`, restarted host -> log
+  `window teleport hotkey registered: Ctrl+Alt+Shift+Y (configured)`, new hotkey teleported while old `Ctrl+Alt+T` did
+  not; removed override -> final host registered default `Ctrl+Alt+T`.
+- **Immersive**: Deck toggle -> host log `immersive: ON (1 secondary taskbar hidden)`, independent visibility check of
+  `Shell_SecondaryTrayWnd` (h=65982) `False`; Island quick tile toggled ON/OFF; Deck toggle restored
+  `secTrayVisible=True`; telemetry/UI switch state active/inactive confirmed in screenshots.
+- **Tablet Brightness**: Island/Deck slider tap + swipe updated logcat `tablet brightness -> 75%`, then 62% etc;
+  brightness slider drag in Deck logged continuous 54..62%; host wheel on brightness card 24% -> 29%; persistence
+  verified: set 50% -> `am force-stop` + host restart -> fresh process log `tablet brightness -> 50%`; reset to 24%
+  matching system brightness; fresh install default reads system 24%.
+- **Deck controls**: Display Lock rail -> `display lock: locked to Tablet (DISPLAY9) rect=1920,0-3840,1200`, cursor
+  clipped `1920,0-3840,1200`, Deck switch ON `LOCKED TO TABLET`; `Ctrl+Alt+L` unlocked, clip restored
+  `0,0-3840,1200`, switch OFF; Screenshot/Combined Shot rail saved `Limitless_20261216_054545.png` and
+  `Limitless_combined_20261216_054546.png`; media play/pause `ok=1`; Speaker Override row toggled `audio_to_tablet`
+  on (`PC output -> tablet ... PC endpoint muted`) and off (`PC output restored`) cleanly.
+- **Island interactions**: hover over live Secondary Display stream (host cursor at tablet top-center) opened panel,
+  cursor visible above; wheel over master card, mute click, brightness wheel over card worked while streaming;
+  quick tiles SHOT/IMMERSIVE toggled via touch and reported results in header; mode tabs clickable; threshold/auto
+  collapse/outside tap collapse preserved; left-button drag release outside panel handled by host capture.
+- **Streaming / efficiency**: final host build running with default hotkey, tablet Secondary Display streaming
+  `sentFps 120.1`, `devFps 120.4`, `drops=0`, `e2e ~52 ms`; screenshots at 2560x1600; no AndroidRuntime failures.
+- **Cleanup**: test windows PTestL/PTestT closed; test registry `teleportHotkey` deleted; PC endpoint volume/mute
+  restored to pre-test state (`0%`, muted); Wallpaper64 session volume restored to 100%; app test prefs cleared then
+  brightness reset to 24% (system value); host window and user windows left visible; cursor unlocked neutral.
+
+### Notes / limits
+- PresentMon game FPS remains unavailable (`fps.game/avg/low1 = null` -> N/A) until the approved ETW helper exists;
+  Performance tab shows GAME FPS N/A honestly in native mode because streaming is suspended by design in native modes.
+- Elevated (admin) foreground windows cannot be moved by the non-elevated host Window Teleport (UIPI); error is
+  reported in the log/result.
+- Camera Override runtime permission routing was kept intact (Island/Deck `camera_override` -> MainActivity
+  `requestCameraToggle`), but the camera/VDD merge itself was not re-toggled in this session.

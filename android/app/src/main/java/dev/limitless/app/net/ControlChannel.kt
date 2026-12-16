@@ -31,6 +31,9 @@ interface ControlListener {
     fun onCameraState(active: Boolean) {}
     fun onCameraPermissionRequest() {}
     fun onIslandDismiss() {}
+    fun onAudioLevel(master: Int, muted: Boolean) {}
+    fun onImmersiveState(active: Boolean) {}
+    fun onIslandScroll(steps: Int) {}
     fun onControlDisconnected() {}
 }
 
@@ -134,7 +137,8 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                     Proto.T_PING -> onPing(p)
                     Proto.T_SET_MODE -> {
                         if (p.isNotEmpty()) {
-                            val mode = p[0].toInt() and 0xFF
+                            var mode = p[0].toInt() and 0xFF
+                            if (mode !in Proto.MODE_SECONDARY..Proto.MODE_DECK) mode = Proto.MODE_SECONDARY
                             AppState.mode = mode
                             listener?.onSetMode(mode)
                             sendModeChanged(mode)
@@ -189,6 +193,22 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                     }
                     Proto.T_CAMERA_REQ -> listener?.onCameraPermissionRequest()
                     Proto.T_ISLAND_DISMISS -> listener?.onIslandDismiss()
+                    Proto.T_AUDIO_LEVEL -> if (p.size >= 2) {
+                        val master = (p[0].toInt() and 0xFF).coerceIn(0, 100)
+                        val muted = (p[1].toInt() and 0xFF) != 0
+                        AppState.masterVolume = master
+                        AppState.masterMuted = muted
+                        AppState.masterKnown = true
+                        listener?.onAudioLevel(master, muted)
+                    }
+                    Proto.T_IMMERSIVE_STATE -> if (p.isNotEmpty()) {
+                        val active = (p[0].toInt() and 0xFF) != 0
+                        AppState.immersive = active
+                        listener?.onImmersiveState(active)
+                    }
+                    Proto.T_ISLAND_SCROLL -> if (p.size >= 2) {
+                        listener?.onIslandScroll(bb.getShort(0).toInt())
+                    }
                     else -> Log.d(TAG, "control msg type=${msg.type} len=${p.size}")
                 }
             }
@@ -201,6 +221,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
             sendQueue.clear()
             AppState.controlConnected = false
             PcTelemetryStore.clear()
+            AppState.resetHostState()
             AppState.resetStats()
             listener?.onControlDisconnected()
         }

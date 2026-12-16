@@ -78,9 +78,8 @@ class OverlayView(context: Context) : View(context) {
     }
 
     private fun modeName(): String = when (AppState.mode) {
-        1 -> "SIX EYES"
+        1 -> "PERFORMANCE"
         2 -> "CONTROL DECK"
-        3 -> "HYBRID"
         else -> "SECONDARY DISPLAY"
     }
 }

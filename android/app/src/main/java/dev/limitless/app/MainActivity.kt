@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.view.MotionEvent
 import android.view.Surface
@@ -31,6 +32,7 @@ import dev.limitless.app.ui.Fonts
 import dev.limitless.app.ui.IslandView
 import dev.limitless.app.ui.VideoGlView
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
 
 class MainActivity : Activity(), ControlListener, IslandView.Listener, DashboardView.Listener {
     private lateinit var root: FrameLayout
@@ -46,6 +48,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var audio: AudioServer? = null
     private var camera: CameraServer? = null
     private var pendingCameraToggle = false
+    private var lastSavedBrightness = -1
     private val reqSeq = AtomicInteger(1000)
     private var pausedStream = false
     private var activePointerId = -1
@@ -59,6 +62,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         AppState.token = token
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyDisplayMode()
+        initTabletBrightness()
 
         root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
@@ -109,12 +113,51 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         cam.start()
     }
 
+    // ------------------------------------------------------------ tablet brightness (fullscreen window override)
+    private fun initTabletBrightness() {
+        var pct = 50
+        try {
+            val prefs = getSharedPreferences("limitless", MODE_PRIVATE)
+            val saved = prefs.getInt("tabletBrightness", -1)
+            if (saved in 5..100) {
+                pct = saved
+            } else {
+                val raw = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+                pct = (raw * 100f / 255f).roundToInt().coerceIn(5, 100)
+            }
+        } catch (_: Throwable) {
+        }
+        applyTabletBrightness(pct)
+    }
+
+    private fun applyTabletBrightness(pct: Int) {
+        val v = pct.coerceIn(5, 100)
+        try {
+            if (window.attributes.screenBrightness == v / 100f) {
+                AppState.tabletBrightness = v
+                return
+            }
+            AppState.tabletBrightness = v
+            val lp = window.attributes
+            lp.screenBrightness = v / 100f
+            window.attributes = lp
+            Log.i(TAG, "tablet brightness -> $v%")
+            if (lastSavedBrightness < 0 || kotlin.math.abs(v - lastSavedBrightness) >= 2) {
+                lastSavedBrightness = v
+                getSharedPreferences("limitless", MODE_PRIVATE).edit().putInt("tabletBrightness", v).apply()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "brightness apply: $t")
+        }
+    }
+
     private fun applyMode(mode: Int) {
-        AppState.mode = mode
-        val secondary = mode == Proto.MODE_SECONDARY
+        val safeMode = mode.coerceIn(Proto.MODE_SECONDARY, Proto.MODE_DECK)
+        AppState.mode = safeMode
+        val secondary = safeMode == Proto.MODE_SECONDARY
         surfaceView.visibility = if (secondary) View.VISIBLE else View.INVISIBLE
         dashboard.visibility = if (secondary) View.GONE else View.VISIBLE
-        dashboard.mode = mode
+        dashboard.mode = safeMode
         dashboard.invalidate()
         // Pointer overlay is shown in every mode.
         cursorView.visibility = View.VISIBLE
@@ -166,8 +209,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     private fun setMode(mode: Int, notifyHost: Boolean) {
-        applyMode(mode)
-        if (notifyHost) control?.sendModeChanged(mode)
+        val safe = mode.coerceIn(Proto.MODE_SECONDARY, Proto.MODE_DECK)
+        applyMode(safe)
+        if (notifyHost) control?.sendModeChanged(safe)
     }
 
     private fun streamSize(): Pair<Float, Float> {
@@ -253,7 +297,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val vx = x * vw / sw
         val vy = y * vh / sh
         cursorView.updateCursor(vx, vy, visible, shape)
-        // Island hover/pointer handling works in every mode (Secondary Display, Six Eyes, Deck, Hybrid).
+        // Island hover/pointer handling works in every mode (Secondary Display, Performance, Deck).
         island.onHostCursor(vx, vy, visible)
     }
 
@@ -265,7 +309,11 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             val (sw, sh) = streamSize()
             val vx = x * vw / sw
             val vy = y * vh / sh
-            if (action == 0) island.pointerDown(vx, vy) else if (action == 2) island.pointerUp(vx, vy)
+            when (action) {
+                0 -> island.pointerDown(vx, vy)
+                1 -> island.pointerMove(vx, vy)
+                2 -> island.pointerUp(vx, vy)
+            }
         }
     }
 
@@ -275,10 +323,10 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onControlDisconnected() {
         runOnUiThread {
-            AppState.audioToTablet = false
-            AppState.cameraOverride = false
+            AppState.resetHostState()
             if (island.isOpen()) island.collapseNow()
             island.invalidate()
+            dashboard.invalidate()
         }
     }
 
@@ -286,6 +334,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         runOnUiThread {
             AppState.audioToTablet = active
             island.invalidate()
+            dashboard.invalidate()
         }
     }
 
@@ -293,6 +342,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         runOnUiThread {
             AppState.cameraOverride = active
             island.invalidate()
+            dashboard.invalidate()
             // Some OEM policies temporarily drop the panel to 60 Hz while a camera client is active;
             // re-assert our preferred display mode (120 Hz requested by the host).
             applyRefresh(AppState.hostRefreshHz)
@@ -315,6 +365,24 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         runOnUiThread { island.dismissByHostRightClick() }
     }
 
+    override fun onAudioLevel(master: Int, muted: Boolean) {
+        runOnUiThread {
+            island.invalidate()
+            dashboard.invalidate()
+        }
+    }
+
+    override fun onImmersiveState(active: Boolean) {
+        runOnUiThread {
+            island.invalidate()
+            dashboard.invalidate()
+        }
+    }
+
+    override fun onIslandScroll(steps: Int) {
+        runOnUiThread { island.onWheel(steps) }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_CAMERA) {
@@ -330,14 +398,17 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     override fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {
-        runOnUiThread { dashboard.setDeckResult(ok, msg) }
+        runOnUiThread {
+            dashboard.setDeckResult(ok, msg)
+            island.onDeckResult(ok, msg)
+        }
     }
 
     override fun onHotkey(id: Int) {
         runOnUiThread {
             when (id) {
                 1 -> island.forceToggle()
-                2 -> setMode((AppState.mode + 1) % 4, true)
+                2 -> setMode((AppState.mode + 1) % 3, true)
             }
         }
     }
@@ -360,30 +431,29 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         setMode(mode, true)
     }
 
-    override fun onIslandQuick(action: String) {
-        when (action) {
-            "vol_down" -> sendDeck("Volume -", "volume", "{\"delta\":-2}")
-            "vol_up" -> sendDeck("Volume +", "volume", "{\"delta\":2}")
-            "mic_mute" -> sendDeck("Mic Mute", "mic_mute", "{}")
-            "display_lock" -> sendDeck("Display Lock", "display_lock", "{}")
-            "audio_to_tablet" -> sendDeck("Tablet audio", "audio_to_tablet", "{}")
-            "camera_override" -> {
-                if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                    pendingCameraToggle = true
-                    requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
-                } else {
-                    sendDeck("Camera override", "camera_override", "{}")
-                }
-            }
-            "screenshot_combined" -> sendDeck("Combined screenshot", "screenshot_combined", "{}")
-            "bench_toggle" -> toggleBench()
-            "disconnect" -> sendDeck("Disconnect stream", "stream_stop", "{}")
+    override fun onIslandAction(label: String, op: String, argsJson: String) {
+        if (op == "camera_override") requestCameraToggle()
+        else if (op == "bench_toggle") toggleBench()
+        else if (op == "disconnect") sendDeck(label, "stream_stop", "{}")
+        else sendDeck(label, op, argsJson)
+    }
+
+    override fun onTabletBrightness(pct: Int) {
+        applyTabletBrightness(pct)
+    }
+
+    private fun requestCameraToggle() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            pendingCameraToggle = true
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+        } else {
+            sendDeck("Camera override", "camera_override", "{}")
         }
     }
 
-    override fun onIslandExpanded(rectInView: RectF) {
+    private fun sendIslandRect(rectInView: RectF) {
         if (root.width <= 1 || root.height <= 1) {
-            root.postOnAnimation { onIslandExpanded(rectInView) }
+            root.postOnAnimation { sendIslandRect(rectInView) }
             return
         }
         val vw = root.width.coerceAtLeast(1).toFloat()
@@ -398,6 +468,14 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         )
     }
 
+    override fun onIslandExpanded(rectInView: RectF) {
+        sendIslandRect(rectInView)
+    }
+
+    override fun onIslandGeometry(rectInView: RectF) {
+        if (island.isOpen()) sendIslandRect(rectInView)
+    }
+
     override fun onIslandCollapsed() {
         control?.sendIslandState(0, 0, 0, 0, 0)
     }
@@ -408,7 +486,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     override fun onDeck(label: String, op: String, argsJson: String, destructive: Boolean) {
-        if (destructive) {
+        if (op == "camera_override") {
+            requestCameraToggle()
+        } else if (destructive) {
             confirmOverlay.ask(
                 "$label the PC?",
                 "Sent to the host over the ADB control channel."
@@ -418,9 +498,14 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         }
     }
 
+    override fun onDeckBrightness(pct: Int) {
+        applyTabletBrightness(pct)
+    }
+
     private fun sendDeck(label: String, op: String, argsJson: String) {
         if (!AppState.controlConnected) {
             dashboard.setDeckResult(false, "$label - PC not connected")
+            island.onDeckResult(false, "$label - PC not connected")
             return
         }
         val id = reqSeq.incrementAndGet()
@@ -480,6 +565,11 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         super.onPause()
         activityResumed = false
         updateGlRunning()
+        try {
+            val v = AppState.tabletBrightness.coerceIn(5, 100)
+            getSharedPreferences("limitless", MODE_PRIVATE).edit().putInt("tabletBrightness", v).apply()
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onResume() {

@@ -15,11 +15,11 @@
 │  control (Control Deck RPC executor + macro engine)                                                 │
 └──────────────────────────────────────────────────────────────────┼──────────────────────────────────┘
                                                                    │ USB 2.0 HS 480 Mbps (adb tunnel ~263 Mbps)
-┌────────────────────────── Android (Kotlin, custom Views, AGSL, no AndroidX) ─────────────────────────┐
+┌────────────────────────── Android (Kotlin, custom Views, Canvas, no AndroidX) ────────────────────────┐
 │ MainActivity (fullscreen, immersive, keep-screen-on, 120 Hz)                                         │
 │  ├ VideoGlView (MediaCodec → SurfaceTexture → GLSurfaceView continuous 120Hz + lockstep release)     │
-│  ├ Native UI layer: Six Eyes / Control Deck / Hybrid (custom Canvas + Choreographer)                │
-│  ├ Island overlay (AGSL RuntimeShader glass pill, invisible unless hovered)                         │
+│  ├ Native UI layer: Performance / Control Deck (custom Canvas + Choreographer)                       │
+│  ├ Island overlay (obsidian/burgundy unified control center, invisible unless hovered)               │
 │  └ Cursor overlay (host-driven, native 120 Hz)                                                       │
 │  net: video server 44001, control 44002 (duplex), telemetry 44003 (duplex) — loopback only           │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -30,9 +30,11 @@
 | Mode | Video | Telemetry | Control | Notes |
 |---|---|---|---|---|
 | Secondary Display | live HEVC stream | minimal | input/cursor/island | default; cursor drawn natively from host coordinates |
-| Six Eyes | **suspended** (0 encode/decode) | full | pointer bridge + hotkeys | VDD kept alive by default |
-| Control Deck | suspended | light | full | same |
-| Hybrid | suspended | full | full | grid of widgets + controls |
+| Performance (was Six Eyes) | **suspended** (0 encode/decode) | full | pointer bridge + hotkeys | VDD kept alive by default; native telemetry dashboard |
+| Control Deck | suspended | full (mixer/audio + telemetry) | full | modular rail / hero / side cards / per-app mixer |
+
+Hybrid mode (mode 3) was removed completely in Session 39: control protocol, host console, tablet tabs,
+Island tabs and native UI now expose only DISPLAY, PERFORMANCE and DECK.
 
 Mode switch: single Android Activity; video GLSurfaceView visibility toggled; host pauses capture/encode and
 requests fresh IDR on resume. VDD monitor stays alive → arrangement preserved. Cursor is parked on primary +
@@ -97,7 +99,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   mean 8.33 ms / 120.0 fps, max <9 ms, 0 intervals >12 ms over 500 samples. A direct MediaCodec NV12 SurfaceView overlay
   latched only 60-90 fps; TextureView was tested and rejected (92 fps); async SurfaceTexture without lockstep dropped
   ~18% of frames; single-buffer SurfaceTexture is rejected by the OMX decoder. GL rendering is paused while the activity
-  is not resumed or in native modes (Six Eyes / Deck / Hybrid).
+  is not resumed or in native modes (Performance / Control Deck).
 - **Orientation**: manifest uses `screenOrientation="user"` (follows system auto-rotate/rotation lock) with
   `configChanges` handling; `onConfigurationChanged` reports current display pixels/rotation (`Orientation` 109) and
   keeps immersive mode. Host `DisplayInfo` updates `AppState.streamWidth/Height` and `VideoGlView` resizes the
@@ -162,8 +164,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   I-beam/text 1, hand/finger 2, crosshair 3, resize 4-7, move 8, wait 9, help 10, up-arrow 11, no 12; unknown custom
   cursors fall back to arrow). `CursorView` renders all shapes as crisp hardware-antialiased vector paths at high-DPI
   (thin ~2 px dark outline, white fill, no blurry shadow; I-beam over typable fields, hand pointer over links/buttons),
-  sized ~42 px tall at 2560x1600. The pointer is visible only while the host cursor is inside the VDD monitor bounds, no touch is active, and Windows reports the system cursor as actually shown (`CURSOR_SHOWING` with non-null `hCursor`). When a foreground app/game hides the system cursor (`ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls, fullscreen video, etc.) the tablet overlay is suppressed so no artificial arrow floats over game crosshairs; transition logging records hidden/visible. `CursorView` is cursor-only; the old bottom-left stream HUD pill (FPS/latency/drops) was removed in Session 37. Island hover/click handling works in **every mode** (Secondary Display, Six Eyes,
-  Control Deck, Hybrid), so moving the host cursor to the top-center activation zone opens the Island over native
+  sized ~42 px tall at 2560x1600. The pointer is visible only while the host cursor is inside the VDD monitor bounds, no touch is active, and Windows reports the system cursor as actually shown (`CURSOR_SHOWING` with non-null `hCursor`). When a foreground app/game hides the system cursor (`ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls, fullscreen video, etc.) the tablet overlay is suppressed so no artificial arrow floats over game crosshairs; transition logging records hidden/visible. `CursorView` is cursor-only; the old bottom-left stream HUD pill (FPS/latency/drops) was removed in Session 37. Island hover/click/wheel handling works in **every mode** (Secondary Display, Performance,
+  Control Deck), so moving the host cursor to the top-center activation zone opens the Island over native
   dashboards too. Clicks on the rest of the native-mode UI still require touch (full pointer bridge remains future work).
 - Touch/pen: Android `MotionEvent` → `InputEvent` → host `Touch` control message (stream space). The host maps
   the touch to the current Tablet/VDD display rect and **fails closed** unless `MonitorFromPoint` confirms the target is
@@ -188,10 +190,22 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   releases; 4 ms `GetAsyncKeyState` polling in the cursor-sender thread, no keyboard hook; modifiers excluded so
   Ctrl+[/Ctrl+] don't also trigger it). Lock state updates, cursor moves
   and the watchdog are serialized so target switches cannot be overwritten by the old rect. Host UI has a DISPLAY LOCK
-  row (`LAPTOP`/`TABLET` buttons, disabled while locked; hint lists the hotkeys); tablet Deck/Hybrid/Island
-  `DISPLAY LOCK` uses the `display_lock` RPC to lock to the tablet (refuses while already locked and reports the unlock
-  hotkey). Lock persists across stream stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host
-  exit, or if the locked display disappears (`WM_DISPLAYCHANGE`).
+  row (`LAPTOP`/`TABLET` buttons, disabled while locked; hint lists the hotkeys); tablet Deck / Island `LOCK`
+  uses the `display_lock` RPC to lock to the tablet (refuses while already locked and reports the unlock hotkey).
+  Telemetry carries `displayLock.{active,target}` so the Deck/Island reflect the real lock state. Lock persists across
+  stream stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host exit, or if the locked display
+  disappears (`WM_DISPLAYCHANGE`).
+- **Window Teleport**: moves the currently focused app/game window between Laptop/primary and Tablet/VDD displays via
+  `GetWindowPlacement`/`SetWindowPlacement` (preserving maximized vs normal state, relative center/proportion and
+  foreground; fallback `ShowWindow`/`SetWindowPos`/`SW_MAXIMIZE` for frames that ignore cross-monitor placement). The
+  tablet triggers it with Deck hero `WINDOW TELEPORT`, Island `TELEPORT`, or the configurable host global hotkey
+  `HKCU\Software\Limitless\teleportHotkey` (default `Ctrl+Alt+T`, fallbacks `Ctrl+Alt+Shift+T`, `Ctrl+Alt+F9`,
+  `Ctrl+Alt+F11`; `WM_HOTKEY` path runs on a worker thread). The focused app window, cursor, Display Lock and other
+  windows are untouched; the teleported window stays foreground.
+- **Immersive Mode**: host `immersive {}` toggles hiding/restoring the `Shell_SecondaryTrayWnd` secondary taskbar that
+  sits on the Tablet/VDD monitor (primary taskbar, windows and cursor untouched). The hidden taskbar handles + original
+  visibility are tracked; restored on toggle-off, disconnect, control loss and host exit. State is pushed via
+  `ImmersiveState` (type 18) and telemetry `immersive`, and shown on the Deck DISPLAY card and Island `IMMERSIVE` tile.
 - Win+D (Show Desktop) is **display-centered**: what Windows Win+D actually does is a single global Explorer Show
   Desktop action (minimizes all visible windows on every monitor, often in two waves with delayed/maximized windows
   arriving ~0.5–0.7 s later; subsequent presses act globally too; the system owns the chord — `RegisterHotKey` for
@@ -214,46 +228,60 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (`retrigger`) share the frozen snapshot and are handled sequentially. Elevated windows on a non-active display may
   be protected from restore by UIPI (logged `WARNING nonActiveLeftMinimized=...`); graceful host exit restores all
   windows hidden by our per-display state.
-- Island: Android overlay view, AGSL `RuntimeShader` pill; state `HIDDEN→ARMED(hover 250 ms)→EXPANDED→COLLAPSING`.
-  Available in every tablet mode (Android feeds host cursor coordinates to `IslandView` regardless of mode).
-  Host knows activation zone + interactive rect (device reports after expand); while expanded host installs
-  `WH_MOUSE_LL` whenever connected — both while streaming in Secondary Display and in native modes where video is
-  stopped — swallowing clicks in rect and forwarding as Island pointer events; never steals focus; unhooks on
-  collapse/dismiss/disconnect/host exit; releases held buttons. **Pointer stays visible above the expanded panel**
-  (host never hides the cursor over the Island; `CursorView` is raised above `IslandView` on the tablet) and the
-  panel draws hover highlights on mode tabs / quick actions from real-time cursor coordinates. Pressing a mode tab or
-  quick action does **not** force-collapse the panel: while the cursor remains over the expanded Island it stays open
-  (allowing consecutive actions/mode switches); it collapses via the normal dismiss timer after the cursor leaves, via
-  an outside tap in touch mode, or after the 9 s touch idle timeout. **Right-click inside the expanded panel is a
-  "peek" dismiss**: the host's `WH_MOUSE_LL` hook swallows the right-button down and the matched right-button up (and
-  dblclk) so no background right-click/context menu is emitted, sends `IslandDismiss` (control type 16), and Android
-  collapses the panel immediately while latching hover-expand until the cursor leaves the Island territory (activation
-  zone + panel bounds). The cursor stays put, so an underlying tab/button revealed by the collapse can be left-clicked
-  immediately; once the cursor leaves the territory and re-enters the activation zone, hover expands the Island again.
-  The hook remains installed only while the Island is expanded plus the short paired release of a swallowed right-click.
-  The expanded Island is
-  widened to 54% of view width to fit 9 quick actions (VOL-, VOL+, MIC MUTE, DISPLAY LOCK, TABLET AUDIO, CAMERA, COMBINED SHOT,
-  BENCH, DISCONNECT; panel widened to 60% in session 29); `CAMERA` sends `camera_override {}` and
-  `COMBINED SHOT` sends `screenshot_combined {}`.
+- Island (Session 39 redesign): Android overlay view; state `HIDDEN→ARMED(hover 250 ms)→EXPANDED→COLLAPSING`;
+  obsidian/burgundy compact pill (`mark + LIMITLESS + live dot`) expands smoothly with one Choreographer animator
+  into a 1320-design-px unified control center (`IslandView.kt`). Lightweight Canvas (no AGSL shader): dark layered
+  gradient card, crimson glow, hairline borders and Geist typography. Content: header (brand + live FPS/latency/
+  battery or transient action result), 3-mode segmented rail (DISPLAY / PERFORMANCE / DECK), **Master Volume card**
+  (real Windows endpoint slider, mute/unmute, value, drag + wheel, synced via `AudioLevel` 17), **Tablet Brightness
+  card** (local fullscreen window brightness 5-100%, persistent, drag + wheel), six quick tiles (`LOCK`, `SHOT`,
+  `CAMERA`, `SPEAKER`, `TELEPORT`, `IMMERSIVE` with real state) and an expandable **App Audio Mixer** (MIXER toggle
+  animates panel taller; 2x2 grid of active Windows sessions with cached PNG icons, per-app slider, mute/unmute and
+  +N MORE count; `set_app_volume`/`set_app_mute`). Host knows activation zone + interactive rect (`IslandState`,
+  re-sent when mixer toggles via `onIslandGeometry`); while expanded host installs `WH_MOUSE_LL` in every mode
+  (including native modes), swallows clicks in the panel and captures left-button up even outside it (drags never
+  stick), forwards wheel notches as `IslandScroll` 19, and swallows right clicks as `IslandDismiss` 16 (peek dismiss
+  + hover latch until cursor leaves). Cursor moves drive slider drags through the normal `Cursor` stream. Never steals
+  focus; unhooks on collapse/dismiss/disconnect/host exit; pointer stays visible above panel. Pressing tabs/actions
+  keeps the panel open while hovered; collapses after cursor-leave dismiss timer, outside touch tap or 9 s touch idle.
+  Touch control updates throttle RPC/brightness (~45/30 ms) and dedupe identical values.
 - Pointer Bridge (video suspended): host raw-input relative motion → Android-rendered cursor → synthetic touch on native UI.
 
-## 8. Telemetry (Six Eyes)
+## 8. Telemetry & Performance tab
 
 Host sources: PresentMon ETW (foreground game FPS/avg/1% low/frametimes; via helper/elevation or N/A),
 NVML/NVAPI + PDH GPU Engine/Memory + NVENC stats (dGPU), PDH/IGCL (iGPU), ASUS ACPI (profiles/fan, else N/A),
-`GetSystemPowerStatus` (battery/AC), ICMP ping, stream stats. Tablet sources: BatteryManager/charge counter,
-thermal zones, stream decode/present stats. All rendered natively on Android; unavailable = `N/A`.
+`GetSystemPowerStatus` (battery/AC), ICMP ping, stream stats, Core Audio default endpoint master volume/mute and
+per-process session mixer (`IAudioSessionManager2`/`ISimpleAudioVolume`, active-first, cached 32x32 PNG icons via
+WIC base64), `immersive`, `displayLock.{active,target}`, `teleportKey`. Tablet sources: BatteryManager/charge counter,
+thermal zones, stream decode/present stats, local brightness. All rendered natively on Android; unavailable = `N/A`.
+**Performance tab** (mode 1, redesigned Session 39) uses obsidian cards: large burgundy FPS hero (Game FPS when
+PresentMon exists, otherwise stream FPS when streaming, else honest N/A + target chart), GPU card (util big +
+temp/power/VRAM/clock + bar), System card (CPU util/temp/clock, RAM bar, laptop/tablet battery), full-width Stream
+Pipeline strip (Capture/Encode/Send/Present bars vs target with in-flight/target/encoder), and bottom three cards
+(LINK latency/bitrate/ping/drops/in-flight/preset, ACTIVE WINDOW app/mode/encoder/power sync/teleport key, TABLET
+battery/temp/current/brightness/refresh+stream/presented). Hybrid has been removed.
 
-## 9. Control Deck & Hybrid
+## 9. Control Deck
 
-- RPC over control channel: `{id, op, args}` → `{id, ok, error}`; whitelist ops only.
-- Ops: launch app, open URL/folder, master/app volume (Core Audio COM), mic mute, audio output switch,
-  media keys, screenshot (WIC PNG of the display containing the host cursor; combined all-displays virtual-desktop
-  capture via Island `COMBINED SHOT` -> `screenshot_combined`), recording via OBS WebSocket (optional), Task Manager, display lock,
-  move window to display, display mode switch, brightness (WMI, laptop panel), power profile (powercfg),
-  ASUS profile, sleep/restart/shutdown (confirmed), hotkey combo (SendInput).
-- Macros: ordered steps + optional delay, cancel token, per-step error report. Destructive ops require confirm.
-- Hybrid: grid engine where cells are Six Eyes widgets or Deck controls; profiles stored as JSON on tablet.
+- RPC over control channel: `{id, op, args}` → `{id, ok, error}`; whitelist ops only, strict flat JSON schemas.
+- Ops (Session 39 additions in bold): launch app, open URL/folder, master volume `volume` delta / **`set_volume`** /
+  **`set_mute`** and `mute_toggle` via `IAudioEndpointVolume`, **`set_app_volume` / `set_app_mute`** via
+  `ISimpleAudioVolume`, mic mute, audio output switch (`audio_to_tablet`), **`window_teleport`**,
+  **`immersive`**, media keys, screenshot (`screenshot` cursor display, `screenshot_combined` virtual desktop; WIC
+  PNG), Task Manager, display lock, legacy `move_window`, power profile, sleep/restart/shutdown (confirmed).
+  Nothing is passed to a shell.
+- Deck (mode 2, redesigned Session 39 following the local reference layout): obsidian outer frame with modular
+  zones — left rail (white spark brand circle, 7 tool buttons SHOT/BOTH/LOCK/MOVE/FULL/SPKR/CAM with active-state
+  gradients, bottom DISPLAY mode button), centre burgundy hero (active PC window, primary white `WINDOW TELEPORT`
+  pill + global hotkey hint, bottom media transport bar with play/pause/prev/next and real stream health bar), centre
+  bottom **App Audio Mixer** (2x3 grid, icons, ACTIVE/IDLE session label, per-app slider + mute, +N MORE), right column
+  (link pill, **Master Audio** with big percent, mute, slider and Speaker Override switch, **Display** card with
+  Display Lock + Immersive switches, **Tablet** card with brightness slider, battery/charging and temp/current/panel/
+  stream rows). Action results echo in the footer. Tablet brightness is device-local via fullscreen
+  `LayoutParams.screenBrightness` (5-100%, persisted in SharedPreferences, initialized from system brightness, no
+  WRITE_SETTINGS); master/app volume are optimistic locally and reconciled by telemetry/control messages.
+- Macros/recording/OBS remain future work; destructive ops keep the branded confirm sheet.
 
 ## 10. Startup & resilience
 
@@ -268,26 +296,29 @@ thermal zones, stream decode/present stats. All rendered natively on Android; un
 
 See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
 `windows/src/{app,ui,adb,display,capture,encode,transport,stream,input,telemetry,control,core,tools}`,
-`android/app/src/main/java/dev/limitless/{core,net,stream,sixeyes,deck,hybrid,island,cursor,settings}`.
+`android/app/src/main/java/dev/limitless/{core,net,ui}` (`MainActivity`, `IslandView`, `DashboardView`,
+`CursorView`, `BenchOverlayView`, `ConfirmOverlay`, `Theme`, `Icons`, `AppIcons`).
 
-## 12. Visual system & icons ("Textured Infinity")
+## 12. Visual system & icons ("Obsidian / Burgundy", Session 39)
 
-- **Palette**: bright crimson `#EE0039`, deep burgundy `#54091B`, paper white `#FBF8F9` / `#FFFFFF`, blush
-  surfaces `#FFF5F7` / `#FDEBF0`, charcoal ink `#2A2326`, muted `#6E5A62` / `#9A8A90`, hairlines `#EADCE0`.
-  Reference composition is a diagonal crimson->burgundy gradient wave across the upper screen with a soft shadowed
-  edge over a clean paper/blush lower area, large rounded gradient cards, white capsules/pills, charcoal text and soft
-  burgundy shadows.
-- **Android (`ui/Theme.kt`)**: `Art.background()` draws the diagonal gradient wave + paper lower area + grain;
-  `Art.panel()` draws white/blush rounded cards with soft shadow/border; `Art.gradientPanel()` and
-  `Art.gradientPill()` draw the reference `#EE0039 -> #B0002C -> #54091B` rounded gradient card/capsule;
-  `Art.mark()` is now an infinity loop matching the app icon. Used across `DashboardView` (Six Eyes/Deck/Hybrid,
-  gradient hero card + white panels + gradient primary control), `CursorView` (cursor-only overlay), `IslandView`
-  (gradient panel, white text, translucent/white quick-action circles), `BenchOverlayView` (gradient board, white/pink
-  metrics and chart), `ConfirmOverlay` (white sheet, blush cancel, gradient confirm) and `OverlayView`.
-- **Windows host (`limitless.cpp`)**: Direct2D UI mirrors the theme: diagonal crimson->burgundy header wave over
-  paper-white canvas, light DWM caption (`RGB 251,248,249`), white capsule CTA with crimson trailing circle,
-  gradient rounded benchmark hero card with white/blush metrics and chart, white row cards with gradient active pills,
-  and the infinity-loop brand mark.
+- **Palette**: near-black obsidian `#090708` / `#120C0F`, layered dark card shells `#1E1519` / `#130F11`, deep
+  burgundy `#54091B` / `#7C0F29`, signature crimson `#EE0039` / bright `#FF3B66`, clean white text `#F5EFF1`,
+  muted `#B3A6AB` / `#7C6F75`, dark hairlines `#3B2B32` / `#281D23`, soft pink accent `#FFB1C4`. The reference
+  layout image (`64b7d277f909aa5b5084805d0926f82f.jpg`) drove the Deck's modular frame: rounded outer shell, left
+  vertical icon rail with circular spark button, large central hero panel + bottom transport pill, right stacked
+  cards, and a compact bottom control/mixer grid.
+- **Android (`ui/Theme.kt`)**: `Art.background()` draws an obsidian vertical gradient, restrained burgundy radial
+  glows, vignette and fine grain; `Art.panel()` draws layered dark instrument cards with black shadow, burgundy rim,
+  hairline border, inner gradient and top highlight; `Art.inset()` dark nested surfaces; `Art.gradientPanel()` /
+  `Art.gradientPill()` draw the signature crimson -> burgundy gradient card/capsule; `Art.slider()` draws recessed
+  dark tracks with crimson gradient fill, halo and white knob; `Art.switch()` draws pill switches; `Art.mark()` is
+  the infinity loop. Used across `DashboardView` (Performance + Deck), `IslandView`, `CursorView`, `BenchOverlayView`,
+  `ConfirmOverlay` (dark sheet, gradient confirm) and `OverlayView`. `AppIcons` decodes/caches host-sent mixer PNG
+  icons.
+- **Windows host (`limitless.cpp`)**: Direct2D console recolored to match: obsidian background with a subdued
+  burgundy header wave, dark DWM caption (`RGB 13,10,12`), dark panels with dark hairlines, white capsule CTA with dark
+  ink + crimson trailing circle, gradient crimson->burgundy benchmark hero, dark active pills, white status text and
+  infinity brand mark; mode rail shows SECONDARY / PERFORMANCE / DECK (Hybrid removed).
 - **Icons**: `Textured Infinity Within Burgundy Brush Ring.png` is cropped to a tight square around the red brush ring +
   infinity art (source alpha bbox ~973x941, crop side 985 px centered at 761,512) and scaled to fill the icon so only
   the circle + infinity are visible (no wide padding/outer card). Windows `windows/assets/limitless.ico` (16/20/24/32/40/
@@ -299,12 +330,15 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   visible 72 dp / 288 px viewport) fills the launcher mask with the circle + infinity. Manifest declares
   `android:icon` + `android:roundIcon`.
 
-## 13. Tablet audio route (TABLET AUDIO)
+## 13. Tablet audio route (SPEAKER OVERRIDE)
 
-- **Island action**: the expanded Island's quick-action row includes `TABLET AUDIO` (icon + active ring highlight);
-  tapping sends Deck RPC `audio_to_tablet {}` while the Island stays expanded as long as the cursor remains over it.
-  Tapping it again toggles the route off and restores the previous PC output. Host sends `AudioState` (control type 12)
-  on connect/toggle so the active state highlights immediately; state clears on control disconnect.
+- **Island/Deck action**: the expanded Island quick tile `SPEAKER` and the Deck Master Audio `SPEAKER OVERRIDE`
+  switch send Deck RPC `audio_to_tablet {}` while the cursor stays over the Island (or via touch on the Deck).
+  Tapping again toggles the route off and restores the previous PC output. Host sends `AudioState` (control type 12)
+  on connect/toggle so the active gradient/switch highlights immediately; state clears on control disconnect.
+  Master volume slider/mute in the Island/Deck control the real Windows default render endpoint
+  (`IAudioEndpointVolume`) via `set_volume`/`set_mute` and sync back over `AudioLevel` (type 17) plus telemetry;
+  the per-app mixer uses `IAudioSessionManager2`/`ISimpleAudioVolume` session volume/mute.
 - **Host capture (`windows/src/app/limitless.cpp`)**: a dedicated audio thread initializes WASAPI (MTA), connects
   loopback audio channel 44004 (handshake channel 4, token), gets the current default `eRender/eConsole` endpoint,
   opens `IAudioClient` in shared loopback mode (30 ms buffer, polling `IAudioCaptureClient` every 4 ms), converts the
@@ -328,8 +362,8 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   temporarily unmutes / raises media volume to 60% of max (e.g. 90/150 on the Xiaomi Pad 5), remembering the original
   volume/mute state and restoring it when the last connection ends unless the user changed it in the meantime.
   It also calls `AudioTrack.setPreferredDevice()` with the built-in speaker `AudioDeviceInfo` so tablet-side
-  Bluetooth/USB/headset outputs do not capture the PC audio stream - TABLET AUDIO always overrides Bluetooth and comes
-  out of the tablet speakers (falls back to default route only if no built-in speaker device is reported).
+  Bluetooth/USB/headset outputs do not capture the PC audio stream - SPEAKER OVERRIDE always overrides Bluetooth and
+  comes out of the tablet speakers (falls back to default route only if no built-in speaker device is reported).
   Overlapping reconnect sockets are reference-counted so volume/focus is restored only after the last one closes;
   AudioFocus is abandoned on end. Logs volume changes and the first audible PCM chunk (`peak > 2048`) for diagnostics.
   Closing the host socket releases the track; `MainActivity` owns the server lifecycle (passing application context)
@@ -341,7 +375,7 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
 
 ## 14. Camera override (TABLET CAM)
 
-- **Controls**: host UI `CAMERA OVERRIDE` row (`TABLET CAM` button, active pill `TABLET CAM ON`, window client 940x920), Island quick action `CAMERA` (pink active ring) and Deck RPC `camera_override {}`. Host sends `CameraState` (control type 13) on connect/toggle; Android requests runtime `CAMERA` permission on Island tap / `CameraPermissionRequest` (type 14) if needed.
+- **Controls**: host UI `CAMERA OVERRIDE` row (`TABLET CAM` button, active pill `TABLET CAM ON`, window client 940x920), Island quick tile `CAMERA`, Deck rail `CAM` and `camera_override {}` RPC. Host sends `CameraState` (control type 13) on connect/toggle; Android requests runtime `CAMERA` permission on Island tap / `CameraPermissionRequest` (type 14) if needed.
 - **Tablet (`net/CameraServer.kt`, port 44005, handshake channel 5)**: on accepted connection opens the front Camera2 device (fallback any camera), selects a ~1280x720 JPEG output size, computes JPEG orientation for the current display rotation, starts a repeating `TEMPLATE_PREVIEW` JPEG capture session (JPEG quality 82) on ImageReader and sends a 16-byte `CAMG` config + `u32 size; u32 w; u32 h; u32 flags; u64 ts; jpeg[]` frames (measured ~30 fps, 56-230 KB/frame). Socket EOF stops/closes camera, ImageReader and HandlerThread.
 - **Host (JPEG -> shared NV12)**: connects camera channel, waits config + first decoded frame, decodes JPEG via WIC (`GUID_WICPixelFormat32bppBGRA`), converts/scales to 1280x720 NV12 with the existing `convertBgraToNv12` AVX2 converter, writes a seqlock-protected frame into `C:\ProgramData\Limitless\cam_frames.dat` (file-backed section mapped read-only by the virtual camera DLL; directory/DLL ACL grants LOCAL SERVICE/SYSTEM/Users RX).
 - **Windows virtual camera (`windows/src/vcam/vcam_source.cpp` -> `limitless_vcam_source.dll`)**: user-mode Media Foundation `IMFMediaSourceEx`/`IMFMediaStream2` COM source + `IMFActivate` factory registered under HKLM CLSID `{7C3F8B52-4E1A-4D9E-9F2B-6A8D1C0E5B71}` by `limitless_camtool.exe register-vcam` (copies DLL to `C:\ProgramData\Limitless`, grants service read access). Host calls `MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource, Session, CurrentUser, "Limitless Tablet Camera", CLSID)` + `Start`; stream descriptor offers 1280x720@30 NV12 and RGB32; `RequestSample` reads latest shared frame (or studio-black if none) and converts NV12->RGB32 when requested. Virtual camera disappears automatically when the host process/session ends. Structure adapted from MIT VCamSample (attribution in THIRD_PARTY_NOTICES).

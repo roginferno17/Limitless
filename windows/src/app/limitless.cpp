@@ -28,9 +28,11 @@
 #include <mferror.h>
 #include <initguid.h>
 #include <wincodec.h>
+#include <winver.h>
 #include <mmsystem.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmreg.h>
@@ -70,6 +72,7 @@
 #pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "version.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "powrprof.lib")
@@ -154,6 +157,13 @@ static std::atomic<bool> g_audioInitOk{false};
 static std::string g_audioInitErr;
 static std::mutex g_audioCvMu;
 static std::condition_variable g_audioCv;
+// immersive mode (hide secondary monitor taskbar on the Tablet display)
+static std::atomic<bool> g_immersive{false};
+static std::mutex g_immersiveMu;
+static std::vector<HWND> g_immersiveTaskbars;
+static std::vector<BOOL> g_immersiveTaskbarWasVisible;
+static void sendImmersiveState();
+static void sendAudioLevel(bool force);
 
 // tablet camera override (tablet JPEG stream -> NV12 shared memory -> Windows virtual camera; laptop webcam disabled)
 static std::atomic<bool> g_camActive{false};
@@ -440,6 +450,7 @@ static void releaseInjectedTouch();
 static constexpr int kDisplayLockHotkeyId = 0x4C44;          // Ctrl+Alt+L (configurable): toggle / unlock
 static constexpr int kDisplayLockLaptopHotkeyId = 0x4C45;    // Ctrl+[: lock Laptop / primary
 static constexpr int kDisplayLockTabletHotkeyId = 0x4C46;    // Ctrl+]: lock Tablet / VDD
+static constexpr int kTeleportHotkeyId = 0x4C47;             // Ctrl+Alt+T (configurable): window teleport
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
 #endif
@@ -449,6 +460,8 @@ static std::atomic<bool> g_dlTabletHotkeyOk{false};
 static std::string g_dlHotkeyLabel = "Ctrl+Alt+L";
 static UINT g_dlHotkeyMods = MOD_CONTROL | MOD_ALT;
 static UINT g_dlHotkeyVk = 'L';
+static std::atomic<bool> g_tpHotkeyOk{false};
+static std::string g_tpHotkeyLabel = "Ctrl+Alt+T";
 
 static std::string trimAscii(std::string s) {
     size_t a = 0, b = s.size();
@@ -576,6 +589,43 @@ static void registerDisplayLockHotkey(HWND hwnd) {
             llog(std::string("display lock: hotkey busy/unavailable: ") + th.label);
         }
     }
+}
+
+// Window teleport global hotkey (configurable via HKCU\Software\Limitless\teleportHotkey;
+// default Ctrl+Alt+T). Moves the focused window to the other display; see teleportFocusedWindow.
+static void registerTeleportHotkey(HWND hwnd) {
+    std::string configured = "Ctrl+Alt+T";
+    char buf[80] = {};
+    DWORD sz = sizeof(buf), type = 0;
+    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Limitless", "teleportHotkey", RRF_RT_REG_SZ, &type, buf, &sz) == ERROR_SUCCESS) {
+        buf[sizeof(buf) - 1] = 0;
+        std::string v = trimAscii(buf);
+        if (!v.empty()) configured = v;
+    }
+    std::vector<std::string> candidates;
+    candidates.push_back(configured);
+    if (_stricmp(configured.c_str(), "Ctrl+Alt+T") != 0) candidates.push_back("Ctrl+Alt+T");
+    candidates.push_back("Ctrl+Alt+Shift+T");
+    candidates.push_back("Ctrl+Alt+F9");
+    candidates.push_back("Ctrl+Alt+F11");
+    bool ok = false;
+    for (auto& c : candidates) {
+        UINT mods = 0, vk = 0;
+        std::string norm;
+        if (!parseHotkeySpec(c, mods, vk, norm)) {
+            llog("window teleport: invalid hotkey spec '" + c + "'");
+            continue;
+        }
+        if (RegisterHotKey(hwnd, kTeleportHotkeyId, mods | MOD_NOREPEAT, vk)) {
+            g_tpHotkeyLabel = norm;
+            g_tpHotkeyOk.store(true);
+            ok = true;
+            llog("window teleport hotkey registered: " + norm + (c == configured ? " (configured)" : " (fallback)"));
+            break;
+        }
+        llog("window teleport: hotkey busy/unavailable: " + norm);
+    }
+    if (!ok) llog("window teleport: ERROR no hotkey could be registered");
 }
 
 static std::string wideToUtf8Small(const wchar_t* ws) {
@@ -974,6 +1024,13 @@ static void handleDisplayLockChordHotkey() {
     lockCurrentDisplayAtCursor("hotkey [ + ]");
 }
 
+static void displayLockSnapshot(bool& active, int& kind, std::string& label) {
+    std::lock_guard<std::mutex> lk(g_dlMu);
+    active = g_dl.active;
+    kind = g_dl.kind;
+    label = g_dl.label;
+}
+
 static bool lockTabletFromDeck(std::string& msg) {
     bool active = false;
     int kind = 0;
@@ -1288,6 +1345,119 @@ static MoveResult moveWindowToTarget(HWND hwnd, POINT source) {
     return SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE) != FALSE
                ? MoveResult::Moved
                : MoveResult::Failed;
+}
+
+// Window teleport: move the currently focused app/game window to the other display (Laptop <-> Tablet),
+// preserving maximized/normal state, approximate relative position and proportions. The window stays
+// active/foreground; cursor, display lock and other windows are untouched. Returns true on success.
+static bool teleportFocusedWindow(std::string& msg) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindow(fg)) { msg = "no foreground window"; return false; }
+    if (fg == g_hwnd) { msg = "focused window is the Limitless console"; return false; }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid || pid == GetCurrentProcessId()) { msg = "focused window is the Limitless console"; return false; }
+    std::wstring cls = windowClassName(fg);
+    if (cls == L"Progman" || cls == L"WorkerW" || cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd") {
+        msg = "no app window focused";
+        return false;
+    }
+    if (!IsWindowVisible(fg) || IsIconic(fg)) { msg = "focused window is minimized"; return false; }
+    HMONITOR srcHm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW srcMi{};
+    srcMi.cbSize = sizeof(srcMi);
+    if (!srcHm || !GetMonitorInfoW(srcHm, &srcMi)) { msg = "source display unavailable"; return false; }
+    DisplayTarget tab, lap;
+    if (!resolveTabletDisplay(tab) || !resolveLaptopDisplay(lap)) { msg = "display topology unavailable"; return false; }
+    std::string srcDev = wideToUtf8Small(srcMi.szDevice);
+    bool onTablet = _stricmp(srcDev.c_str(), tab.device.c_str()) == 0;
+    bool onLaptop = _stricmp(srcDev.c_str(), lap.device.c_str()) == 0;
+    const DisplayTarget& dst = onTablet ? lap : tab;
+    HMONITOR dstHm = MonitorFromPoint(POINT{(dst.rect.left + dst.rect.right) / 2, (dst.rect.top + dst.rect.bottom) / 2},
+                                      MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW dstMi{};
+    dstMi.cbSize = sizeof(dstMi);
+    if (!dstHm || !GetMonitorInfoW(dstHm, &dstMi)) { msg = "target display unavailable"; return false; }
+    if (dstHm == srcHm) { msg = std::string("window already on ") + (onTablet ? "Tablet" : "Laptop") + " (single display?)"; return false; }
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
+        msg = "focused window is cloaked";
+        return false;
+    }
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(fg, &wp)) { msg = "window placement unavailable"; return false; }
+    bool zoomed = IsZoomed(fg) != FALSE || wp.showCmd == SW_SHOWMAXIMIZED;
+    RECT wr{};
+    if (!GetWindowRect(fg, &wr)) { msg = "window rect unavailable"; return false; }
+    RECT ref = (zoomed && wp.rcNormalPosition.right > wp.rcNormalPosition.left && wp.rcNormalPosition.bottom > wp.rcNormalPosition.top)
+                   ? wp.rcNormalPosition : wr;
+    RECT srcWork = srcMi.rcWork, dstWork = dstMi.rcWork;
+    int srcW = srcWork.right - srcWork.left, srcH = srcWork.bottom - srcWork.top;
+    int dstW = dstWork.right - dstWork.left, dstH = dstWork.bottom - dstWork.top;
+    if (srcW < 100 || srcH < 100 || dstW < 100 || dstH < 100) { msg = "invalid monitor work area"; return false; }
+    int refW = ref.right - ref.left, refH = ref.bottom - ref.top;
+    if (refW < 200 || refH < 120) {
+        ref = wr;
+        refW = ref.right - ref.left;
+        refH = ref.bottom - ref.top;
+    }
+    if (refW < 120 || refH < 80) { refW = std::min(1100, dstW); refH = std::min(720, dstH); ref.left = srcWork.left + (srcW - refW) / 2; ref.top = srcWork.top + (srcH - refH) / 2; }
+    double cxFrac = ((ref.left + ref.right) * 0.5 - srcWork.left) / (double)srcW;
+    double cyFrac = ((ref.top + ref.bottom) * 0.5 - srcWork.top) / (double)srcH;
+    cxFrac = std::clamp(cxFrac, 0.08, 0.92);
+    cyFrac = std::clamp(cyFrac, 0.08, 0.92);
+    int nw = std::min(refW, dstW);
+    int nh = std::min(refH, dstH);
+    // For maximized windows preserve the normal size proportionally when it does not fit the target.
+    if (zoomed) {
+        double wFrac = std::clamp(refW / (double)srcW, 0.25, 1.0);
+        double hFrac = std::clamp(refH / (double)srcH, 0.25, 1.0);
+        nw = std::max(320, std::min(dstW, (int)std::lround(dstW * wFrac)));
+        nh = std::max(200, std::min(dstH, (int)std::lround(dstH * hFrac)));
+    } else {
+        nw = std::clamp(nw, std::min(320, dstW), dstW);
+        nh = std::clamp(nh, std::min(200, dstH), dstH);
+    }
+    int nx = (int)std::lround(dstWork.left + cxFrac * dstW - nw * 0.5);
+    int ny = (int)std::lround(dstWork.top + cyFrac * dstH - nh * 0.5);
+    nx = std::clamp(nx, (int)dstWork.left, (int)std::max((LONG)dstWork.left, (LONG)dstWork.right - nw));
+    ny = std::clamp(ny, (int)dstWork.top, (int)std::max((LONG)dstWork.top, (LONG)dstWork.bottom - nh));
+    RECT newNormal{nx, ny, nx + nw, ny + nh};
+    WINDOWPLACEMENT np = wp;
+    np.length = sizeof(np);
+    np.flags = 0;
+    np.showCmd = zoomed ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+    np.rcNormalPosition = newNormal;
+    BOOL placed = SetWindowPlacement(fg, &np);
+    bool arrived = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == dstHm;
+    if (!arrived && zoomed) {
+        // Some frames ignore cross-monitor SetWindowPlacement with SW_SHOWMAXIMIZED; restore -> move -> maximize.
+        ShowWindow(fg, SW_RESTORE);
+        SetWindowPos(fg, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(fg, SW_MAXIMIZE);
+        arrived = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == dstHm;
+    } else if (!arrived && !zoomed) {
+        SetWindowPos(fg, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+        arrived = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == dstHm;
+    }
+    if (!arrived) {
+        msg = "window teleport failed (elevated/app window?)";
+        llog("window teleport: FAILED placed=" + std::to_string((int)placed) + " hwnd=" + std::to_string((uintptr_t)fg));
+        return false;
+    }
+    if (GetForegroundWindow() != fg) SetForegroundWindow(fg);
+    wchar_t title[160] = {};
+    GetWindowTextW(fg, title, 159);
+    std::string t8 = wideToUtf8Small(title);
+    if (t8.size() > 48) t8 = t8.substr(0, 45) + "...";
+    const char* targetName = onTablet ? "Laptop" : "Tablet";
+    msg = std::string("teleported '") + (t8.empty() ? std::string("window") : t8) + "' to " + targetName +
+          (zoomed ? " (maximized)" : " (windowed)");
+    llog("window teleport: '" + t8 + "' " + (onTablet ? "Tablet" : (onLaptop ? "Laptop" : "Other")) + " -> " + targetName +
+         " zoomed=" + std::to_string((int)zoomed) + " normal=" + std::to_string(nx) + "," + std::to_string(ny) + "," +
+         std::to_string(nx + nw) + "," + std::to_string(ny + nh));
+    return true;
 }
 
 // ---------------------------------------------------------------------------- click classification (UIA)
@@ -2677,6 +2847,376 @@ static void audioSetMuteById(const std::wstring& id, bool mute) {
     en->Release();
 }
 
+// ---------------------------------------------------------------- master volume + per-app mixer
+struct ComInitScope {
+    bool ok = false;
+    ComInitScope() {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ok = SUCCEEDED(hr);
+    }
+    ~ComInitScope() { if (ok) CoUninitialize(); }
+};
+
+static std::string utf8FromWide(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+static bool audioMasterGet(int& pct, bool& muted) {
+    ComInitScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return false;
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return false;
+    ComPtr<IAudioEndpointVolume> vol;
+    if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol)) || !vol) return false;
+    float scalar = 0.0f;
+    BOOL m = FALSE;
+    if (FAILED(vol->GetMasterVolumeLevelScalar(&scalar)) || FAILED(vol->GetMute(&m))) return false;
+    scalar = std::clamp(scalar, 0.0f, 1.0f);
+    pct = (int)std::lround(scalar * 100.0f);
+    muted = m != FALSE;
+    return true;
+}
+
+static bool audioMasterSetVolume(int pct) {
+    ComInitScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return false;
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return false;
+    ComPtr<IAudioEndpointVolume> vol;
+    if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol)) || !vol) return false;
+    float scalar = std::clamp(pct, 0, 100) / 100.0f;
+    return SUCCEEDED(vol->SetMasterVolumeLevelScalar(scalar, nullptr));
+}
+
+static bool audioMasterSetMute(bool muted) {
+    ComInitScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return false;
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return false;
+    ComPtr<IAudioEndpointVolume> vol;
+    if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol)) || !vol) return false;
+    return SUCCEEDED(vol->SetMute(muted ? TRUE : FALSE, nullptr));
+}
+
+static bool audioMasterAdjust(int delta) {
+    ComInitScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return false;
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return false;
+    ComPtr<IAudioEndpointVolume> vol;
+    if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol)) || !vol) return false;
+    float cur = 0.0f;
+    if (FAILED(vol->GetMasterVolumeLevelScalar(&cur))) return false;
+    float next = std::clamp(cur + delta / 100.0f, 0.0f, 1.0f);
+    return SUCCEEDED(vol->SetMasterVolumeLevelScalar(next, nullptr));
+}
+
+static void sendAudioLevel(bool force) {
+    static std::mutex mu;
+    static int lastPct = -1;
+    static int lastMuted = -1;
+    int pct = 0;
+    bool muted = false;
+    if (!audioMasterGet(pct, muted)) return;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!force && pct == lastPct && (int)muted == lastMuted) return;
+        lastPct = pct;
+        lastMuted = muted ? 1 : 0;
+    }
+    uint8_t p[4] = {(uint8_t)pct, (uint8_t)(muted ? 1 : 0), 0, 0};
+    sendCtrl(17, p, 4);
+}
+
+static std::string base64Encode(const uint8_t* data, size_t len) {
+    static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)data[i] << 16;
+        if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
+        if (i + 2 < len) v |= (uint32_t)data[i + 2];
+        out.push_back(tbl[(v >> 18) & 63]);
+        out.push_back(tbl[(v >> 12) & 63]);
+        out.push_back(i + 1 < len ? tbl[(v >> 6) & 63] : '=');
+        out.push_back(i + 2 < len ? tbl[v & 63] : '=');
+    }
+    return out;
+}
+
+static std::string encodePngBase64FromBgra(const uint8_t* bgra, int w, int h) {
+    ComInitScope com;
+    ComPtr<IWICImagingFactory> fac;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) || !fac) return "";
+    ComPtr<IStream> memStream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &memStream)) || !memStream) return "";
+    ComPtr<IWICStream> wicStream;
+    if (FAILED(fac->CreateStream(&wicStream)) || FAILED(wicStream->InitializeFromIStream(memStream.Get()))) return "";
+    ComPtr<IWICBitmapEncoder> enc;
+    if (FAILED(fac->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) || FAILED(enc->Initialize(wicStream.Get(), WICBitmapEncoderNoCache))) return "";
+    ComPtr<IWICBitmapFrameEncode> frame;
+    if (FAILED(enc->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr))) return "";
+    frame->SetSize((UINT)w, (UINT)h);
+    WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
+    frame->SetPixelFormat(&pf);
+    if (FAILED(frame->WritePixels((UINT)h, (UINT)w * 4, (UINT)(w * h * 4), (BYTE*)bgra))) return "";
+    if (FAILED(frame->Commit()) || FAILED(enc->Commit())) return "";
+    STATSTG st{};
+    if (FAILED(memStream->Stat(&st, STATFLAG_NONAME))) return "";
+    size_t n = (size_t)st.cbSize.QuadPart;
+    if (n == 0) return "";
+    HGLOBAL hg = nullptr;
+    if (FAILED(GetHGlobalFromStream(memStream.Get(), &hg)) || !hg) return "";
+    void* p = GlobalLock(hg);
+    if (!p) return "";
+    std::string out = base64Encode((const uint8_t*)p, n);
+    GlobalUnlock(hg);
+    return out;
+}
+
+static std::string iconBase64ForExe(const std::wstring& fullPath) {
+    static std::mutex cacheMu;
+    static std::unordered_map<std::wstring, std::string> cache;
+    {
+        std::lock_guard<std::mutex> lk(cacheMu);
+        auto it = cache.find(fullPath);
+        if (it != cache.end()) return it->second;
+    }
+    std::string out;
+    SHFILEINFOW sfi{};
+    if (!fullPath.empty() && SHGetFileInfoW(fullPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
+        const int S = 32;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = S;
+        bi.bmiHeader.biHeight = -S;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        HDC screen = GetDC(nullptr);
+        HDC mem = CreateCompatibleDC(screen);
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (bmp && bits) {
+            memset(bits, 0, S * S * 4);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            DrawIconEx(mem, 0, 0, sfi.hIcon, S, S, 0, nullptr, DI_NORMAL);
+            GdiFlush();
+            SelectObject(mem, old);
+            uint8_t* px = (uint8_t*)bits;
+            bool anyAlpha = false;
+            for (int i = 0; i < S * S; i++) { if (px[i * 4 + 3] != 0) { anyAlpha = true; break; } }
+            if (!anyAlpha) {
+                for (int i = 0; i < S * S; i++) {
+                    px[i * 4 + 3] = (px[i * 4] | px[i * 4 + 1] | px[i * 4 + 2]) ? 255 : 0;
+                }
+            }
+            out = encodePngBase64FromBgra(px, S, S);
+            DeleteObject(bmp);
+        }
+        DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        DestroyIcon(sfi.hIcon);
+    }
+    {
+        std::lock_guard<std::mutex> lk(cacheMu);
+        cache[fullPath] = out;
+    }
+    return out;
+}
+
+static std::string exeFriendlyName(const std::wstring& fullPath, const std::wstring& baseLower) {
+    std::wstring desc;
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(fullPath.c_str(), &dummy);
+    if (sz > 0) {
+        std::vector<uint8_t> buf(sz);
+        if (GetFileVersionInfoW(fullPath.c_str(), 0, sz, buf.data())) {
+            struct LangCp { WORD lang; WORD cp; };
+            LangCp* trans = nullptr;
+            UINT tlen = 0;
+            if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", (LPVOID*)&trans, &tlen) && trans && tlen >= sizeof(LangCp)) {
+                for (UINT i = 0; i < tlen / sizeof(LangCp) && desc.empty(); i++) {
+                    wchar_t key[96];
+                    swprintf(key, 96, L"\\StringFileInfo\\%04x%04x\\FileDescription", trans[i].lang, trans[i].cp);
+                    LPVOID val = nullptr;
+                    UINT vlen = 0;
+                    if (VerQueryValueW(buf.data(), key, &val, &vlen) && val && vlen > 0) desc.assign((const wchar_t*)val);
+                }
+            }
+            if (desc.empty()) {
+                LPVOID val = nullptr;
+                UINT vlen = 0;
+                if (VerQueryValueW(buf.data(), L"\\StringFileInfo\\040904b0\\FileDescription", &val, &vlen) && val && vlen > 0) desc.assign((const wchar_t*)val);
+            }
+        }
+    }
+    while (!desc.empty() && (desc.back() == L' ' || desc.back() == L'\t')) desc.pop_back();
+    if (desc.empty()) {
+        desc = baseLower;
+        if (desc.size() > 4 && desc.compare(desc.size() - 4, 4, L".exe") == 0) desc.resize(desc.size() - 4);
+        if (!desc.empty()) desc[0] = (wchar_t)towupper(desc[0]);
+    }
+    return utf8FromWide(desc);
+}
+
+struct MixerSessionInfo {
+    int pid = 0;
+    std::string app;
+    std::string name;
+    int vol = 100;
+    bool muted = false;
+    bool active = false;
+    std::string icon;
+};
+
+static bool processInfoForPid(DWORD pid, std::string& appLower, std::string& fullPathOut, std::wstring& fullPathW) {
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = MAX_PATH;
+    bool ok = QueryFullProcessImageNameW(h, 0, buf, &n) != 0;
+    CloseHandle(h);
+    if (!ok || n == 0) return false;
+    fullPathW.assign(buf, n);
+    fullPathOut = utf8FromWide(fullPathW);
+    std::wstring base = fullPathW;
+    size_t pos = base.find_last_of(L"\\/");
+    if (pos != std::wstring::npos) base = base.substr(pos + 1);
+    for (auto& c : base) c = (wchar_t)towlower(c);
+    appLower = utf8FromWide(base);
+    return !appLower.empty();
+}
+
+static std::vector<MixerSessionInfo> enumerateAudioMixer() {
+    std::vector<MixerSessionInfo> out;
+    ComInitScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return out;
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return out;
+    ComPtr<IAudioSessionManager2> mgr;
+    if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&mgr)) || !mgr) return out;
+    ComPtr<IAudioSessionEnumerator> sessEnum;
+    if (FAILED(mgr->GetSessionEnumerator(&sessEnum)) || !sessEnum) return out;
+    int count = 0;
+    if (FAILED(sessEnum->GetCount(&count)) || count <= 0) return out;
+    std::map<int, MixerSessionInfo> byPid;
+    DWORD selfPid = GetCurrentProcessId();
+    for (int i = 0; i < count; i++) {
+        ComPtr<IAudioSessionControl> ctl;
+        if (FAILED(sessEnum->GetSession(i, &ctl)) || !ctl) continue;
+        AudioSessionState st = AudioSessionStateExpired;
+        if (FAILED(ctl->GetState(&st)) || st == AudioSessionStateExpired) continue;
+        ComPtr<IAudioSessionControl2> ctl2;
+        if (FAILED(ctl.As(&ctl2)) || !ctl2) continue;
+        DWORD pid = 0;
+        if (FAILED(ctl2->GetProcessId(&pid)) || pid == 0 || pid == selfPid) continue;
+        ComPtr<ISimpleAudioVolume> vol;
+        if (FAILED(ctl.As(&vol)) || !vol) continue;
+        float f = 1.0f;
+        BOOL m = FALSE;
+        if (FAILED(vol->GetMasterVolume(&f))) continue;
+        vol->GetMute(&m);
+        std::string appLower, fullPath;
+        std::wstring fullPathW;
+        if (!processInfoForPid(pid, appLower, fullPath, fullPathW)) continue;
+        MixerSessionInfo info;
+        info.pid = (int)pid;
+        info.app = appLower;
+        std::wstring baseLowW(appLower.begin(), appLower.end());
+        info.name = exeFriendlyName(fullPathW, baseLowW);
+        info.vol = (int)std::lround(std::clamp(f, 0.0f, 1.0f) * 100.0f);
+        info.muted = m != FALSE;
+        info.active = st == AudioSessionStateActive;
+        auto it = byPid.find(info.pid);
+        if (it == byPid.end()) {
+            info.icon = iconBase64ForExe(fullPathW);
+            byPid.emplace(info.pid, info);
+        } else if (info.active && !it->second.active) {
+            // Prefer the active session for that process (icon already cached).
+            info.icon = it->second.icon;
+            it->second = info;
+        }
+    }
+    out.reserve(byPid.size());
+    for (auto& kv : byPid) out.push_back(kv.second);
+    std::sort(out.begin(), out.end(), [](const MixerSessionInfo& a, const MixerSessionInfo& b) {
+        if (a.active != b.active) return a.active > b.active;
+        return a.pid < b.pid;
+    });
+    if (out.size() > 12) out.resize(12);
+    return out;
+}
+
+static bool audioSetAppVolume(int pid, int level) {
+    ComInitScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return false;
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return false;
+    ComPtr<IAudioSessionManager2> mgr;
+    if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&mgr)) || !mgr) return false;
+    ComPtr<IAudioSessionEnumerator> sessEnum;
+    if (FAILED(mgr->GetSessionEnumerator(&sessEnum)) || !sessEnum) return false;
+    int count = 0;
+    if (FAILED(sessEnum->GetCount(&count))) return false;
+    bool found = false;
+    float scalar = std::clamp(level, 0, 100) / 100.0f;
+    for (int i = 0; i < count; i++) {
+        ComPtr<IAudioSessionControl> ctl;
+        if (FAILED(sessEnum->GetSession(i, &ctl)) || !ctl) continue;
+        ComPtr<IAudioSessionControl2> ctl2;
+        if (FAILED(ctl.As(&ctl2)) || !ctl2) continue;
+        DWORD spid = 0;
+        if (FAILED(ctl2->GetProcessId(&spid)) || spid != (DWORD)pid) continue;
+        AudioSessionState st = AudioSessionStateExpired;
+        if (FAILED(ctl->GetState(&st)) || st == AudioSessionStateExpired) continue;
+        ComPtr<ISimpleAudioVolume> vol;
+        if (FAILED(ctl.As(&vol)) || !vol) continue;
+        if (SUCCEEDED(vol->SetMasterVolume(scalar, nullptr))) found = true;
+    }
+    return found;
+}
+
+static bool audioSetAppMute(int pid, bool muted) {
+    ComInitScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return false;
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return false;
+    ComPtr<IAudioSessionManager2> mgr;
+    if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&mgr)) || !mgr) return false;
+    ComPtr<IAudioSessionEnumerator> sessEnum;
+    if (FAILED(mgr->GetSessionEnumerator(&sessEnum)) || !sessEnum) return false;
+    int count = 0;
+    if (FAILED(sessEnum->GetCount(&count))) return false;
+    bool found = false;
+    for (int i = 0; i < count; i++) {
+        ComPtr<IAudioSessionControl> ctl;
+        if (FAILED(sessEnum->GetSession(i, &ctl)) || !ctl) continue;
+        ComPtr<IAudioSessionControl2> ctl2;
+        if (FAILED(ctl.As(&ctl2)) || !ctl2) continue;
+        DWORD spid = 0;
+        if (FAILED(ctl2->GetProcessId(&spid)) || spid != (DWORD)pid) continue;
+        AudioSessionState st = AudioSessionStateExpired;
+        if (FAILED(ctl->GetState(&st)) || st == AudioSessionStateExpired) continue;
+        ComPtr<ISimpleAudioVolume> vol;
+        if (FAILED(ctl.As(&vol)) || !vol) continue;
+        if (SUCCEEDED(vol->SetMute(muted ? TRUE : FALSE, nullptr))) found = true;
+    }
+    return found;
+}
+
 // If a previous host process was force-killed while redirecting audio, undo our endpoint mute(s).
 // Backup value is a semicolon-separated list of `<endpointId>|0|1` entries (single-entry old format
 // remains compatible).
@@ -3790,6 +4330,7 @@ static void injectTouch(int action, int x, int y) {
 static HHOOK g_mouseHook = nullptr;
 static std::atomic<bool> g_islandRightSwallow{false};
 static std::atomic<uint64_t> g_islandRightSwallowTick{0};
+static std::atomic<bool> g_islandLeftSwallow{false};
 static bool screenPointInIslandPanel(POINT pt) {
     int sx = 0, sy = 0;
     screenToStream(pt.x, pt.y, sx, sy);
@@ -3826,17 +4367,44 @@ static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if ((g_app.islandExpanded.load() && screenPointInIslandPanel(ms->pt)) || g_islandRightSwallow.load()) {
                 return 1;
             }
-        } else if (g_app.islandExpanded.load() && (wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONUP)) {
-            if (screenPointInIslandPanel(ms->pt)) {
+        } else if (wParam == WM_MOUSEWHEEL) {
+            if (g_app.islandExpanded.load() && screenPointInIslandPanel(ms->pt)) {
+                int delta = (short)HIWORD(ms->mouseData);
+                int steps = delta / WHEEL_DELTA;
+                if (steps == 0 && delta != 0) steps = delta > 0 ? 1 : -1;
+                steps = std::clamp(steps, -5, 5);
+                if (steps != 0) {
+                    uint8_t payload[4] = {};
+                    putU16(payload, (uint16_t)(int16_t)steps);
+                    sendCtrl(19, payload, 4); // IslandScroll
+                }
+                return 1; // swallow so the wheel never scrolls the window/game below
+            }
+        } else if (wParam == WM_LBUTTONDOWN) {
+            if (g_app.islandExpanded.load() && screenPointInIslandPanel(ms->pt)) {
+                g_islandLeftSwallow.store(true);
                 int sx = 0, sy = 0;
                 screenToStream(ms->pt.x, ms->pt.y, sx, sy);
                 uint8_t payload[22] = {};
-                payload[0] = (wParam == WM_LBUTTONDOWN) ? 0 : 2;
+                payload[0] = 0; // down
                 putU16(payload + 4, (uint16_t)sx);
                 putU16(payload + 6, (uint16_t)sy);
                 putU16(payload + 8, 512);
                 sendCtrl(4, payload, 22);
                 return 1; // swallow so the click never reaches the windows/game below
+            }
+        } else if (wParam == WM_LBUTTONUP) {
+            bool swallow = g_islandLeftSwallow.exchange(false);
+            if (swallow || (g_app.islandExpanded.load() && screenPointInIslandPanel(ms->pt))) {
+                int sx = 0, sy = 0;
+                screenToStream(ms->pt.x, ms->pt.y, sx, sy);
+                uint8_t payload[22] = {};
+                payload[0] = 2; // up (even outside the panel so slider drags never stick)
+                putU16(payload + 4, (uint16_t)sx);
+                putU16(payload + 6, (uint16_t)sy);
+                putU16(payload + 8, 512);
+                sendCtrl(4, payload, 22);
+                return 1;
             }
         }
     }
@@ -3847,7 +4415,10 @@ static void updateIslandHookOnUi() {
     // click-swallow hook installed whenever a session is connected and the Island panel is expanded.
     // It stays just long enough after a right-click dismiss to swallow the paired right-button release.
     bool connected = g_app.connected.load();
-    if (!connected) g_islandRightSwallow.store(false);
+    if (!connected) {
+        g_islandRightSwallow.store(false);
+        g_islandLeftSwallow.store(false);
+    }
     bool want = connected && (g_app.islandExpanded.load() || g_islandRightSwallow.load());
     if (want && !g_mouseHook) {
         g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, g_inst, 0);
@@ -3855,6 +4426,95 @@ static void updateIslandHookOnUi() {
         UnhookWindowsHookEx(g_mouseHook);
         g_mouseHook = nullptr;
     }
+}
+
+// ============================================================================ immersive mode
+// Hides the secondary-display taskbar on the Tablet/VDD monitor (Shell_SecondaryTrayWnd) so the
+// tablet gets a clean, distraction-free desktop. The primary taskbar and all windows stay untouched.
+static void sendImmersiveState() {
+    if (!g_app.connected.load()) return;
+    uint8_t p[4] = {(uint8_t)(g_immersive.load() ? 1 : 0), 0, 0, 0};
+    sendCtrl(18, p, 4);
+}
+
+struct ImmersiveEnumCtx {
+    RECT tablet{};
+    std::vector<HWND> handles;
+};
+static BOOL CALLBACK immersiveEnumTaskbarsProc(HWND h, LPARAM lp) {
+    auto* ctx = reinterpret_cast<ImmersiveEnumCtx*>(lp);
+    wchar_t cls[64] = {};
+    GetClassNameW(h, cls, 63);
+    if (wcscmp(cls, L"Shell_SecondaryTrayWnd") != 0) return TRUE;
+    RECT r{};
+    if (!GetWindowRect(h, &r)) return TRUE;
+    RECT inter{};
+    if (!IntersectRect(&inter, &r, &ctx->tablet)) return TRUE;
+    ctx->handles.push_back(h);
+    return TRUE;
+}
+
+static int immersiveHideTaskbarsLocked() {
+    if (g_immersiveTaskbars.empty()) {
+        DisplayTarget t;
+        if (!resolveTabletDisplay(t)) return 0;
+        ImmersiveEnumCtx ctx;
+        ctx.tablet = t.rect;
+        EnumWindows(immersiveEnumTaskbarsProc, (LPARAM)&ctx);
+        for (HWND h : ctx.handles) {
+            if (!IsWindow(h)) continue;
+            BOOL vis = IsWindowVisible(h);
+            ShowWindow(h, SW_HIDE);
+            g_immersiveTaskbars.push_back(h);
+            g_immersiveTaskbarWasVisible.push_back(vis);
+        }
+        return (int)g_immersiveTaskbars.size();
+    }
+    int count = 0;
+    for (size_t i = 0; i < g_immersiveTaskbars.size(); i++) {
+        HWND h = g_immersiveTaskbars[i];
+        if (!IsWindow(h)) continue;
+        if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+        count++;
+    }
+    return count;
+}
+
+static void immersiveRestoreTaskbarsLocked(const char* why) {
+    int restored = 0;
+    for (size_t i = 0; i < g_immersiveTaskbars.size(); i++) {
+        HWND h = g_immersiveTaskbars[i];
+        if (IsWindow(h) && i < g_immersiveTaskbarWasVisible.size() && g_immersiveTaskbarWasVisible[i]) {
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            restored++;
+        }
+    }
+    bool was = g_immersive.exchange(false);
+    g_immersiveTaskbars.clear();
+    g_immersiveTaskbarWasVisible.clear();
+    if (was || restored) llog(std::string("immersive: restored ") + std::to_string(restored) + " secondary taskbar(s) (" + why + ")");
+}
+
+static void immersiveReset(const char* why) {
+    std::lock_guard<std::mutex> lk(g_immersiveMu);
+    immersiveRestoreTaskbarsLocked(why);
+}
+
+static bool toggleImmersive(std::string& msg) {
+    std::lock_guard<std::mutex> lk(g_immersiveMu);
+    bool next = !g_immersive.load();
+    if (next) {
+        int n = immersiveHideTaskbarsLocked();
+        g_immersive.store(true);
+        msg = n > 0 ? "immersive mode on (secondary taskbar hidden)"
+                    : "immersive mode on (no secondary taskbar found)";
+        llog("immersive: ON (" + std::to_string(n) + " secondary taskbar hidden)");
+    } else {
+        immersiveRestoreTaskbarsLocked("toggle");
+        msg = "immersive mode off (secondary taskbar restored)";
+    }
+    sendImmersiveState();
+    return true;
 }
 
 // ============================================================================ Control Deck ops
@@ -4127,18 +4787,63 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
             int d = (int)dv;
             if (d > 20) d = 20;
             if (d < -20) d = -20;
-            WORD vk = d >= 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN;
-            int n = abs(d);
-            bool allOk = true;
-            for (int i = 0; i < n; i++) { if (!keyTap(vk)) allOk = false; Sleep(20); }
-            ok = allOk;
-            msg = ok ? ("volume " + std::to_string(d)) : "volume failed (SendInput blocked)";
+            ok = audioMasterAdjust(d);
+            if (ok) sendAudioLevel(true);
+            msg = ok ? ("volume " + std::to_string(d)) : "volume failed (no PC audio output)";
+        }
+    } else if (op == "set_volume") {
+        double lv = 0;
+        if (!needNum("level", lv) || lv < 0 || lv > 100) msg = "set_volume blocked: invalid args";
+        else {
+            ok = audioMasterSetVolume((int)std::lround(lv));
+            if (ok) sendAudioLevel(true);
+            msg = ok ? ("master volume " + std::to_string((int)std::lround(lv))) : "set_volume failed";
+        }
+    } else if (op == "set_mute") {
+        if (!argsOk || am.size() != 1) msg = "set_mute blocked: invalid args";
+        else {
+            auto it = am.find("muted");
+            if (it == am.end() || it->second.type != 3) msg = "set_mute blocked: invalid args";
+            else {
+                ok = audioMasterSetMute(it->second.b);
+                if (ok) sendAudioLevel(true);
+                msg = ok ? (it->second.b ? "master muted" : "master unmuted") : "set_mute failed";
+            }
+        }
+    } else if (op == "set_app_volume" || op == "set_app_mute") {
+        bool isVol = op == "set_app_volume";
+        if (!argsOk || am.size() != 2) msg = op + " blocked: invalid args";
+        else {
+            auto ip = am.find("pid");
+            auto iv = am.find(isVol ? "level" : "muted");
+            bool valid = ip != am.end() && ip->second.type == 2 && ip->second.n >= 1 && ip->second.n <= 2147483647.0 &&
+                         std::floor(ip->second.n) == ip->second.n && iv != am.end() &&
+                         (isVol ? (iv->second.type == 2 && iv->second.n >= 0 && iv->second.n <= 100)
+                                : (iv->second.type == 3));
+            if (!valid) msg = op + " blocked: invalid args";
+            else {
+                int apid = (int)ip->second.n;
+                if (isVol) {
+                    int lvl = (int)std::lround(iv->second.n);
+                    ok = audioSetAppVolume(apid, lvl);
+                    msg = ok ? ("app " + std::to_string(apid) + " volume " + std::to_string(lvl)) : "app audio session not found";
+                } else {
+                    bool m = iv->second.b;
+                    ok = audioSetAppMute(apid, m);
+                    msg = ok ? ("app " + std::to_string(apid) + (m ? " muted" : " unmuted")) : "app audio session not found";
+                }
+            }
         }
     } else if (op == "mute_toggle") {
         if (!noArgs()) msg = "mute_toggle blocked: invalid args";
         else {
-            ok = keyTap(VK_VOLUME_MUTE);
-            msg = ok ? "mute toggled" : "mute failed (SendInput blocked)";
+            int pct = 0; bool muted = false;
+            if (!audioMasterGet(pct, muted)) msg = "mute failed (no PC audio output)";
+            else {
+                ok = audioMasterSetMute(!muted);
+                if (ok) sendAudioLevel(true);
+                msg = ok ? (muted ? "muted" : "unmuted") : "mute failed";
+            }
         }
     } else if (op == "media") {
         std::string k;
@@ -4177,6 +4882,12 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
     } else if (op == "display_lock") {
         if (!noArgs()) msg = "display_lock blocked: invalid args";
         else ok = lockTabletFromDeck(msg);
+    } else if (op == "window_teleport") {
+        if (!noArgs()) msg = "window_teleport blocked: invalid args";
+        else ok = teleportFocusedWindow(msg);
+    } else if (op == "immersive") {
+        if (!noArgs()) msg = "immersive blocked: invalid args";
+        else ok = toggleImmersive(msg);
     } else if (op == "move_window") {
         if (!noArgs()) msg = "move_window blocked: invalid args";
         else {
@@ -4318,11 +5029,12 @@ static void controlReaderThread() {
             if (g_app.streaming.load() && g_app.mode.load() == 0 && !g_app.islandExpanded.load()) injectTouch(action, x, y);
         } else if (type == 107 && len >= 1) {
             int mode = payload[0];
+            if (mode < 0 || mode > 2) mode = 0; // Hybrid (3) removed
             int old = g_app.mode.exchange(mode);
             if (old != mode) {
-                static const char* kModeNames[4] = {"Display", "Six Eyes", "Control Deck", "Hybrid"};
+                static const char* kModeNames[3] = {"Display", "Performance", "Control Deck"};
                 if (mode != 0) {
-                    setStatus(std::string("Tablet in ") + ((mode >= 1 && mode <= 3) ? kModeNames[mode] : "native") + " mode (native UI)");
+                    setStatus(std::string("Tablet in ") + ((mode >= 1 && mode <= 2) ? kModeNames[mode] : "native") + " mode (native UI)");
                 }
                 g_wantStreaming.store(g_app.connected.load() && mode == 0);
                 PostMessageW(g_hwnd, WM_APP + 12, 0, 0); // UI thread reconciles the video worker state
@@ -5877,8 +6589,6 @@ static void telemetryThread() {
             gj += "}]";
             gpuJson = gj;
         }
-        char buf[2048];
-        uint32_t bitrateMbps = g_app.bitrateMbps.load();
         std::string app = foregroundProcessName();
         bool live = g_app.streaming.load();
         double sMbps = live ? g_app.mbpsX100.load() / 100.0 : 0.0;
@@ -5888,34 +6598,72 @@ static void telemetryThread() {
         uint32_t sDrop = live ? g_app.devDropped.load() : 0;
         double sLat = live ? g_app.devE2eAvgUs.load() / 1000.0 : 0.0;
         uint32_t sInFlight = live ? g_app.inFlight.load() : 0;
-        char cpuBuf[32], pingBuf[32], battBuf[32];
+        char cpuBuf[32], pingBuf[32], battBuf[32], numBuf[128];
         if (std::isnan(cpu)) strcpy(cpuBuf, "null"); else snprintf(cpuBuf, sizeof(cpuBuf), "%.1f", cpu);
         if (std::isnan(pingMs)) strcpy(pingBuf, "null"); else snprintf(pingBuf, sizeof(pingBuf), "%.0f", pingMs);
         if (battPct < 0) strcpy(battBuf, "null"); else snprintf(battBuf, sizeof(battBuf), "%d", battPct);
-        snprintf(buf, sizeof(buf),
-            "{\"ts\":%llu,\"fps\":{\"game\":null,\"avg\":null,\"low1\":null},"
-            "\"cpu\":{\"util\":%s},\"gpu\":%s,"
-            "\"ram\":{\"usedMb\":%d,\"totalMb\":%d},"
-            "\"battery\":{\"percent\":%s,\"ac\":%s},"
-            "\"ping\":{\"host\":\"1.1.1.1\",\"ms\":%s},"
-            "\"stream\":{\"live\":%s,\"bitrateMbps\":%.2f,\"targetMbps\":%d,\"presetMbps\":%d,\"captureFps\":%.2f,\"encodeFps\":%.2f,\"sendFps\":%.2f,\"dropped\":%u,\"latencyMs\":%.2f,\"inFlight\":%u,\"encoder\":\"%s\"},"
-            "\"power\":{\"syncMode\":\"%s\",\"ac\":%s,\"targetFps\":%d},"
-            "\"activeApp\":\"%s\"}",
-            (unsigned long long)nowUs(), cpuBuf, gpuJson.c_str(), ramUsedMb, ramTotalMb,
-            battBuf, ac ? "true" : "false", pingBuf,
-            live ? "true" : "false", sMbps, g_app.effectiveBitrateMbps.load(), g_app.bitrateMbps.load(),
-            sCap, sEnc, sSend, sDrop, sLat, sInFlight,
-            live ? "NVENC HEVC" : "idle",
-            g_app.syncMode.load() == 0 ? "auto" : (g_app.syncMode.load() == 1 ? "performance" : "saver"),
-            g_app.acOnline.load() ? "true" : "false", g_app.targetFps.load(),
-            jsonEscape(app).c_str());
-        sendTelemetry(buf);
+        int masterPct = 0;
+        bool masterMuted = false;
+        bool masterOk = audioMasterGet(masterPct, masterMuted);
+        std::string audioJson = "{\"master\":";
+        audioJson += masterOk ? std::to_string(masterPct) : "null";
+        audioJson += ",\"muted\":";
+        audioJson += masterOk ? (masterMuted ? "true" : "false") : "null";
+        audioJson += ",\"mixer\":[";
+        {
+            std::vector<MixerSessionInfo> mixer = enumerateAudioMixer();
+            for (size_t i = 0; i < mixer.size(); i++) {
+                const auto& mi = mixer[i];
+                if (i) audioJson += ",";
+                audioJson += "{\"pid\":" + std::to_string(mi.pid) + ",\"app\":\"" + jsonEscape(mi.app) +
+                             "\",\"name\":\"" + jsonEscape(mi.name) + "\",\"vol\":" + std::to_string(mi.vol) +
+                             ",\"muted\":" + (mi.muted ? "true" : "false") +
+                             ",\"active\":" + (mi.active ? "true" : "false") +
+                             ",\"icon\":\"" + mi.icon + "\"}";
+            }
+        }
+        audioJson += "]}";
+        bool dlActive = false;
+        int dlKind = 0;
+        std::string dlLabel;
+        displayLockSnapshot(dlActive, dlKind, dlLabel);
+        std::string lockTarget = dlActive ? (dlKind == 1 ? "Laptop" : (dlKind == 2 ? "Tablet" : "Display")) : "";
+        std::string json;
+        json.reserve(4096 + audioJson.size());
+        json += "{\"ts\":" + std::to_string((unsigned long long)nowUs());
+        json += ",\"fps\":{\"game\":null,\"avg\":null,\"low1\":null}";
+        json += ",\"cpu\":{\"util\":" + std::string(cpuBuf) + "}";
+        json += ",\"gpu\":" + gpuJson;
+        json += ",\"ram\":{\"usedMb\":" + std::to_string(ramUsedMb) + ",\"totalMb\":" + std::to_string(ramTotalMb) + "}";
+        json += ",\"battery\":{\"percent\":" + std::string(battBuf) + ",\"ac\":" + (ac ? "true" : "false") + "}";
+        json += ",\"ping\":{\"host\":\"1.1.1.1\",\"ms\":" + std::string(pingBuf) + "}";
+        snprintf(numBuf, sizeof(numBuf), "%.2f", sMbps);
+        json += ",\"stream\":{\"live\":" + std::string(live ? "true" : "false") + ",\"bitrateMbps\":" + numBuf;
+        json += ",\"targetMbps\":" + std::to_string(g_app.effectiveBitrateMbps.load()) +
+                ",\"presetMbps\":" + std::to_string(g_app.bitrateMbps.load());
+        snprintf(numBuf, sizeof(numBuf), "%.2f", sCap); json += ",\"captureFps\":" + std::string(numBuf);
+        snprintf(numBuf, sizeof(numBuf), "%.2f", sEnc); json += ",\"encodeFps\":" + std::string(numBuf);
+        snprintf(numBuf, sizeof(numBuf), "%.2f", sSend); json += ",\"sendFps\":" + std::string(numBuf);
+        json += ",\"dropped\":" + std::to_string(sDrop);
+        snprintf(numBuf, sizeof(numBuf), "%.2f", sLat); json += ",\"latencyMs\":" + std::string(numBuf);
+        json += ",\"inFlight\":" + std::to_string(sInFlight);
+        json += ",\"encoder\":\"" + std::string(live ? "NVENC HEVC" : "idle") + "\"}";
+        json += ",\"power\":{\"syncMode\":\"" + std::string(g_app.syncMode.load() == 0 ? "auto" : (g_app.syncMode.load() == 1 ? "performance" : "saver")) +
+                "\",\"ac\":" + (g_app.acOnline.load() ? "true" : "false") + ",\"targetFps\":" + std::to_string(g_app.targetFps.load()) + "}";
+        json += ",\"activeApp\":\"" + jsonEscape(app) + "\"";
+        json += ",\"audio\":" + audioJson;
+        json += ",\"immersive\":" + std::string(g_immersive.load() ? "true" : "false");
+        json += ",\"displayLock\":{\"active\":" + std::string(dlActive ? "true" : "false") + ",\"target\":\"" + jsonEscape(lockTarget) + "\"}";
+        json += ",\"teleportKey\":\"" + jsonEscape(g_tpHotkeyOk.load() ? g_tpHotkeyLabel : std::string("")) + "\"}";
+        sendTelemetry(json);
+        int pollTick = 0;
         for (;;) {
             if (g_telStop.load() || !g_app.running.load()) break;
             uint64_t elapsed = nowUs() - cycleStart;
             if (elapsed >= 1000000ULL) break;
             uint64_t remainMs = (1000000ULL - elapsed + 999) / 1000;
             Sleep((DWORD)(remainMs > 100 ? 100 : remainMs));
+            if ((++pollTick % 2) == 0) sendAudioLevel(false);
         }
     }
 }
@@ -5940,6 +6688,7 @@ static void stopStreaming(bool closeSockets) {
 static void disconnectAll() {
     stopCameraOverride("disconnect");
     stopAudioToTablet("disconnect");
+    immersiveReset("disconnect");
     g_app.stopWorker.store(true);
     g_ctrlStop.store(true);
     g_telStop.store(true);
@@ -6105,6 +6854,8 @@ static void doLaunch() {
     sendDisplayInfo();
     sendAudioState();
     sendCameraState();
+    sendImmersiveState();
+    sendAudioLevel(true);
     g_wantStreaming.store(true);
     bool vs = startVideoStream();
     llog(std::string("startVideoStream=") + (vs ? "true" : "false"));
@@ -6219,11 +6970,11 @@ static void uiBuildButtons(float w) {
     bool conn = g_app.connected.load();
     const wchar_t* primaryLabel = g_app.streaming.load() ? L"STOP STREAM" : L"LAUNCH";
     g_buttons.push_back({1, D2D1::RectF(w - 40 - 208, 104, w - 40, 160), primaryLabel, 1, true});
-    const wchar_t* modes[4] = {L"SECONDARY", L"SIX EYES", L"DECK", L"HYBRID"};
-    for (int i = 0; i < 4; i++) {
+    const wchar_t* modes[3] = {L"SECONDARY", L"PERFORMANCE", L"DECK"};
+    for (int i = 0; i < 3; i++) {
         bool active = conn && g_app.mode.load() == i;
-        float x = 40.0f + i * 168.0f;
-        g_buttons.push_back({20 + i, D2D1::RectF(x, 206, x + 168, 256), modes[i], active ? 2 : (conn ? 0 : 3), conn});
+        float x = 40.0f + i * 176.0f;
+        g_buttons.push_back({20 + i, D2D1::RectF(x, 206, x + 176, 256), modes[i], active ? 2 : (conn ? 0 : 3), conn});
     }
     const wchar_t* pmodes[3] = {L"AUTO", L"120 FPS", L"60 FPS"};
     const float optX0P = w - 40 - 26 - 360;
@@ -6265,22 +7016,22 @@ static void uiRender() {
     uiBuildButtons(w);
     g_rt->BeginDraw();
     g_rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    g_rt->Clear(col(0xFBF8F9));
+    g_rt->Clear(col(0x090708));
 
     auto solid = [&](UINT32 rgb, float a = 1.0f) {
         ComPtr<ID2D1SolidColorBrush> b;
         g_rt->CreateSolidColorBrush(col(rgb, a), &b);
         return b;
     };
-    ComPtr<ID2D1SolidColorBrush> bText = solid(0x2A2326), bDim = solid(0x6E5A62), bFaint = solid(0x9A8A90);
-    ComPtr<ID2D1SolidColorBrush> bAccent = solid(0xEE0039), bError = solid(0xB00020), bShell = solid(0xFFF5F7);
-    ComPtr<ID2D1SolidColorBrush> bCore = solid(0xFFFFFF), bCoreHover = solid(0xFDEBF0), bLine = solid(0xEADCE0);
-    ComPtr<ID2D1SolidColorBrush> bLineSoft = solid(0xF3E8EC), bHi = solid(0xFFFFFF, 0.95f), bBlack = solid(0x2A2326);
+    ComPtr<ID2D1SolidColorBrush> bText = solid(0xF3EDEF), bDim = solid(0xAD9FA5), bFaint = solid(0x7B6E74);
+    ComPtr<ID2D1SolidColorBrush> bAccent = solid(0xFF3B66), bError = solid(0xFF7B86), bShell = solid(0x1D1418);
+    ComPtr<ID2D1SolidColorBrush> bCore = solid(0x120E10), bCoreHover = solid(0x2C1B22), bLine = solid(0x3B2B32);
+    ComPtr<ID2D1SolidColorBrush> bLineSoft = solid(0x2A1E24), bHi = solid(0xFFFFFF, 0.07f), bBlack = solid(0x0B090A);
     ComPtr<ID2D1SolidColorBrush> bOn = solid(0xFFFFFF), bOnDim = solid(0xFFFFFF, 0.74f), bOnFaint = solid(0xFFFFFF, 0.50f);
-    ComPtr<ID2D1SolidColorBrush> bPink = solid(0xFFD6DF), bOnLine = solid(0xFFFFFF, 0.24f), bOnLineSoft = solid(0xFFFFFF, 0.13f);
-    ComPtr<ID2D1SolidColorBrush> bShadow = solid(0x54091B, 0.11f), bShadowSoft = solid(0x54091B, 0.06f);
+    ComPtr<ID2D1SolidColorBrush> bPink = solid(0xFFD0DA), bOnLine = solid(0xFFFFFF, 0.18f), bOnLineSoft = solid(0xFFFFFF, 0.10f);
+    ComPtr<ID2D1SolidColorBrush> bShadow = solid(0x000000, 0.34f), bShadowSoft = solid(0x000000, 0.18f);
 
-    // Reference-style background: diagonal crimson -> burgundy gradient wave over clean paper-white.
+    // Dark burgundy-on-black background: diagonal burgundy wash fading into obsidian.
     {
         const float yL = 338.0f, yR = 286.0f;
         ComPtr<ID2D1PathGeometry> band, shadow;
@@ -6293,7 +7044,7 @@ static void uiRender() {
                 sk->AddLine(D2D1::Point2F(0, yL + 40.0f));
                 sk->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sk->Close();
-                D2D1_GRADIENT_STOP gs[2] = {{0.0f, col(0x54091B, 0.18f)}, {1.0f, col(0x54091B, 0.0f)}};
+                D2D1_GRADIENT_STOP gs[2] = {{0.0f, col(0x000000, 0.45f)}, {1.0f, col(0x000000, 0.0f)}};
                 ComPtr<ID2D1GradientStopCollection> gsc;
                 g_rt->CreateGradientStopCollection(gs, 2, &gsc);
                 ComPtr<ID2D1LinearGradientBrush> shb;
@@ -6312,7 +7063,7 @@ static void uiRender() {
                 sk->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sk->Close();
                 D2D1_GRADIENT_STOP gs[4] = {
-                    {0.0f, col(0xEE0039)}, {0.42f, col(0xCB0032)}, {0.74f, col(0x890022)}, {1.0f, col(0x54091B)}
+                    {0.0f, col(0x8E0A2A)}, {0.40f, col(0x5A0A1C)}, {0.74f, col(0x2A0A12)}, {1.0f, col(0x0B090A)}
                 };
                 ComPtr<ID2D1GradientStopCollection> gsc;
                 g_rt->CreateGradientStopCollection(gs, 4, &gsc);
@@ -6320,8 +7071,7 @@ static void uiRender() {
                 if (SUCCEEDED(g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(w, yL)), gsc.Get(), &gb))) {
                     g_rt->FillGeometry(band.Get(), gb.Get());
                 }
-                // soft paper blush over the lower background
-                D2D1_GRADIENT_STOP bgStops[2] = {{0.0f, col(0xFFFFFF, 0.0f)}, {1.0f, col(0xF7EEF1, 1.0f)}};
+                D2D1_GRADIENT_STOP bgStops[2] = {{0.0f, col(0x090708, 0.0f)}, {1.0f, col(0x140D11, 1.0f)}};
                 ComPtr<ID2D1GradientStopCollection> bgGsc;
                 g_rt->CreateGradientStopCollection(bgStops, 2, &bgGsc);
                 ComPtr<ID2D1LinearGradientBrush> bgBr;
@@ -6437,7 +7187,8 @@ static void uiRender() {
             fillRR(D2D1::RectF(r.left + 1, r.top + 6, r.right - 1, r.bottom + 6), 28, bShadow.Get());
             ComPtr<ID2D1SolidColorBrush> pillBr = hot ? solid(0xFDEBF0) : solid(0xFFFFFF);
             fillRR(r, 28, pillBr.Get());
-            drawText(streaming ? L"STOP STREAM" : L"LAUNCH", D2D1::RectF(r.left + 26, r.top, r.right - 60, r.bottom), g_fmtBtn.Get(), bText.Get());
+            ComPtr<ID2D1SolidColorBrush> pillInk = solid(0x1A1417);
+            drawText(streaming ? L"STOP STREAM" : L"LAUNCH", D2D1::RectF(r.left + 26, r.top, r.right - 60, r.bottom), g_fmtBtn.Get(), pillInk.Get());
             ComPtr<ID2D1SolidColorBrush> cb = solid(hot ? 0xD90035 : 0xEE0039);
             g_rt->FillEllipse(D2D1::Ellipse(cc, 18, 18), cb.Get());
             if (!streaming) {
@@ -6453,15 +7204,15 @@ static void uiRender() {
     }
 
     // mode rail
-    const wchar_t* modeIdx[4] = {L"01", L"02", L"03", L"04"};
-    const wchar_t* modeLbl[4] = {L"SECONDARY", L"SIX EYES", L"DECK", L"HYBRID"};
-    for (int i = 0; i < 4; i++) {
-        float x = m + i * 168.0f;
+    const wchar_t* modeIdx[3] = {L"01", L"02", L"03"};
+    const wchar_t* modeLbl[3] = {L"SECONDARY", L"PERFORMANCE", L"DECK"};
+    for (int i = 0; i < 3; i++) {
+        float x = m + i * 176.0f;
         bool active = conn && g_app.mode.load() == i;
         bool hot = conn && g_hotButton == (20 + i);
         drawText(modeIdx[i], D2D1::RectF(x, 212, x + 30, 240), g_fmtMonoMed.Get(), active ? bPink.Get() : bOnFaint.Get());
         ID2D1Brush* lblBrush = active ? bOn.Get() : (hot ? bOn.Get() : (conn ? bOnDim.Get() : bOnFaint.Get()));
-        drawText(modeLbl[i], D2D1::RectF(x + 30, 212, x + 168, 240), g_fmtTab.Get(), lblBrush);
+        drawText(modeLbl[i], D2D1::RectF(x + 30, 212, x + 176, 240), g_fmtTab.Get(), lblBrush);
         if (active) {
             float lw = measureW(modeLbl[i], g_fmtTab.Get());
             g_rt->DrawLine(D2D1::Point2F(x + 30, 246), D2D1::Point2F(x + 30 + lw, 246), bOn.Get(), 2.4f);
@@ -6729,7 +7480,7 @@ static void uiRender() {
     }
 
     // ---------------------------------------------------------------- footer hint
-    drawText(L"TAP THE TABLET HUD OR ISLAND > BENCH TO SHOW THIS BOARD OVER THE LIVE STREAM",
+    drawText(L"ISLAND / CONTROL DECK -> WHITELISTED CONTROL RPC  |  WINDOW TELEPORT HOTKEY: " + widenStr(g_tpHotkeyLabel),
              D2D1::RectF(m, 880, w - 290, 906), g_fmtHint.Get(), bFaint.Get());
     drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 880, w - m, 906), g_fmtHintR.Get(), bFaint.Get());
 
@@ -6804,6 +7555,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == kDisplayLockTabletHotkeyId) {
                 handleDisplayLockTabletHotkey();
                 InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == kTeleportHotkeyId) {
+                std::thread([]() {
+                    std::string m;
+                    bool ok = teleportFocusedWindow(m);
+                    llog(std::string("window teleport hotkey: ") + (ok ? "ok " : "failed ") + m);
+                    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+                }).detach();
             }
             return 0;
         case WM_DISPLAYCHANGE:
@@ -6829,14 +7587,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             }
                             lastPrimaryClick = GetTickCount64();
                         }
-                    } else if (id >= 20 && id <= 23) {
+                    } else if (id >= 20 && id <= 22) {
                         int mode = id - 20;
                         if (g_app.connected.load()) {
                             uint8_t payload[4] = {(uint8_t)mode, 0, 0, 0};
                             sendCtrl(2, payload, 4);
                             int old = g_app.mode.exchange(mode);
                             if (old != mode) {
-                                static const char* kModeNames[4] = {"Display", "Six Eyes", "Control Deck", "Hybrid"};
+                                static const char* kModeNames[3] = {"Display", "Performance", "Control Deck"};
                                 if (mode != 0) setStatus(std::string("Tablet in ") + kModeNames[mode] + " mode (native UI)");
                                 g_wantStreaming.store(mode == 0);
                                 PostMessageW(hwnd, WM_APP + 12, 0, 0);
@@ -6923,6 +7681,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP + 11: // control disconnected unexpectedly (tablet app gone / link lost)
             stopCameraOverride("control lost");
             stopAudioToTablet("control lost");
+            immersiveReset("control lost");
             if (g_app.connected.exchange(false)) {
                 if (g_app.streaming.load() || g_streamThread.joinable()) {
                     g_app.stopWorker.store(true);
@@ -6986,6 +7745,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UnregisterHotKey(hwnd, kDisplayLockHotkeyId);
             UnregisterHotKey(hwnd, kDisplayLockLaptopHotkeyId);
             UnregisterHotKey(hwnd, kDisplayLockTabletHotkeyId);
+            UnregisterHotKey(hwnd, kTeleportHotkeyId);
             releaseDisplayLock("host exit");
             KillTimer(hwnd, 1);
             PostQuitMessage(0);
@@ -7032,18 +7792,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     wc.hIconSm = LoadIconW(inst, MAKEINTRESOURCEW(1));
     wc.lpszClassName = L"LimitlessWindow";
-    wc.hbrBackground = CreateSolidBrush(RGB(251, 248, 249));
+    wc.hbrBackground = CreateSolidBrush(RGB(9, 7, 8));
     RegisterClassExW(&wc);
     RECT wr = {0, 0, 940, 920};
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     g_hwnd = CreateWindowExW(0, L"LimitlessWindow", L"Limitless", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                              CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, inst, nullptr);
     {
-        BOOL darkMode = FALSE;
+        BOOL darkMode = TRUE;
         DwmSetWindowAttribute(g_hwnd, 20, &darkMode, sizeof(darkMode));
-        COLORREF captionCol = RGB(251, 248, 249);
-        COLORREF textCol = RGB(42, 35, 38);
-        COLORREF borderCol = RGB(231, 220, 224);
+        COLORREF captionCol = RGB(13, 10, 12);
+        COLORREF textCol = RGB(243, 237, 239);
+        COLORREF borderCol = RGB(59, 43, 50);
         DwmSetWindowAttribute(g_hwnd, 35, &captionCol, sizeof(captionCol));
         DwmSetWindowAttribute(g_hwnd, 36, &textCol, sizeof(textCol));
         DwmSetWindowAttribute(g_hwnd, 34, &borderCol, sizeof(borderCol));
@@ -7053,6 +7813,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     syncGeometryFromVdd();
     applyPowerSync("startup", true);
     registerDisplayLockHotkey(g_hwnd);
+    registerTeleportHotkey(g_hwnd);
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     SetTimer(g_hwnd, 1, 500, nullptr);
@@ -7070,10 +7831,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         DispatchMessageW(&m);
     }
     g_app.running.store(false);
+    immersiveReset("app exit");
     releaseDisplayLock("app exit");
     UnregisterHotKey(g_hwnd, kDisplayLockHotkeyId);
     UnregisterHotKey(g_hwnd, kDisplayLockLaptopHotkeyId);
     UnregisterHotKey(g_hwnd, kDisplayLockTabletHotkeyId);
+    UnregisterHotKey(g_hwnd, kTeleportHotkeyId);
     timeEndPeriod(1);
     MFShutdown();
     WSACleanup();

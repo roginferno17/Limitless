@@ -40,6 +40,9 @@ object Proto {
     const val T_CAMERA_STATE = 13 // host -> device: u8 active (tablet camera override active on PC)
     const val T_CAMERA_REQ = 14 // host -> device: ask tablet to request CAMERA permission if needed
     const val T_ISLAND_DISMISS = 16 // host -> device: right-click inside Island; collapse and latch hover until cursor exits
+    const val T_AUDIO_LEVEL = 17 // host -> device: u8 master (0-100); u8 muted; u8 reserved[2]
+    const val T_IMMERSIVE_STATE = 18 // host -> device: u8 active; u8 reserved[3]
+    const val T_ISLAND_SCROLL = 19 // host -> device: i16 wheel steps over Island panel
 
     // control message types (device -> host)
     const val T_PONG = 101
@@ -57,9 +60,8 @@ object Proto {
     const val T_TABLET_TELEMETRY = 2
 
     const val MODE_SECONDARY = 0
-    const val MODE_SIXEYES = 1
+    const val MODE_PERFORMANCE = 1
     const val MODE_DECK = 2
-    const val MODE_HYBRID = 3
 
     const val VERSION_NAME = "0.2.0"
 }

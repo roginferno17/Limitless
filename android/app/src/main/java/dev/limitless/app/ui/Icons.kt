@@ -29,6 +29,16 @@ object Icons {
     const val TABLET_AUDIO = 20
     const val COMBINED_SHOT = 21
     const val CAMERA = 22
+    const val SPEAKER = 23
+    const val BRIGHTNESS = 24
+    const val MIXER = 25
+    const val TELEPORT = 26
+    const val IMMERSIVE = 27
+    const val VOLUME = 28
+    const val MONITOR = 29
+    const val CHEVRON = 30
+    const val SPARK = 31
+    const val LOCK = 32
 
     private val st = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -194,6 +204,84 @@ object Icons {
                 p.moveTo(7.6f, 6.8f); p.lineTo(9.2f, 4.2f); p.lineTo(14.8f, 4.2f); p.lineTo(16.4f, 6.8f)
                 c.drawPath(p, st)
                 c.drawCircle(12f, 12.5f, 3.2f, st)
+            }
+            SPEAKER, VOLUME -> {
+                val sp = Path()
+                sp.moveTo(3.2f, 9.2f); sp.lineTo(7.0f, 9.2f); sp.lineTo(11.6f, 5.2f)
+                sp.lineTo(11.6f, 18.8f); sp.lineTo(7.0f, 14.8f); sp.lineTo(3.2f, 14.8f); sp.close()
+                c.drawPath(sp, st)
+                val w1 = Path()
+                w1.moveTo(14.2f, 9.0f); w1.cubicTo(16.0f, 10.4f, 16.0f, 13.6f, 14.2f, 15.0f)
+                c.drawPath(w1, st)
+                val w2 = Path()
+                w2.moveTo(17.0f, 6.8f); w2.cubicTo(20.2f, 9.3f, 20.2f, 14.7f, 17.0f, 17.2f)
+                c.drawPath(w2, st)
+            }
+            BRIGHTNESS -> {
+                c.drawCircle(12f, 12f, 4.0f, st)
+                for (i in 0 until 8) {
+                    val a = Math.toRadians((i * 45).toDouble())
+                    val ox = 12f + kotlin.math.cos(a).toFloat() * 7.4f
+                    val oy = 12f + kotlin.math.sin(a).toFloat() * 7.4f
+                    val ix = 12f + kotlin.math.cos(a).toFloat() * 9.7f
+                    val iy = 12f + kotlin.math.sin(a).toFloat() * 9.7f
+                    c.drawLine(ox, oy, ix, iy, st)
+                }
+            }
+            MIXER -> {
+                val ys = floatArrayOf(6.5f, 12f, 17.5f)
+                val ks = floatArrayOf(8.2f, 15.2f, 10.4f)
+                for (i in 0..2) {
+                    c.drawLine(3.2f, ys[i], 20.8f, ys[i], st)
+                    c.drawCircle(ks[i], ys[i], 2.1f, fl)
+                    c.drawCircle(ks[i], ys[i], 2.1f, st)
+                }
+            }
+            TELEPORT -> {
+                c.drawRoundRect(RectF(2.4f, 5.2f, 10.2f, 16.4f), 1.8f, 1.8f, st)
+                c.drawRoundRect(RectF(13.8f, 7.6f, 21.6f, 18.8f), 1.8f, 1.8f, st)
+                val p = Path()
+                p.moveTo(8.4f, 12f); p.lineTo(15.8f, 12f)
+                p.moveTo(13.4f, 9.6f); p.lineTo(15.8f, 12f); p.lineTo(13.4f, 14.4f)
+                c.drawPath(p, st)
+            }
+            IMMERSIVE -> {
+                val s = 5.6f
+                val p = Path()
+                p.moveTo(3.2f, 3.2f + s); p.lineTo(3.2f, 3.2f); p.lineTo(3.2f + s, 3.2f)
+                p.moveTo(20.8f - s, 3.2f); p.lineTo(20.8f, 3.2f); p.lineTo(20.8f, 3.2f + s)
+                p.moveTo(20.8f, 20.8f - s); p.lineTo(20.8f, 20.8f); p.lineTo(20.8f - s, 20.8f)
+                p.moveTo(3.2f + s, 20.8f); p.lineTo(3.2f, 20.8f); p.lineTo(3.2f, 20.8f - s)
+                c.drawPath(p, st)
+                c.drawCircle(12f, 12f, 2.6f, fl)
+            }
+            MONITOR -> {
+                c.drawRoundRect(RectF(2.8f, 4.4f, 21.2f, 16.2f), 2.2f, 2.2f, st)
+                c.drawLine(12f, 16.2f, 12f, 19.6f, st)
+                c.drawLine(8.2f, 19.6f, 15.8f, 19.6f, st)
+            }
+            CHEVRON -> {
+                val p = Path()
+                p.moveTo(6.4f, 9.2f); p.lineTo(12f, 14.8f); p.lineTo(17.6f, 9.2f)
+                c.drawPath(p, st)
+            }
+            SPARK -> {
+                val p = Path()
+                p.moveTo(12f, 2.6f)
+                p.quadTo(13.0f, 10.9f, 21.4f, 12f)
+                p.quadTo(13.0f, 13.1f, 12f, 21.4f)
+                p.quadTo(11.0f, 13.1f, 2.6f, 12f)
+                p.quadTo(11.0f, 10.9f, 12f, 2.6f)
+                p.close()
+                c.drawPath(p, fl)
+            }
+            LOCK -> {
+                c.drawRoundRect(RectF(5.2f, 10.4f, 18.8f, 20.2f), 2.4f, 2.4f, st)
+                val sh = Path()
+                sh.moveTo(8.2f, 10.4f); sh.lineTo(8.2f, 8.0f)
+                sh.cubicTo(8.2f, 4.2f, 15.8f, 4.2f, 15.8f, 8.0f); sh.lineTo(15.8f, 10.4f)
+                c.drawPath(sh, st)
+                c.drawCircle(12f, 15.2f, 1.3f, fl)
             }
         }
         c.restore()

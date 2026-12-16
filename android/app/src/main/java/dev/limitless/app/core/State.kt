@@ -59,6 +59,17 @@ object AppState {
     @Volatile var audioToTablet: Boolean = false
     /** True while the PC is using the tablet camera override (virtual camera / webcam overridden). */
     @Volatile var cameraOverride: Boolean = false
+    /** Host master output volume/mute (Windows default render endpoint), synced over the control channel. */
+    @Volatile var masterVolume: Int = 50
+    @Volatile var masterMuted: Boolean = false
+    @Volatile var masterKnown: Boolean = false
+    /** Host immersive mode (hides the secondary display taskbar on the Tablet/VDD monitor). */
+    @Volatile var immersive: Boolean = false
+    @Volatile var displayLockActive: Boolean = false
+    @Volatile var displayLockTarget: String = ""
+    @Volatile var teleportKey: String = "Ctrl+Alt+T"
+    /** Tablet panel brightness override (percent 1..100), applied to this fullscreen window. */
+    @Volatile var tabletBrightness: Int = 50
     @Volatile var lastPcTelemetry: String = ""
     @Volatile var hudVisible: Boolean = true
     /** Live dual-screen benchmark board overlay (Secondary Display mode). */
@@ -91,5 +102,15 @@ object AppState {
         s.awaitKey = true
         s.lastError = null
         s.lastPresentedUs = 0
+    }
+
+    /** Clears host-derived live state when the control link drops. */
+    fun resetHostState() {
+        audioToTablet = false
+        cameraOverride = false
+        immersive = false
+        displayLockActive = false
+        displayLockTarget = ""
+        masterKnown = false
     }
 }

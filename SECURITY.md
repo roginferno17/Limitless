@@ -16,13 +16,26 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
 3. **Session token**: the Windows host generates a random 32-bit token per launch, passes it via
    `am start --ei token`, and every socket handshake must present it. Mismatch → connection closed.
 4. **Control RPC whitelist**: the tablet can only invoke the enumerated Control Deck operations with typed JSON
-   arguments (length-limited, parsed, validated). There is **no** generic shell/command execution RPC.
-   Hotkeys are sent as `SendInput` virtual-key combos from a fixed allowlist (modifier + single key).
+   arguments (length-limited, parsed, validated; flat objects, strict types, extra/duplicate keys rejected). Session 39
+   added: `set_volume {"level":0..100}`, `set_mute {"muted":bool}`, `set_app_volume {"pid":int,"level":0..100}`,
+   `set_app_mute {"pid":int,"muted":bool}` (Core Audio `IAudioEndpointVolume` / `ISimpleAudioVolume` only; live
+   volume control, no capture/recording), `window_teleport {}` (moves the focused app window to the other display using
+   documented `GetWindowPlacement`/`SetWindowPlacement` and non-destructive fallback, preserving state/foreground; no
+   input injection, other windows/cursor/Display Lock untouched) and `immersive {}` (shows/hides only the
+   `Shell_SecondaryTrayWnd` secondary taskbar on the Tablet/VDD monitor; restored on off/disconnect/control loss/host
+   exit). There is **no** generic shell/command execution RPC.
+   Hotkeys are sent as `SendInput` virtual-key combos from a fixed allowlist (modifier + single key). Global hotkeys
+   registered by the host: Display Lock (`Ctrl+Alt+L` configurable via `HKCU\Software\Limitless\displayLockKey`,
+   `Ctrl+[`, `Ctrl+]`) and Window Teleport (`Ctrl+Alt+T` configurable via `HKCU\Software\Limitless\teleportHotkey` with
+   safe fallbacks); all use `RegisterHotKey` or documented `GetAsyncKeyState` polling, never a keyboard hook.
 5. **No code injection** into games or other processes; no DLL loading into foreign processes; no kernel driver
    of our own. Hooks used by Island live only inside our process and only while Island is expanded (plus the paired
    right-button release immediately after a right-click dismiss; the hook is removed on release/disconnect/exit);
    right-button down/up/dblclk inside the expanded panel are swallowed and sent only as the schema-fixed `IslandDismiss`
-   control message, never reaching background windows as a context click. Display Lock uses
+   control message, never reaching background windows as a context click. Left-button down inside the expanded panel is
+   swallowed/forwarded as schema-fixed Island pointer events and its release is captured even outside the panel so
+   slider drags cannot stick; wheel notches over the panel are swallowed and forwarded as the schema-fixed `IslandScroll`
+   message (type 19); cursor movement drives slider drag via the normal cursor stream. Display Lock uses
    documented `ClipCursor` + global `RegisterHotKey` combos (default Ctrl+Alt+L toggle/unlock, configurable via registry;
    Ctrl+[ toggles Laptop; Ctrl+] toggles Tablet) and detects the `[ + ]` current-display toggle chord via documented
    `GetAsyncKeyState` polling in the existing 4 ms cursor thread (no keyboard hook).
@@ -49,6 +62,12 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    `AudioTrack.setPreferredDevice`, and, only if `STREAM_MUSIC` is muted or at volume 0, temporarily unmutes/raises
    media volume to 60% of max so the route is audible; the original volume/mute state is restored when the route ends
    unless the user changed it. No audio is recorded or persisted.
+   Tablet brightness control is device-local: the Limitless fullscreen Activity sets its own window's
+   `LayoutParams.screenBrightness` (5-100%) directly from the Island/Deck slider and persists the chosen percent in
+   its private SharedPreferences; it requires no `WRITE_SETTINGS` permission and never modifies system settings.
+   Tablet audio master/session volume and mute use only documented Core Audio COM interfaces; no audio is recorded.
+   Immersive mode only toggles visibility of the secondary-display taskbar window on the Tablet/VDD monitor and
+   restores it on off/disconnect/control loss/host exit; no shell commands or registry changes are involved.
    Tablet touch injection is strictly scoped to the Tablet/VDD display: the host maps to virtual-screen pixels, rejects
    any point not confirmed to be on the VDD/Tablet monitor (`MonitorFromPoint`, fail closed), and never targets the
    Laptop/other displays. When Display Lock targets another display, the host does not move, unclip, or click the mouse

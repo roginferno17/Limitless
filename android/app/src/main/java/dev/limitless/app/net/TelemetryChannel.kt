@@ -185,9 +185,8 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
         root.put("stream", stream)
         val ui = JSONObject()
         ui.put("mode", when (AppState.mode) {
-            Proto.MODE_SIXEYES -> "SixEyes"
+            Proto.MODE_PERFORMANCE -> "Performance"
             Proto.MODE_DECK -> "ControlDeck"
-            Proto.MODE_HYBRID -> "Hybrid"
             else -> "SecondaryDisplay"
         })
         root.put("ui", ui)
