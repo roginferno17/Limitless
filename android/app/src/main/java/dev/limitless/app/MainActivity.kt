@@ -205,6 +205,22 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         return w.toFloat() to h.toFloat()
     }
 
+    /** Viewport [x, y, w, h] of the stream inside the view: aspect-fit in Display mode (letterboxing
+     *  16:9 1080p USB2 Lite on the 16:10 panel), full-screen for native Deck/Island coordinates. */
+    private fun streamViewport(vw: Float, vh: Float): FloatArray {
+        if (AppState.mode != Proto.MODE_SECONDARY) return floatArrayOf(0f, 0f, vw, vh)
+        val (sw, sh) = streamSize()
+        val sar = sw / sh
+        val varRatio = vw / vh
+        return if (sar > varRatio) {
+            val h = vw / sar
+            floatArrayOf(0f, (vh - h) / 2f, vw, h)
+        } else {
+            val w = vh * sar
+            floatArrayOf((vw - w) / 2f, 0f, w, vh)
+        }
+    }
+
     // ------------------------------------------------------------ Activity touch → PC mouse (Secondary Display)
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (AppState.mode != Proto.MODE_SECONDARY) return super.onTouchEvent(event)
@@ -212,13 +228,17 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val vw = surfaceView.width.coerceAtLeast(1).toFloat()
         val vh = surfaceView.height.coerceAtLeast(1).toFloat()
         val (sw, sh) = streamSize()
+        val vp = streamViewport(vw, vh)
         fun send(action: Int, x: Float, y: Float) {
-            val sx = (x * sw / vw).toInt().coerceIn(0, sw.toInt() - 1)
-            val sy = (y * sh / vh).toInt().coerceIn(0, sh.toInt() - 1)
+            val sx = ((x - vp[0]) * sw / vp[2]).toInt().coerceIn(0, sw.toInt() - 1)
+            val sy = ((y - vp[1]) * sh / vp[3]).toInt().coerceIn(0, sh.toInt() - 1)
             control?.sendTouch(action, 0, 0, 0, sx, sy)
         }
+        fun inViewport(x: Float, y: Float): Boolean =
+            x >= vp[0] && x <= vp[0] + vp[2] && y >= vp[1] && y <= vp[1] + vp[3]
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (!inViewport(event.x, event.y)) return true
                 activePointerId = event.getPointerId(0)
                 send(0, event.x, event.y)
             }
@@ -277,8 +297,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val vw = root.width.coerceAtLeast(1).toFloat()
         val vh = root.height.coerceAtLeast(1).toFloat()
         val (sw, sh) = streamSize()
-        val vx = x * vw / sw
-        val vy = y * vh / sh
+        val vp = streamViewport(vw, vh)
+        val vx = vp[0] + x * vp[2] / sw
+        val vy = vp[1] + y * vp[3] / sh
         cursorView.updateCursor(vx, vy, visible, shape)
         // Island hover/pointer handling works in every mode (Secondary Display, Performance, Deck).
         island.onHostCursor(vx, vy, visible)
@@ -289,8 +310,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             val vw = root.width.coerceAtLeast(1).toFloat()
             val vh = root.height.coerceAtLeast(1).toFloat()
             val (sw, sh) = streamSize()
-            val vx = x * vw / sw
-            val vy = y * vh / sh
+            val vp = streamViewport(vw, vh)
+            val vx = vp[0] + x * vp[2] / sw
+            val vy = vp[1] + y * vp[3] / sh
             if (island.isOpen()) {
                 when (action) {
                     0 -> island.pointerDown(vx, vy)

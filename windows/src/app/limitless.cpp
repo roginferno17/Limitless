@@ -24,6 +24,9 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfobjects.h>
+#include <mftransform.h>
+#include <codecapi.h>
+#include <strmif.h>
 #include <mfvirtualcamera.h>
 #include <mferror.h>
 #include <initguid.h>
@@ -150,7 +153,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 5; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 6; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -281,7 +284,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.3.3", 5);
+            memcpy(hs + 12, "0.3.4", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -377,6 +380,151 @@ static void saveResolutionMode(int m) {
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"resolutionMode", REG_DWORD, &v, sizeof(v));
 }
 
+// ============================================================================ USB2 Auto Lite mode (battery / no dGPU -> 1080p60 simple stream)
+// When enabled, the extended display switches to a minimal 1920x1080@60 profile (H.264, 10 Mbps,
+// designed for the USB 2.0 link) whenever the laptop is on battery or the active capture adapter is
+// not the discrete GPU. The normal resolution / FPS / NVENC HEVC pipeline returns on AC + dGPU.
+static constexpr int kLiteWidth = 1920;
+static constexpr int kLiteHeight = 1080;
+static constexpr int kLiteFps = 60;
+static constexpr int kLiteBitrateMbps = 10;
+static std::atomic<int> g_autoLiteEnabled{1}; // persisted HKCU\Software\Limitless\autoLiteMode (default ON)
+static std::atomic<int> g_liteActive{0};      // 1 while the 1080p60 simple mode is active
+static std::atomic<int> g_liteReason{0};      // bit0 = battery/AC lost, bit1 = not on dGPU
+static std::atomic<bool> g_dgpuActive{false}; // true when the capture/VDD output is on a discrete GPU
+static std::atomic<int> g_liteEncoderKind{0}; // 0 none, 1 Intel QSV H264 (hardware), 2 Software H264 fallback
+static std::atomic<bool> g_liteForceSoftware{false}; // test override LIMITLESS_LITE_SOFTWARE=1
+static int g_liteTestMask = 0;                // test-only override LIMITLESS_FORCE_LITE (1 battery, 2 no-dGPU, 3 both)
+static std::mutex g_gpuInfoMu;
+static std::string g_captureGpuName;
+static std::atomic<bool> g_gpuProbeLogged{false};
+static bool g_inDisplayTransition = false;
+
+static int loadAutoLiteMode() {
+    DWORD v = 1, sz = sizeof(v), type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"autoLiteMode", RRF_RT_REG_DWORD, &type, &v, &sz) == ERROR_SUCCESS) {
+        return v != 0 ? 1 : 0;
+    }
+    return 1; // default ON
+}
+static void saveAutoLiteMode(int enabled) {
+    DWORD v = enabled ? 1 : 0;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"autoLiteMode", REG_DWORD, &v, sizeof(v));
+}
+static std::string liteReasonText(int mask) {
+    int m = mask & 3;
+    if (m == 3) return "BATTERY + NO dGPU";
+    if (m == 1) return "BATTERY";
+    if (m == 2) return "NO dGPU";
+    return "";
+}
+static int liteReasonMask() {
+    int mask = 0;
+    if (!g_app.acOnline.load()) mask |= 1;
+    if (!g_dgpuActive.load()) mask |= 2;
+    if (g_liteTestMask) mask = g_liteTestMask & 3;
+    return mask;
+}
+static bool liteModeWanted(int* reasonOut = nullptr) {
+    int mask = liteReasonMask();
+    if (reasonOut) *reasonOut = mask;
+    return g_autoLiteEnabled.load() != 0 && mask != 0;
+}
+
+static void detectVddDisplay();
+static bool vddModeMatches(int baseW, int baseH, int hz, bool portrait);
+static void syncGeometryFromVdd();
+static void applyDisplayTransition(bool wantPortrait, const std::string& why);
+
+static bool isDiscreteGpuVendor(UINT vendorId, const std::string& name) {
+    if (vendorId == 0x10DE || vendorId == 0x1002) return true; // NVIDIA / AMD
+    if (vendorId == 0x8086 && name.find("Arc") != std::string::npos) return true; // Intel discrete Arc
+    return false;
+}
+
+// Probes the adapter that owns the display Limitless captures (VDD output preferred, else the
+// primary/secondary output, matching Capture::init). "On dGPU" = that output lives on a discrete
+// adapter. Called at startup, on display/power events and periodically (~3 s).
+static void probeCaptureGpuState(const char* why) {
+    std::string vddName;
+    {
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        vddName = g_vddDisplay;
+    }
+    if (vddName.empty()) {
+        detectVddDisplay();
+        std::lock_guard<std::mutex> lk(g_dispMu);
+        vddName = g_vddDisplay;
+    }
+    std::string chosenName = "no display output";
+    bool discrete = false;
+    UINT vendor = 0;
+    ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        struct GCand { std::string devName, adapterName; UINT vendor = 0; bool primary = false, vdd = false; };
+        std::vector<GCand> cands;
+        for (UINT ai = 0;; ai++) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 ad{};
+            adapter->GetDesc1(&ad);
+            if (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+            if (ad.VendorId == 0x1414) continue; // Microsoft Basic Render Driver
+            char an[128] = {};
+            WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, an, sizeof(an), nullptr, nullptr);
+            for (UINT oi = 0;; oi++) {
+                ComPtr<IDXGIOutput> output;
+                if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC od{};
+                if (FAILED(output->GetDesc(&od)) || !od.AttachedToDesktop) continue;
+                GCand c;
+                char dn[64] = {};
+                WideCharToMultiByte(CP_UTF8, 0, od.DeviceName, -1, dn, sizeof(dn), nullptr, nullptr);
+                c.devName = dn;
+                c.adapterName = an;
+                c.vendor = ad.VendorId;
+                MONITORINFOEXW mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(od.Monitor, &mi)) c.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                DISPLAY_DEVICEW dd{};
+                dd.cb = sizeof(dd);
+                std::string friendly;
+                if (EnumDisplayDevicesW(od.DeviceName, 0, &dd, 0)) {
+                    char fn[128] = {};
+                    WideCharToMultiByte(CP_UTF8, 0, dd.DeviceString, -1, fn, sizeof(fn), nullptr, nullptr);
+                    friendly = fn;
+                }
+                c.vdd = (!vddName.empty() && c.devName == vddName) || friendly.find("Virtual Display") != std::string::npos;
+                cands.push_back(c);
+            }
+        }
+        int pick = -1;
+        for (int k = 0; k < (int)cands.size(); k++) if (cands[k].vdd && !cands[k].primary) { pick = k; break; }
+        if (pick < 0) for (int k = 0; k < (int)cands.size(); k++) if (!cands[k].primary) { pick = k; break; }
+        if (pick < 0) for (int k = 0; k < (int)cands.size(); k++) if (cands[k].primary) { pick = k; break; }
+        if (pick >= 0) {
+            chosenName = cands[pick].adapterName;
+            vendor = cands[pick].vendor;
+            discrete = isDiscreteGpuVendor(vendor, chosenName);
+        }
+    } else {
+        chosenName = "DXGI unavailable";
+    }
+    bool prevDgpu = g_dgpuActive.exchange(discrete);
+    bool changed = (prevDgpu != discrete);
+    {
+        std::lock_guard<std::mutex> lk(g_gpuInfoMu);
+        if (g_captureGpuName != chosenName) changed = true;
+        g_captureGpuName = chosenName;
+    }
+    bool first = !g_gpuProbeLogged.exchange(true);
+    if (changed || first) {
+        llog("gpu (" + std::string(why) + "): capture adapter " + chosenName + " vendor=0x" + [&]() {
+            char vb[16]; snprintf(vb, sizeof(vb), "%04X", vendor); return std::string(vb);
+        }() + (discrete ? " (on dGPU)" : " (not on dGPU)"));
+    }
+}
+
 static void detectVddDisplay() {
     for (DWORD i = 0;; i++) {
         DISPLAY_DEVICEA dd{};
@@ -459,9 +607,46 @@ static bool vddSetRefresh(int hz) {
 static void applyPowerSync(const std::string& why, bool force) {
     int mode = g_app.syncMode.load();
     bool ac = g_app.acOnline.load();
-    int tgt = mode == 1 ? 120 : (mode == 2 ? 60 : (ac ? 120 : 60));
+    int baseFps = mode == 1 ? 120 : (mode == 2 ? 60 : (ac ? 120 : 60));
+    int reason = 0;
+    bool wantLite = liteModeWanted(&reason);
+    bool wasLite = g_liteActive.load() != 0;
+    int oldReason = g_liteReason.load();
+    g_liteReason.store(reason);
+    g_liteActive.store(wantLite ? 1 : 0);
+    int tgt = wantLite ? kLiteFps : baseFps;
     int old = g_app.targetFps.exchange(tgt);
-    llog("power sync (" + why + "): mode=" + std::to_string(mode) + " ac=" + std::to_string((int)ac) + " targetFps=" + std::to_string(tgt) + (old != tgt ? " (was " + std::to_string(old) + ")" : ""));
+    bool liteChanged = (wantLite != wasLite);
+    bool reasonChanged = (reason != oldReason);
+    llog("power sync (" + why + "): mode=" + std::to_string(mode) + " ac=" + std::to_string((int)ac) +
+         " dgpu=" + std::to_string((int)g_dgpuActive.load()) + " autoLite=" + std::to_string(g_autoLiteEnabled.load()) +
+         (wantLite ? (" lite=ON(" + liteReasonText(reason) + ")") : " lite=OFF") +
+         " targetFps=" + std::to_string(tgt) + (old != tgt ? " (was " + std::to_string(old) + ")" : ""));
+    if (liteChanged || (wantLite && reasonChanged)) {
+        if (wantLite) {
+            llog("lite mode: ON (" + liteReasonText(reason) + ")" + (g_liteTestMask ? " [TEST OVERRIDE]" : "") +
+                 " -> 1920x1080@60 only, H.264 10 Mbps over USB2");
+            setStatus("USB2 Lite mode active: 1920x1080 @ 60 FPS (" + liteReasonText(reason) + ")");
+        } else {
+            llog("lite mode: OFF -> normal display policy");
+        }
+        applyDisplayTransition(g_tabletPortrait.load(), "auto lite");
+        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
+    if (wantLite) {
+        if (!vddModeMatches(kLiteWidth, kLiteHeight, kLiteFps, g_tabletPortrait.load())) {
+            applyDisplayTransition(g_tabletPortrait.load(), "auto lite check");
+            if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+            return;
+        }
+        syncGeometryFromVdd();
+        if (old != tgt || force) {
+            if (g_app.connected.load()) sendDisplayInfo();
+            if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+        }
+        return;
+    }
     if (old != tgt || force) {
         std::string dev;
         { std::lock_guard<std::mutex> lk(g_dispMu); dev = g_vddDisplay; }
@@ -5586,6 +5771,7 @@ struct Capture {
     bool hasFrame = false;
     // GPU path: D3D11 VideoProcessor BGRA -> NV12 texture, fed directly to NVENC (DIRECTX device).
     bool gpuPath = false;
+    bool allowGpuPath = true; // USB2 Lite capture uses CPU staging for NV12 frames
     int generation = 0; // incremented on every successful init (worker rebinds encoder when GPU textures change)
     ComPtr<ID3D11VideoDevice> vdev;
     ComPtr<ID3D11VideoContext> vctx;
@@ -5726,12 +5912,13 @@ struct Capture {
         // Optional GPU zero-copy path: only when the captured desktop already matches the stream
         // geometry (native VDD 1920x1200@120). D3D11 VideoProcessor converts BGRA -> NV12 on the GPU
         // and NVENC consumes that texture directly via its DIRECTX device (no readback, no CPU convert).
+        // The USB2 Lite worker disables this path so it gets CPU NV12 frames for the H.264 MFT.
         bool allowGpu = true;
         {
             wchar_t gb[8];
             if (GetEnvironmentVariableW(L"LIMITLESS_GPU", gb, 8) > 0 && gb[0] == L'0') allowGpu = false;
         }
-        if (allowGpu && w == streamW && h == streamH && SUCCEEDED(dev.As(&vdev)) && SUCCEEDED(ctx.As(&vctx))) {
+        if (allowGpu && allowGpuPath && w == streamW && h == streamH && SUCCEEDED(dev.As(&vdev)) && SUCCEEDED(ctx.As(&vctx))) {
             D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
             cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
             cd.InputWidth = (UINT)srcW;
@@ -6507,6 +6694,389 @@ static void cursorSenderThread() {
     if (hTimer) CloseHandle(hTimer);
 }
 
+// ============================================================================ USB2 Lite H.264 encoder (Media Foundation MFT)
+// Hardware path: Intel Quick Sync Video H.264 Encoder MFT (async MFT unlocked via MF_TRANSFORM_ASYNC_UNLOCK)
+// running on the iGPU, so the simple 1080p60 USB2 profile works when the dGPU is inactive and stays light
+// on battery. Fallback: Microsoft H.264 Encoder MFT (software, synchronous) - always surfaced in logs,
+// host status/UI and telemetry as "SOFTWARE H264" (never a silent fallback).
+struct H264Summary {
+    bool key = false;
+    std::vector<uint8_t> sps;
+    std::vector<uint8_t> pps;
+};
+
+static H264Summary parseH264AnnexB(const uint8_t* data, size_t size) {
+    H264Summary out;
+    auto findStart = [&](size_t from, size_t& scLen) -> size_t {
+        for (size_t p = from; p + 3 <= size; p++) {
+            if (data[p] == 0 && data[p + 1] == 0) {
+                if (p + 3 <= size && data[p + 2] == 1) { scLen = 3; return p; }
+                if (p + 4 <= size && data[p + 2] == 0 && data[p + 3] == 1) { scLen = 4; return p; }
+            }
+        }
+        return (size_t)-1;
+    };
+    struct Nal { size_t s, e; };
+    std::vector<Nal> nals;
+    size_t scLen = 0;
+    size_t pos = findStart(0, scLen);
+    while (pos != (size_t)-1) {
+        size_t ns = pos + scLen;
+        size_t nextScLen = 0;
+        size_t nextPos = findStart(ns, nextScLen);
+        size_t ne = (nextPos == (size_t)-1) ? size : nextPos;
+        if (ne > ns) nals.push_back({ns, ne});
+        pos = nextPos;
+        scLen = nextScLen;
+    }
+    for (auto& n : nals) {
+        if (n.e <= n.s) continue;
+        uint8_t hdr = data[n.s];
+        uint8_t type = hdr & 0x1F;
+        if (type == 5) out.key = true; // IDR keyframe
+        if (type == 7 || type == 8) {
+            auto& dst = (type == 7) ? out.sps : out.pps;
+            static const uint8_t sc[4] = {0, 0, 0, 1};
+            dst.insert(dst.end(), sc, sc + 4);
+            dst.insert(dst.end(), data + n.s, data + n.e);
+        }
+    }
+    return out;
+}
+
+struct LitePacket {
+    std::vector<uint8_t> data;
+    uint64_t capUs = 0;
+    bool key = false;
+};
+
+struct LiteH264Encoder {
+    static const GUID kIntelQsvH264Clsid;
+    static const GUID kMsH264Clsid;
+    ComPtr<IMFTransform> mft;
+    ComPtr<ICodecAPI> codecApi;
+    ComPtr<IMFMediaEventGenerator> evGen;
+    ComPtr<IMFSample> inSamples[4];
+    ComPtr<IMFMediaBuffer> inBuffers[4];
+    ComPtr<IMFSample> outReuse;
+    int inRing = 0;
+    int w = 0, h = 1080, fps = 60;
+    uint32_t bitrate = 0;
+    bool async = false;
+    bool provides = false;
+    DWORD outSize = 0;
+    bool started = false;
+    bool hardware = false;
+    bool forceKeySet = false;
+    bool forceKeyErrLogged = false;
+    std::string label;
+    std::string err;
+    bool needInput = false;
+    std::deque<uint64_t> submittedTimes;
+    std::deque<LitePacket> outQueue;
+    std::vector<uint8_t> spsCache, ppsCache, configCache;
+
+    bool setOutputType() {
+        ComPtr<IMFMediaType> outType;
+        if (FAILED(MFCreateMediaType(outType.ReleaseAndGetAddressOf()))) { err = "MFCreateMediaType failed"; return false; }
+        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        outType->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
+        outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        outType->SetUINT32(MF_LOW_LATENCY, TRUE);
+        MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, (UINT32)w, (UINT32)h);
+        MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, (UINT32)fps, 1);
+        MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        HRESULT hr = mft->SetOutputType(0, outType.Get(), 0);
+        if (FAILED(hr)) { err = "SetOutputType failed 0x" + [&]() { char b[16]; snprintf(b, sizeof(b), "%08lX", (unsigned long)hr); return std::string(b); }(); return false; }
+        return true;
+    }
+
+    bool setInputType() {
+        ComPtr<IMFMediaType> inType;
+        if (FAILED(MFCreateMediaType(inType.ReleaseAndGetAddressOf()))) { err = "MFCreateMediaType in failed"; return false; }
+        inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        inType->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT32)w);
+        inType->SetUINT32(MF_LOW_LATENCY, TRUE);
+        MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, (UINT32)w, (UINT32)h);
+        MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, (UINT32)fps, 1);
+        MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        HRESULT hr = mft->SetInputType(0, inType.Get(), 0);
+        if (FAILED(hr)) { err = "SetInputType failed 0x" + [&]() { char b[16]; snprintf(b, sizeof(b), "%08lX", (unsigned long)hr); return std::string(b); }(); return false; }
+        return true;
+    }
+
+    void configureCodecApi() {
+        if (!codecApi) return;
+        auto setv = [&](const GUID& g, VARIANT v) { codecApi->SetValue(&g, &v); };
+        VARIANT v; VariantInit(&v);
+        v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE; setv(CODECAPI_AVLowLatencyMode, v);
+        v.vt = VT_UI4; v.ulVal = 0; setv(CODECAPI_AVEncMPVDefaultBPictureCount, v);
+        v.ulVal = eAVEncCommonRateControlMode_CBR; setv(CODECAPI_AVEncCommonRateControlMode, v);
+        v.ulVal = bitrate; setv(CODECAPI_AVEncCommonMeanBitRate, v);
+        setv(CODECAPI_AVEncCommonMaxBitRate, v);
+        uint32_t bufBits = bitrate / (uint32_t)fps * 2;
+        if (bufBits < 100000) bufBits = 100000;
+        v.ulVal = bufBits; setv(CODECAPI_AVEncCommonBufferSize, v);
+        v.ulVal = eAVScenarioInfo_VideoConference; setv(CODECAPI_AVScenarioInfo, v);
+        v.ulVal = (uint32_t)fps * 2; setv(CODECAPI_AVEncMPVGOPSize, v);
+    }
+
+    bool tryInit(REFCLSID clsid, bool unlockAsync, bool isHardware, const char* tag, std::string& failReason) {
+        ComPtr<IMFTransform> m;
+        HRESULT hr = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m));
+        if (FAILED(hr)) { failReason = "CoCreateInstance failed"; return false; }
+        ComPtr<IMFAttributes> attrs;
+        m->GetAttributes(&attrs);
+        if (attrs && unlockAsync) {
+            hr = attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+            if (FAILED(hr)) { failReason = "MF_TRANSFORM_ASYNC_UNLOCK failed"; return false; }
+        }
+        UINT32 asyncVal = 0;
+        if (attrs) attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncVal);
+
+        mft = m;
+        async = asyncVal != 0;
+        err.clear();
+        if (!setOutputType()) { failReason = err; mft.Reset(); return false; }
+        if (!setInputType()) { failReason = err; mft.Reset(); return false; }
+        ComPtr<ICodecAPI> ca;
+        if (SUCCEEDED(m.As(&ca))) codecApi = ca;
+        configureCodecApi();
+        if (async) {
+            ComPtr<IMFMediaEventGenerator> eg;
+            hr = m.As(&eg);
+            if (FAILED(hr)) { failReason = "IMFMediaEventGenerator unavailable"; mft.Reset(); return false; }
+            evGen = eg;
+        } else {
+            evGen.Reset();
+        }
+        MFT_OUTPUT_STREAM_INFO osi{};
+        hr = mft->GetOutputStreamInfo(0, &osi);
+        if (FAILED(hr)) { failReason = "GetOutputStreamInfo failed"; mft.Reset(); return false; }
+        provides = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+        outSize = osi.cbSize;
+        if (!provides) {
+            ComPtr<IMFMediaBuffer> ob;
+            DWORD sz = outSize ? outSize : (DWORD)((size_t)w * h * 3);
+            if (FAILED(MFCreateMemoryBuffer(sz, ob.ReleaseAndGetAddressOf()))) { failReason = "out buffer alloc failed"; mft.Reset(); return false; }
+            if (FAILED(MFCreateSample(outReuse.ReleaseAndGetAddressOf()))) { failReason = "out sample alloc failed"; mft.Reset(); return false; }
+            outReuse->AddBuffer(ob.Get());
+        } else {
+            outReuse.Reset();
+        }
+        size_t nv12Size = (size_t)w * h * 3 / 2;
+        for (int i = 0; i < 4; i++) {
+            inBuffers[i].Reset();
+            inSamples[i].Reset();
+            if (FAILED(MFCreateMemoryBuffer((DWORD)nv12Size, inBuffers[i].ReleaseAndGetAddressOf()))) { failReason = "input buffer alloc failed"; mft.Reset(); return false; }
+            if (FAILED(MFCreateSample(inSamples[i].ReleaseAndGetAddressOf()))) { failReason = "input sample alloc failed"; mft.Reset(); return false; }
+            inSamples[i]->AddBuffer(inBuffers[i].Get());
+        }
+        inRing = 0;
+        submittedTimes.clear();
+        outQueue.clear();
+        spsCache.clear(); ppsCache.clear(); configCache.clear();
+        needInput = !async;
+        forceKeySet = false;
+        mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        started = true;
+        hardware = isHardware;
+        label = isHardware ? "INTEL QSV H264" : "SOFTWARE H264";
+        (void)tag;
+        return true;
+    }
+
+    bool init(int width, int height, int framesPerSec, int mbps, std::string& outErr) {
+        w = width; h = height; fps = framesPerSec; bitrate = (uint32_t)mbps * 1000000u;
+        err.clear();
+        std::string fail1, fail2;
+        if (!g_liteForceSoftware.load()) {
+            if (tryInit(kIntelQsvH264Clsid, true, true, "IntelQSVH264", fail1)) {
+                llog("lite encoder: using Intel QSV H264 hardware MFT");
+                return true;
+            }
+        } else {
+            fail1 = "forced software (LIMITLESS_LITE_SOFTWARE=1)";
+        }
+        llog("lite encoder: Intel QSV H264 unavailable (" + fail1 + "); trying Microsoft H264 encoder MFT");
+        if (tryInit(kMsH264Clsid, false, false, "MSH264", fail2)) {
+            llog("lite encoder: SOFTWARE H264 FALLBACK ACTIVE (Microsoft H264 Encoder MFT) - surfaced in UI/telemetry");
+            return true;
+        }
+        outErr = "Intel QSV: " + fail1 + "; software: " + fail2;
+        err = outErr;
+        return false;
+    }
+
+    bool renegotiateOutput() {
+        ComPtr<IMFMediaType> newOut;
+        HRESULT hr = mft->GetOutputAvailableType(0, 0, newOut.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) { err = "GetOutputAvailableType failed"; return false; }
+        hr = mft->SetOutputType(0, newOut.Get(), 0);
+        if (FAILED(hr)) { err = "SetOutputType stream change failed"; return false; }
+        MFT_OUTPUT_STREAM_INFO osi{};
+        if (SUCCEEDED(mft->GetOutputStreamInfo(0, &osi))) {
+            provides = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+            outSize = osi.cbSize;
+        }
+        outReuse.Reset();
+        return true;
+    }
+
+    void recordSample(IMFSample* smp) {
+        if (!smp) return;
+        DWORD len = 0;
+        if (FAILED(smp->GetTotalLength(&len)) || len == 0) return;
+        ComPtr<IMFMediaBuffer> mb;
+        if (FAILED(smp->ConvertToContiguousBuffer(mb.ReleaseAndGetAddressOf()))) {
+            if (FAILED(smp->GetBufferByIndex(0, mb.ReleaseAndGetAddressOf()))) return;
+        }
+        BYTE* ptr = nullptr;
+        DWORD cap = 0;
+        if (FAILED(mb->Lock(&ptr, nullptr, &cap))) return;
+        DWORD n = len < cap ? len : cap;
+        H264Summary hs = parseH264AnnexB(ptr, n);
+        if (!hs.sps.empty()) spsCache = hs.sps;
+        if (!hs.pps.empty()) ppsCache = hs.pps;
+        if (!hs.sps.empty() || !hs.pps.empty()) {
+            configCache = spsCache;
+            configCache.insert(configCache.end(), ppsCache.begin(), ppsCache.end());
+        }
+        LitePacket p;
+        p.data.assign(ptr, ptr + n);
+        p.key = hs.key;
+        LONGLONG st = 0;
+        if (!submittedTimes.empty()) { p.capUs = submittedTimes.front(); submittedTimes.pop_front(); }
+        else if (SUCCEEDED(smp->GetSampleTime(&st)) && st > 0) p.capUs = (uint64_t)st;
+        else p.capUs = nowUs();
+        mb->Unlock();
+        outQueue.push_back(std::move(p));
+    }
+
+    bool processOutput() {
+        int maxTries = async ? 1 : 8;
+        for (int tries = 0; tries < maxTries; tries++) {
+            MFT_OUTPUT_DATA_BUFFER odb{};
+            odb.dwStreamID = 0;
+            DWORD status = 0;
+            if (!provides) {
+                if (!outReuse) {
+                    ComPtr<IMFMediaBuffer> ob;
+                    DWORD sz = outSize ? outSize : (DWORD)((size_t)w * h * 3);
+                    if (FAILED(MFCreateMemoryBuffer(sz, ob.ReleaseAndGetAddressOf()))) { err = "out buffer alloc failed"; return false; }
+                    if (FAILED(MFCreateSample(outReuse.ReleaseAndGetAddressOf()))) { err = "out sample alloc failed"; return false; }
+                    outReuse->AddBuffer(ob.Get());
+                }
+                odb.pSample = outReuse.Get();
+            }
+            HRESULT hr = mft->ProcessOutput(0, 1, &odb, &status);
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (provides && odb.pSample) odb.pSample->Release();
+                if (odb.pEvents) odb.pEvents->Release();
+                if (!renegotiateOutput()) return false;
+                return true;
+            }
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (provides && odb.pSample) odb.pSample->Release();
+                if (odb.pEvents) odb.pEvents->Release();
+                break;
+            }
+            if (FAILED(hr)) {
+                if (provides && odb.pSample) odb.pSample->Release();
+                if (odb.pEvents) odb.pEvents->Release();
+                char b[32]; snprintf(b, sizeof(b), "0x%08lX", (unsigned long)hr);
+                err = std::string("ProcessOutput failed ") + b;
+                return false;
+            }
+            if (odb.pSample) {
+                recordSample(odb.pSample);
+                if (provides) odb.pSample->Release();
+            }
+            if (odb.pEvents) odb.pEvents->Release();
+            if (status & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) continue;
+            if (async) break;
+        }
+        return true;
+    }
+
+    bool pollEvents() {
+        if (!mft || !started) return true;
+        if (async) {
+            if (!evGen) return true;
+            for (int n = 0; n < 24; n++) {
+                ComPtr<IMFMediaEvent> ev;
+                HRESULT hr = evGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.ReleaseAndGetAddressOf());
+                if (hr == MF_E_NO_EVENTS_AVAILABLE) break;
+                if (FAILED(hr)) { char b[32]; snprintf(b, sizeof(b), "0x%08lX", (unsigned long)hr); err = std::string("GetEvent failed ") + b; return false; }
+                MediaEventType et = 0;
+                ev->GetType(&et);
+                if (et == METransformNeedInput) {
+                    needInput = true;
+                } else if (et == METransformHaveOutput) {
+                    if (!processOutput()) return false;
+                } else if (et == METransformDrainComplete) {
+                }
+            }
+        } else {
+            if (!processOutput()) return false;
+        }
+        return true;
+    }
+
+    bool submitFrame(const uint8_t* nv12, uint64_t captureUs, uint64_t frameDurUs, bool forceIdr) {
+        if (!mft || !started || !needInput) return false;
+        int idx = inRing % 4;
+        BYTE* p = nullptr;
+        HRESULT hr = inBuffers[idx]->Lock(&p, nullptr, nullptr);
+        if (FAILED(hr)) { err = "input lock failed"; return false; }
+        memcpy(p, nv12, (size_t)w * h * 3 / 2);
+        inBuffers[idx]->Unlock();
+        inSamples[idx]->SetSampleTime((LONGLONG)captureUs);
+        inSamples[idx]->SetSampleDuration((LONGLONG)frameDurUs);
+        if (forceIdr && codecApi) {
+            VARIANT v; VariantInit(&v);
+            v.vt = VT_UI4; v.ulVal = 1;
+            HRESULT sh = codecApi->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+            if (FAILED(sh) && !forceKeyErrLogged) { forceKeyErrLogged = true; llog("lite encoder: force keyframe request failed 0x" + [&]() { char b[16]; snprintf(b, sizeof(b), "%08lX", (unsigned long)sh); return std::string(b); }()); }
+        }
+        hr = mft->ProcessInput(0, inSamples[idx].Get(), 0);
+        if (hr == MF_E_NOTACCEPTING) {
+            return false; // retry next slot; needInput stays true
+        }
+        if (FAILED(hr)) {
+            char b[32]; snprintf(b, sizeof(b), "0x%08lX", (unsigned long)hr);
+            err = std::string("ProcessInput failed ") + b;
+            return false;
+        }
+        needInput = !async; // sync MFT can accept the next frame; async waits for METransformNeedInput
+        submittedTimes.push_back(captureUs);
+        inRing = (inRing + 1) % 4;
+        return true;
+    }
+
+    void shutdown() {
+        if (mft && started) {
+            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+        started = false;
+        for (int i = 0; i < 4; i++) { inSamples[i].Reset(); inBuffers[i].Reset(); }
+        outReuse.Reset();
+        evGen.Reset();
+        codecApi.Reset();
+        mft.Reset();
+        outQueue.clear();
+        submittedTimes.clear();
+    }
+};
+const GUID LiteH264Encoder::kIntelQsvH264Clsid = {0x4be8d3c0, 0x0515, 0x4a37, {0xad, 0x55, 0xe4, 0xba, 0xe1, 0x9a, 0xf4, 0x71}};
+const GUID LiteH264Encoder::kMsH264Clsid = {0x6ca50344, 0x051a, 0x4ded, {0x97, 0x79, 0xa4, 0x33, 0x05, 0x16, 0x5e, 0x35}};
+
 static const int kBitrateLadder[] = {25, 40, 60, 80, 120};
 static int bitrateStepDown(int mbps) {
     int best = 0;
@@ -7041,6 +7611,343 @@ static void streamWorkerThread() {
     PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
 }
 
+// ============================================================================ USB2 Lite stream worker (1080p60 H.264 only)
+// Fixed 1920x1080@60 (or 1080x1920 portrait), H.264 via Intel QSV / surfaced software fallback,
+// 10 Mbps CBR, CPU NV12 conversion + CPU capture staging so it works without the dGPU (and stays
+// light on battery / well inside the USB 2.0 link budget). The normal NVENC HEVC worker above is
+// used whenever Auto Lite is off/armed (AC + dGPU).
+static void streamWorkerThreadLite() {
+    g_app.workerRunning.store(true);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool coInited = SUCCEEDED(coHr);
+    HRESULT mfHr = MFStartup(MF_VERSION);
+    bool mfInited = SUCCEEDED(mfHr);
+    int streamW = g_geo.streamW.load(), streamH = g_geo.streamH.load();
+    if (!((streamW == kLiteWidth && streamH == kLiteHeight) || (streamW == kLiteHeight && streamH == kLiteWidth))) {
+        if (g_tabletPortrait.load()) { streamW = kLiteHeight; streamH = kLiteWidth; }
+        else { streamW = kLiteWidth; streamH = kLiteHeight; }
+    }
+    g_app.effectiveBitrateMbps.store(kLiteBitrateMbps);
+    setStatus("USB2 Lite stream starting (1080p60 H.264)...");
+    Capture cap;
+    cap.allowGpuPath = false; // CPU staging -> NV12 -> Media Foundation H.264 MFT
+    cap.streamW = streamW;
+    cap.streamH = streamH;
+    if (!cap.init()) {
+        setStatus("USB2 Lite capture init failed", "Check GPU driver / display state");
+        g_liteEncoderKind.store(0);
+        g_app.streaming.store(false);
+        resetStreamStats();
+        releaseInjectedTouch();
+        g_app.workerRunning.store(false);
+        if (mfInited) MFShutdown();
+        if (coInited) CoUninitialize();
+        PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
+        return;
+    }
+    g_geo.streamW.store(streamW);
+    g_geo.streamH.store(streamH);
+    g_geo.capW.store(cap.w);
+    g_geo.capH.store(cap.h);
+    {
+        int activeH = (int)((float)streamW * cap.h / cap.w + 0.5f);
+        if (activeH > streamH) activeH = streamH;
+        int barTop = (streamH - activeH) / 2;
+        g_geo.activeH.store(activeH);
+        g_geo.barTop.store(barTop);
+        g_geo.capL.store(cap.rect.left);
+        g_geo.capT.store(cap.rect.top);
+        g_geo.capR.store(cap.rect.right);
+        g_geo.capB.store(cap.rect.bottom);
+    }
+    LiteH264Encoder lenc;
+    std::string lerr;
+    if (!lenc.init(streamW, streamH, kLiteFps, kLiteBitrateMbps, lerr)) {
+        g_liteEncoderKind.store(0);
+        llog("lite encoder init FAILED: " + lerr);
+        setStatus("USB2 Lite encoder init failed", lerr);
+        cap.unmap();
+        g_app.streaming.store(false);
+        resetStreamStats();
+        releaseInjectedTouch();
+        g_app.workerRunning.store(false);
+        if (mfInited) MFShutdown();
+        if (coInited) CoUninitialize();
+        PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
+        return;
+    }
+    g_liteEncoderKind.store(lenc.hardware ? 1 : 2);
+    llog(std::string("lite stream: ") + lenc.label + " " + std::to_string(streamW) + "x" + std::to_string(streamH) +
+         " @ " + std::to_string(kLiteFps) + " FPS, " + std::to_string(kLiteBitrateMbps) + " Mbps CBR (USB2 simple mode)");
+    setStatus(std::string("USB2 Lite: ") + lenc.label + " " + std::to_string(streamW) + "x" + std::to_string(streamH) + " @ 60 FPS");
+    std::vector<uint8_t> nv12((size_t)streamW * streamH * 3 / 2);
+    std::vector<uint8_t> rotBgra;
+    std::vector<uint8_t> pkt;
+    pkt.reserve(1 << 20);
+    std::atomic<uint32_t> seq{0};
+    const uint64_t frameDurUs = (uint64_t)(1000000.0 / kLiteFps + 0.5);
+    const uint64_t frameDurNs = 1000000000ULL / (uint64_t)kLiteFps;
+    uint64_t idealSlotNs = nowNs();
+    uint64_t nextDeadlineNs = idealSlotNs;
+    uint64_t phaseErrNs = 0;
+    const uint64_t kMaxSlewNs = 200000;
+    const uint64_t kRebaseErrNs = 8000000;
+    bool firstFrameLogged = false;
+    bool forceIdr = false;
+    bool hasPendingFrame = false;
+    uint64_t pendingCapUs = 0;
+    uint64_t bytes = 0, lastSecond = nowUs();
+    uint32_t capInSec = 0, sendInSec = 0;
+    uint64_t lastGrabOkUs = nowUs();
+    int grabReinitTries = 0;
+    int64_t kCreditCap = 6; // 1080p60 simple mode: 6 frames ~= 100 ms latency window
+    const int64_t kPrimeCap = 4;
+    {
+        wchar_t cb[16];
+        if (GetEnvironmentVariableW(L"LIMITLESS_CREDIT", cb, 16) > 0) {
+            int v = _wtoi(cb);
+            if (v >= 1 && v <= 16) kCreditCap = v;
+        }
+    }
+    g_app.renderedSeq.store(-1);
+    g_app.creditSkips.store(0);
+    auto creditState = [&]() -> std::pair<int64_t, int64_t> {
+        uint32_t nextSeq = seq.load();
+        int64_t r = g_app.renderedSeq.load();
+        int64_t outstanding = (int64_t)nextSeq - 1 - r;
+        if (outstanding < 0) outstanding = 0;
+        int64_t capNow = (r < 0) ? std::min(kCreditCap, kPrimeCap) : kCreditCap;
+        return {outstanding, capNow};
+    };
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    HANDLE hPace = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    auto waitSlice = [&](uint64_t maxNs) {
+        uint64_t rem = nextDeadlineNs > nowNs() ? nextDeadlineNs - nowNs() : 0;
+        if (rem == 0) { SwitchToThread(); return; }
+        uint64_t waitNs = rem < maxNs ? rem : maxNs;
+        if (waitNs > 250000) {
+            if (hPace) {
+                LARGE_INTEGER due;
+                LONGLONG ticks = (LONGLONG)((waitNs + 99) / 100);
+                if (ticks < 1) ticks = 1;
+                due.QuadPart = -ticks;
+                if (SetWaitableTimer(hPace, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(hPace, 20);
+                else Sleep(1);
+            } else {
+                Sleep(1);
+            }
+        } else {
+            YieldProcessor();
+        }
+    };
+
+    while (!g_app.stopWorker.load() && g_app.running.load()) {
+        bool didWork = false;
+        if (g_app.forceIdr.exchange(false)) forceIdr = true;
+
+        // 1. Poll Media Foundation async events (non-blocking; fast loop so NeedInput is not missed
+        //    by waiting for the next 16.67 ms capture slot).
+        uint64_t tEnc0 = nowUs();
+        if (!lenc.pollEvents()) {
+            llog("lite encoder poll error: " + lenc.err);
+            setStatus("USB2 Lite encode error", lenc.err);
+            break;
+        }
+        g_dbgEncUs += nowUs() - tEnc0;
+
+        // 2. Send one queued encoded packet if available within the in-flight credit budget.
+        {
+            auto [outstanding, capNow] = creditState();
+            if (!lenc.outQueue.empty() && outstanding < capNow) {
+                LitePacket lp = std::move(lenc.outQueue.front());
+                lenc.outQueue.pop_front();
+                bool key = lp.key;
+                uint32_t s = seq.load();
+                pkt.clear();
+                auto appendHeader = [&](uint32_t sq, uint64_t capTs, uint64_t subTs, uint64_t sndTs, uint32_t flags, uint32_t payloadSize) {
+                    size_t off = pkt.size();
+                    pkt.resize(off + 52);
+                    uint8_t* h = pkt.data() + off;
+                    memset(h, 0, 52);
+                    putU32(h + 0, 0x564D544Cu);
+                    putU32(h + 4, sq);
+                    putU64(h + 8, capTs);
+                    putU64(h + 16, subTs);
+                    putU64(h + 24, sndTs);
+                    putU32(h + 32, flags);
+                    h[36] = 2; // H.264 (Lite) - Android uses OMX.qcom.video.decoder.avc
+                    putU16(h + 38, (uint16_t)streamW);
+                    putU16(h + 40, (uint16_t)streamH);
+                    putU32(h + 44, (uint32_t)frameDurUs);
+                    putU32(h + 48, payloadSize);
+                };
+                if ((s == 0 || key) && !lenc.configCache.empty()) {
+                    appendHeader(s, lp.capUs, lp.capUs, nowUs(), 2, (uint32_t)lenc.configCache.size());
+                    pkt.insert(pkt.end(), lenc.configCache.begin(), lenc.configCache.end());
+                }
+                appendHeader(s, lp.capUs, lp.capUs, nowUs(), key ? 1u : 0u, (uint32_t)lp.data.size());
+                pkt.insert(pkt.end(), lp.data.begin(), lp.data.end());
+                uint64_t tS0 = nowUs();
+                SOCKET vs = g_videoSock.load();
+                if (vs == INVALID_SOCKET || !sendAll(vs, pkt.data(), pkt.size())) {
+                    if (!g_app.stopWorker.load()) setStatus("video connection lost");
+                    break;
+                }
+                uint64_t tS1 = nowUs();
+                if (!firstFrameLogged) {
+                    firstFrameLogged = true;
+                    llog("first frame sent +" + std::to_string((tS1 - g_launchBeginUs.load()) / 1000) + "ms");
+                }
+                bytes += lp.data.size();
+                sendInSec++;
+                g_dbgSendUs += tS1 - tS0;
+                g_dbgFrames++;
+                seq.fetch_add(1);
+                uint32_t ns = seq.load();
+                int64_t rr = g_app.renderedSeq.load();
+                if (rr >= 0 && rr < (int64_t)ns) g_app.inFlight.store((uint32_t)((int64_t)ns - 1 - rr));
+                else g_app.inFlight.store(0);
+                didWork = true;
+            }
+        }
+
+        // 3. Capture & convert the desktop onto the fixed 60 Hz grid (always latest frame; a frame
+        //    that has not been submitted to the encoder yet is simply replaced by the newer capture).
+        uint64_t nowNsNow = nowNs();
+        if (nowNsNow >= nextDeadlineNs) {
+            int64_t rawErr = (int64_t)nowNsNow - (int64_t)idealSlotNs;
+            if (rawErr > kRebaseErrNs) {
+                idealSlotNs = nowNsNow;
+                phaseErrNs = 0;
+            } else if (rawErr > 0) {
+                phaseErrNs = (uint64_t)rawErr;
+            } else {
+                phaseErrNs = 0;
+            }
+            auto advanceSchedule = [&]() {
+                idealSlotNs += frameDurNs;
+                uint64_t catchup = phaseErrNs < kMaxSlewNs ? phaseErrNs : kMaxSlewNs;
+                nextDeadlineNs = idealSlotNs + (phaseErrNs - catchup);
+            };
+            uint64_t tG0 = nowUs();
+            bool fresh = false;
+            bool grabbed = cap.grab(fresh);
+            uint64_t tG1 = nowUs();
+            if (!grabbed) {
+                if (nowUs() - lastGrabOkUs > 3000000ULL) {
+                    if (grabReinitTries < 2) {
+                        grabReinitTries++;
+                        llog("lite capture stalled; re-init attempt " + std::to_string(grabReinitTries));
+                        if (cap.init()) lastGrabOkUs = nowUs();
+                        else if (grabReinitTries >= 2) { setStatus("Capture lost", "Display capture unavailable"); advanceSchedule(); break; }
+                    }
+                }
+            } else {
+                lastGrabOkUs = nowUs();
+                grabReinitTries = 0;
+                if (fresh) capInSec++;
+                uint64_t tC0 = nowUs();
+                int activeH = g_geo.activeH.load(), barTop = g_geo.barTop.load();
+                if (cap.rotDeg == 0) {
+                    convertBgraToNv12(cap.mapped, cap.mappedPitch, cap.w, cap.h, nv12.data(), streamW, streamH, activeH, barTop);
+                } else {
+                    int dw = (cap.rotDeg == 90 || cap.rotDeg == 270) ? cap.srcH : cap.srcW;
+                    int dh = (cap.rotDeg == 90 || cap.rotDeg == 270) ? cap.srcW : cap.srcH;
+                    rotBgra.resize((size_t)dw * dh * 4);
+                    rotateBgraCpu(cap.mapped, cap.mappedPitch, cap.srcW, cap.srcH, rotBgra.data(), cap.rotDeg);
+                    convertBgraToNv12(rotBgra.data(), dw * 4, dw, dh, nv12.data(), streamW, streamH, activeH, barTop);
+                }
+                cap.unmap();
+                uint64_t tC1 = nowUs();
+                pendingCapUs = tG0;
+                hasPendingFrame = true;
+                g_dbgGrabUs += (tG1 - tG0);
+                g_dbgConvUs += (tC1 - tC0);
+                didWork = true;
+            }
+            advanceSchedule();
+        }
+
+        // 4. Submit the latest frame whenever the MFT requested input (and credit allows).
+        {
+            auto [outstanding, capNow] = creditState();
+            if (hasPendingFrame && lenc.needInput && outstanding < capNow) {
+                uint64_t tSub0 = nowUs();
+                bool submitted = lenc.submitFrame(nv12.data(), pendingCapUs, frameDurUs, forceIdr);
+                g_dbgEncUs += nowUs() - tSub0;
+                if (!lenc.err.empty() && !submitted && lenc.needInput) {
+                    llog("lite encoder submit error: " + lenc.err);
+                    setStatus("USB2 Lite encode error", lenc.err);
+                    break;
+                }
+                if (submitted) {
+                    hasPendingFrame = false;
+                    forceIdr = false;
+                    didWork = true;
+                }
+            } else if (outstanding >= capNow && !lenc.outQueue.empty()) {
+                g_app.creditSkips.fetch_add(1);
+            }
+        }
+
+        // 5. Once-per-second stats (same log format as the normal worker).
+        uint64_t now = nowUs();
+        if (now - lastSecond >= 1000000) {
+            double dt = (double)(now - lastSecond) / 1000000.0;
+            uint32_t capFpsX100 = (uint32_t)(capInSec / dt * 100);
+            uint32_t sendFpsX100 = (uint32_t)(sendInSec / dt * 100);
+            g_app.captureFpsX100.store(capFpsX100);
+            g_app.encodeFpsX100.store(sendFpsX100);
+            g_app.sendFpsX100.store(sendFpsX100);
+            g_app.mbpsX100.store((uint32_t)(bytes * 8.0 / 1e6 / dt * 100));
+            bytes = 0; capInSec = 0; sendInSec = 0; lastSecond = now;
+            if (g_dbgFrames > 0) {
+                FILE* lf = nullptr;
+                char lp[MAX_PATH];
+                GetTempPathA(MAX_PATH, lp);
+                strcat(lp, "limitless_host_stats.log");
+                lf = fopen(lp, "a");
+                if (lf) {
+                    fprintf(lf, "t=%.1f frames=%d capFps=%.1f q=%d grab=%.2fms conv=%.2fms enc=%.2fms send=%.2fms sentFps=%.1f mbps=%.1f tgt=%d devFps=%.1f e2e=%.1fms drops=%u inflight=%u skip=%d\n",
+                            now / 1e6, g_dbgFrames, g_app.captureFpsX100.load() / 100.0, cap.ringCount,
+                            g_dbgGrabUs / 1000.0 / g_dbgFrames, g_dbgConvUs / 1000.0 / g_dbgFrames,
+                            g_dbgEncUs / 1000.0 / g_dbgFrames, g_dbgSendUs / 1000.0 / g_dbgFrames,
+                            g_app.sendFpsX100.load() / 100.0, g_app.mbpsX100.load() / 100.0, kLiteBitrateMbps,
+                            g_app.devFpsX100.load() / 100.0, g_app.devE2eAvgUs.load() / 1000.0, g_app.devDropped.load(),
+                            g_app.inFlight.load(), 0);
+                    fclose(lf);
+                }
+                g_dbgGrabUs = g_dbgConvUs = g_dbgEncUs = g_dbgSendUs = 0; g_dbgFrames = 0;
+            }
+        }
+
+        // 6. Wait briefly (<=1 ms) so async MFT events are picked up promptly without spinning.
+        auto [outstanding2, capNow2] = creditState();
+        bool immediate = !lenc.outQueue.empty() && outstanding2 < capNow2;
+        if (!immediate && !didWork) waitSlice(1000000ULL);
+    }
+    cap.unmap();
+    if (hPace) CloseHandle(hPace);
+    lenc.shutdown();
+    if (mfInited) MFShutdown();
+    if (coInited) CoUninitialize();
+    llog("lite stream worker exit stopWorker=" + std::to_string((int)g_app.stopWorker.load()) + " running=" + std::to_string((int)g_app.running.load()));
+    if (!g_app.stopWorker.load()) g_wantStreaming.store(false);
+    {
+        SOCKET vs = g_videoSock.exchange(INVALID_SOCKET);
+        if (vs != INVALID_SOCKET) { shutdown(vs, SD_BOTH); closesocket(vs); }
+    }
+    g_app.streaming.store(false);
+    resetStreamStats();
+    g_app.workerRunning.store(false);
+    releaseInjectedTouch();
+    PostMessageW(g_hwnd, WM_APP + 12, 0, 0);
+}
+
 // ============================================================================ telemetry
 typedef int(__cdecl* nvmlInit_t)();
 typedef int(__cdecl* nvmlGetHandle_t)(unsigned int, void**);
@@ -7356,9 +8263,26 @@ static void telemetryThread() {
         json += ",\"dropped\":" + std::to_string(sDrop);
         snprintf(numBuf, sizeof(numBuf), "%.2f", sLat); json += ",\"latencyMs\":" + std::string(numBuf);
         json += ",\"inFlight\":" + std::to_string(sInFlight);
-        json += ",\"encoder\":\"" + std::string(live ? "NVENC HEVC" : "idle") + "\"}";
+        std::string encLabel = "idle";
+        if (live) {
+            if (g_liteActive.load()) {
+                int lk = g_liteEncoderKind.load();
+                encLabel = lk == 1 ? "INTEL QSV H264 (LITE 1080p60)" : (lk == 2 ? "SOFTWARE H264 FALLBACK (LITE 1080p60)" : "H264 LITE 1080p60");
+            } else {
+                encLabel = "NVENC HEVC";
+            }
+        }
+        json += ",\"encoder\":\"" + jsonEscape(encLabel) + "\"";
+        json += ",\"width\":" + std::to_string(g_geo.streamW.load()) + ",\"height\":" + std::to_string(g_geo.streamH.load()) + "}";
+        bool liteNow = g_liteActive.load() != 0;
+        int liteMask = g_liteReason.load() & 3;
+        if (g_liteTestMask) liteMask = g_liteTestMask & 3;
         json += ",\"power\":{\"syncMode\":\"" + std::string(g_app.syncMode.load() == 0 ? "auto" : (g_app.syncMode.load() == 1 ? "performance" : "saver")) +
-                "\",\"ac\":" + (g_app.acOnline.load() ? "true" : "false") + ",\"targetFps\":" + std::to_string(g_app.targetFps.load()) + "}";
+                "\",\"ac\":" + (g_app.acOnline.load() ? "true" : "false") + ",\"targetFps\":" + std::to_string(g_app.targetFps.load()) +
+                ",\"dgpu\":" + (g_dgpuActive.load() ? "true" : "false") +
+                ",\"autoLite\":" + (g_autoLiteEnabled.load() ? "true" : "false") +
+                ",\"liteActive\":" + (liteNow ? "true" : "false") +
+                ",\"liteReason\":\"" + jsonEscape(liteNow ? liteReasonText(liteMask) : std::string("")) + "\"}";
         json += ",\"activeApp\":\"" + jsonEscape(app) + "\"";
         json += ",\"audio\":" + audioJson;
         json += ",\"immersive\":" + std::string(g_immersive.load() ? "true" : "false");
@@ -7469,6 +8393,7 @@ static bool startVideoStream() {
     g_app.stopWorker.store(false);
     g_app.streaming.store(true);
     g_app.renderedSeq.store(-1);
+    g_liteEncoderKind.store(0);
     resetStreamStats();
     g_lastCursorX.store(-1);
     g_lastCursorY.store(-1);
@@ -7478,7 +8403,7 @@ static bool startVideoStream() {
         uint64_t now = nowUs();
         if (!g_launchTiming.exchange(false)) g_launchBeginUs.store(now); // resume/restart: time from stream start
     }
-    g_streamThread = std::thread(streamWorkerThread);
+    g_streamThread = std::thread(g_liteActive.load() ? streamWorkerThreadLite : streamWorkerThread);
     return true;
 }
 
@@ -7516,10 +8441,18 @@ static void refreshSecondaryTaskbarOnTablet() {
 // Applies the selected stream resolution (1920x1200 balanced or 2560x1600 tablet max), tablet
 // orientation and target refresh to the VDD, then reconnects the video stream if it was running.
 static void applyDisplayTransition(bool wantPortrait, const std::string& why) {
-    int rw = 1920, rh = 1200;
-    resolutionDims(g_app.resolutionMode.load(), rw, rh);
-    int hz = g_app.targetFps.load();
-    if (hz != 60 && hz != 120) hz = 120;
+    if (g_inDisplayTransition) return;
+    g_inDisplayTransition = true;
+    struct TransitionGuard {
+        ~TransitionGuard() { g_inDisplayTransition = false; }
+    } transitionGuard;
+    bool lite = g_liteActive.load() != 0;
+    int rw = kLiteWidth, rh = kLiteHeight, hz = kLiteFps;
+    if (!lite) {
+        resolutionDims(g_app.resolutionMode.load(), rw, rh);
+        hz = g_app.targetFps.load();
+        if (hz != 60 && hz != 120) hz = 120;
+    }
     if (vddModeMatches(rw, rh, hz, wantPortrait)) {
         syncGeometryFromVdd();
         if (g_app.connected.load()) sendDisplayInfo();
@@ -7528,7 +8461,8 @@ static void applyDisplayTransition(bool wantPortrait, const std::string& why) {
     }
     bool wasStreaming = g_app.streaming.load() || g_streamThread.joinable();
     llog("display mode (" + why + "): target " + std::to_string(rw) + "x" + std::to_string(rh) + " base, " +
-         (wantPortrait ? "portrait" : "landscape") + " @" + std::to_string(hz) + "Hz, wasStreaming=" + std::to_string(wasStreaming ? 1 : 0));
+         (wantPortrait ? "portrait" : "landscape") + " @" + std::to_string(hz) + "Hz" +
+         (lite ? " [USB2 LITE]" : "") + ", wasStreaming=" + std::to_string(wasStreaming ? 1 : 0));
     if (g_app.streaming.load() || g_streamThread.joinable() || g_videoSock.load() != INVALID_SOCKET) {
         stopStreaming(true);
     }
@@ -7713,6 +8647,7 @@ static constexpr int kBtnSettings = 120;
 static constexpr int kBtnSettingsBack = 121;
 static constexpr int kBtnSettingsReset = 122;
 static constexpr int kBtnSettingsApply = 123;
+static constexpr int kBtnAutoLite = 124;
 static constexpr int kBtnKeybindFirst = 130;
 static bool g_showSettings = false;
 static int g_captureKb = -1;
@@ -7720,9 +8655,16 @@ static std::string g_kbDraft[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+Alt+T", "Ctrl+[", 
 static std::string g_settingsMsg;
 static bool g_settingsMsgOk = true;
 
+static D2D1_RECT_F uiAutoLiteRowRect(float w) {
+    return D2D1::RectF(40.0f, 182.0f, w - 40.0f, 256.0f);
+}
+static D2D1_RECT_F uiAutoLitePillRect(float w) {
+    D2D1_RECT_F r = uiAutoLiteRowRect(w);
+    return D2D1::RectF(r.right - 24.0f - 196.0f, r.top + 17.0f, r.right - 24.0f, r.top + 57.0f);
+}
 static D2D1_RECT_F uiKeybindRowRect(float w, int i) {
-    float top = 194.0f + i * 94.0f;
-    return D2D1::RectF(40.0f, top, w - 40.0f, top + 82.0f);
+    float top = 272.0f + i * 86.0f;
+    return D2D1::RectF(40.0f, top, w - 40.0f, top + 78.0f);
 }
 
 static void openSettingsScreen(HWND hwnd) {
@@ -7799,6 +8741,8 @@ static void uiBuildButtons(float w) {
     g_buttons.clear();
     bool conn = g_app.connected.load();
     if (g_showSettings) {
+        bool liteOn = g_autoLiteEnabled.load() != 0;
+        g_buttons.push_back({kBtnAutoLite, uiAutoLitePillRect(w), liteOn ? L"ENABLED" : L"DISABLED", liteOn ? 2 : 0, true});
         for (int i = 0; i < KB_COUNT; i++) {
             g_buttons.push_back({kBtnKeybindFirst + i, uiKeybindRowRect(w, i), L"", 0, true});
         }
@@ -8016,12 +8960,37 @@ static void uiRender() {
     g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w - m - linkW - 18, 53.0f), 4.5f, 4.5f), streaming ? bPink.Get() : (conn ? bOn.Get() : bOnFaint.Get()));
     hline(m, w - m, 86, bOnLine.Get());
 
-    // ---------------------------------------------------------------- settings / keybinds screen
+    // ---------------------------------------------------------------- settings / auto lite + keybinds screen
     if (g_showSettings) {
         drawText(L"SETTINGS", D2D1::RectF(m, 96, 320, 112), g_fmtMono.Get(), bOnDim.Get());
-        drawText(L"KEYBINDS", D2D1::RectF(m, 112, w - 300, 150), g_fmtTitle.Get(), bOn.Get());
-        drawText(L"CLICK A SHORTCUT TO RECORD A NEW COMBINATION  /  ESC CANCELS  /  F-KEYS CAN BE USED ALONE",
+        drawText(L"AUTO LITE & KEYBINDS", D2D1::RectF(m, 112, w - 300, 150), g_fmtTitle.Get(), bOn.Get());
+        drawText(L"AUTO LITE + GLOBAL KEYBINDS  /  CLICK A SHORTCUT TO RECORD  /  ESC CANCELS  /  F-KEYS CAN BE USED ALONE",
                  D2D1::RectF(m, 152, w - m, 170), g_fmtMono.Get(), bOnDim.Get());
+        {
+            D2D1_RECT_F lr = uiAutoLiteRowRect(w);
+            bool liteOn = g_autoLiteEnabled.load() != 0;
+            bool liteLive = g_liteActive.load() != 0;
+            bool hotLite = g_hotButton == kBtnAutoLite;
+            panel(lr, 20);
+            if (liteLive) {
+                ComPtr<ID2D1SolidColorBrush> tint = solid(0xEE0039, 0.10f);
+                fillRR(lr, 20, tint.Get());
+                strokeRR(lr, 20, bAccent.Get(), 1.4f);
+            } else if (hotLite) {
+                strokeRR(lr, 20, bPink.Get(), 1.4f);
+            }
+            drawText(L"USB2 AUTO LITE MODE", D2D1::RectF(lr.left + 28, lr.top + 10, lr.right - 330, lr.top + 38), g_fmtVal.Get(), bText.Get());
+            std::wstring desc;
+            if (!liteOn) {
+                desc = L"OFF - ALWAYS USE SELECTED RESOLUTION / FPS";
+            } else if (liteLive) {
+                desc = L"ON - LITE ACTIVE (" + widenStr(liteReasonText(g_liteReason.load())) + L") -> 1920x1080 @ 60 FPS ONLY";
+            } else {
+                desc = L"ON - ARMED (AC + dGPU): BATTERY OR NO dGPU -> 1920x1080 @ 60 FPS ONLY";
+            }
+            drawText(desc, D2D1::RectF(lr.left + 28, lr.top + 40, lr.right - 300, lr.top + 68), g_fmtMono.Get(),
+                     liteLive ? bPink.Get() : (liteOn ? bDim.Get() : bFaint.Get()));
+        }
         for (int i = 0; i < KB_COUNT; i++) {
             D2D1_RECT_F row = uiKeybindRowRect(w, i);
             bool cap = (g_captureKb == i);
@@ -8034,16 +9003,16 @@ static void uiRender() {
             } else if (hot) {
                 strokeRR(row, 20, bPink.Get(), 1.4f);
             }
-            drawText(widenStr(kKeybindDefs[i].title), D2D1::RectF(row.left + 28, row.top + 10, row.right - 306, row.top + 40), g_fmtVal.Get(), cap ? bOn.Get() : bText.Get());
-            drawText(widenStr(kKeybindDefs[i].desc), D2D1::RectF(row.left + 28, row.top + 42, row.right - 306, row.top + 68), g_fmtMono.Get(), bOnDim.Get());
-            D2D1_RECT_F pill = D2D1::RectF(row.right - 282, row.top + 19, row.right - 24, row.top + 63);
+            drawText(widenStr(kKeybindDefs[i].title), D2D1::RectF(row.left + 28, row.top + 9, row.right - 306, row.top + 37), g_fmtVal.Get(), cap ? bOn.Get() : bText.Get());
+            drawText(widenStr(kKeybindDefs[i].desc), D2D1::RectF(row.left + 28, row.top + 40, row.right - 306, row.top + 64), g_fmtMono.Get(), bOnDim.Get());
+            D2D1_RECT_F pill = D2D1::RectF(row.right - 282, row.top + 18, row.right - 24, row.top + 60);
             std::wstring label = cap ? L"PRESS KEYS..." : widenStr(g_kbDraft[i]);
             if (cap) {
-                activePill(pill, 22);
+                activePill(pill, 21);
                 drawText(label, pill, g_fmtOpt.Get(), bOn.Get());
             } else {
                 ComPtr<ID2D1SolidColorBrush> pbr = hot ? solid(0xFDEBF0) : solid(0xFFFFFF);
-                fillRR(pill, 22, pbr.Get());
+                fillRR(pill, 21, pbr.Get());
                 drawText(label, pill, g_fmtOpt.Get(), bBlack.Get());
             }
         }
@@ -8056,9 +9025,23 @@ static void uiRender() {
             msg = widenStr(g_settingsMsg);
         }
         if (!msg.empty()) {
-            drawText(msg, D2D1::RectF(m, 676, w - m, 704), g_fmtMonoMed.Get(), g_captureKb >= 0 ? bPink.Get() : (msgOk ? bText.Get() : bError.Get()));
+            drawText(msg, D2D1::RectF(m, 706, w - m, 732), g_fmtMonoMed.Get(), g_captureKb >= 0 ? bPink.Get() : (msgOk ? bText.Get() : bError.Get()));
         }
         for (auto& b : g_buttons) {
+            if (b.id == kBtnAutoLite) {
+                bool hot = g_hotButton == b.id;
+                bool on = g_autoLiteEnabled.load() != 0;
+                if (on) {
+                    activePill(b.rect, 20);
+                    drawText(b.label, b.rect, g_fmtOpt.Get(), bOn.Get());
+                } else {
+                    if (hot) fillRR(b.rect, 20, bCoreHover.Get());
+                    else fillRR(b.rect, 20, bCore.Get());
+                    strokeRR(b.rect, 20, hot ? bPink.Get() : bLine.Get(), hot ? 1.4f : 1.0f);
+                    drawText(b.label, b.rect, g_fmtOpt.Get(), hot ? bText.Get() : bDim.Get());
+                }
+                continue;
+            }
             if (b.id != kBtnSettingsBack && b.id != kBtnSettingsReset && b.id != kBtnSettingsApply) continue;
             bool hot = g_hotButton == b.id;
             if (b.id == kBtnSettingsApply) {
@@ -8073,7 +9056,7 @@ static void uiRender() {
                 drawText(b.label, b.rect, g_fmtOpt.Get(), hot ? bText.Get() : bDim.Get());
             }
         }
-        drawText(L"SHORTCUTS ARE SAVED TO HKCU\\Software\\Limitless AND APPLIED IMMEDIATELY.  [ + ] CHORD IS DEFAULT FOR LOCK UNDER CURSOR.",
+        drawText(L"AUTO LITE SETTING + SHORTCUTS ARE SAVED TO HKCU\\Software\\Limitless AND APPLIED IMMEDIATELY.",
                  D2D1::RectF(m, 916, w - m, 940), g_fmtHint.Get(), bFaint.Get());
         HRESULT hrS = g_rt->EndDraw();
         if (hrS == D2DERR_RECREATE_TARGET) g_rt.Reset();
@@ -8301,8 +9284,14 @@ static void uiRender() {
         int rm = clampResolutionMode(g_app.resolutionMode.load());
         int rwx = 1920, rhy = 1200;
         resolutionDims(rm, rwx, rhy);
-        std::wstring rdesc = rm == 1 ? L"TABLET MAX 2560x1600 (NATIVE 16:10)" : L"BALANCED 1920x1200 (16:10)";
-        drawText(rdesc, D2D1::RectF(m + 28 + rw + 18, 584, w - 40 - 26 - 330, 624), g_fmtMono.Get(), rm == 1 ? bAccent.Get() : bFaint.Get());
+        bool liteNow = g_liteActive.load() != 0;
+        std::wstring rdesc;
+        if (liteNow) {
+            rdesc = L"LITE ACTIVE: 1920x1080 @ 60 FPS ONLY (" + widenStr(liteReasonText(g_liteReason.load())) + L")";
+        } else {
+            rdesc = rm == 1 ? L"TABLET MAX 2560x1600 (NATIVE 16:10)" : L"BALANCED 1920x1200 (16:10)";
+        }
+        drawText(rdesc, D2D1::RectF(m + 28 + rw + 18, 584, w - 40 - 26 - 330, 624), g_fmtMono.Get(), liteNow ? bPink.Get() : (rm == 1 ? bAccent.Get() : bFaint.Get()));
         for (auto& b : g_buttons) {
             if (b.id < 100 || b.id > 101) continue;
             bool active = b.style == 2;
@@ -8322,11 +9311,12 @@ static void uiRender() {
     panel(br, 20);
     drawText(L"BITRATE PRESET", D2D1::RectF(m + 28, 652, m + 200, 696), g_fmtMonoMed.Get(), bDim.Get());
     float bpW = measureW(L"BITRATE PRESET", g_fmtMonoMed.Get());
-    drawText(L"CBR / HEVC ULL", D2D1::RectF(m + 28 + bpW + 18, 652, m + 380, 696), g_fmtMono.Get(), bFaint.Get());
+    bool liteUi = g_liteActive.load() != 0;
+    drawText(liteUi ? L"CBR / H.264 LITE 10 Mbps" : L"CBR / HEVC ULL", D2D1::RectF(m + 28 + bpW + 18, 652, m + 380, 696), g_fmtMono.Get(), liteUi ? bPink.Get() : bFaint.Get());
     {
         int effBr = g_app.effectiveBitrateMbps.load();
         int preBr = g_app.bitrateMbps.load();
-        if (streaming && effBr != preBr) {
+        if (!liteUi && streaming && effBr != preBr) {
             wchar_t ab[32];
             swprintf(ab, 32, L"AUTO %d", effBr);
             drawText(ab, D2D1::RectF(m + 28 + bpW + 120, 652, w - 40 - 26 - 456 - 70, 696), g_fmtMonoRight.Get(), bAccent.Get());
@@ -8357,12 +9347,16 @@ static void uiRender() {
         int sm = g_app.syncMode.load();
         const wchar_t* psDesc = sm == 0 ? L"AC 120 / BATTERY 60" : (sm == 1 ? L"ALWAYS 120 FPS" : L"ALWAYS 60 FPS");
         drawText(psDesc, D2D1::RectF(m + 28 + psW + 18, 720, m + 360, 764), g_fmtMono.Get(), bFaint.Get());
-        wchar_t live[48];
+        wchar_t live[64];
         int tf = g_app.targetFps.load();
         bool ac = g_app.acOnline.load();
-        swprintf(live, 48, L"%s  LIVE %d FPS", ac ? L"AC" : L"BATTERY", tf);
+        if (g_liteActive.load()) {
+            swprintf(live, 64, L"LITE %s  %d FPS", widenStr(liteReasonText(g_liteReason.load())).c_str(), tf);
+        } else {
+            swprintf(live, 64, L"%s  LIVE %d FPS", ac ? L"AC" : L"BATTERY", tf);
+        }
         const float optX0P = w - 40 - 26 - 360;
-        drawText(live, D2D1::RectF(m + 250, 720, optX0P - 16, 764), g_fmtMonoRight.Get(), tf == 60 ? bAccent.Get() : bText.Get());
+        drawText(live, D2D1::RectF(m + 250, 720, optX0P - 16, 764), g_fmtMonoRight.Get(), (g_liteActive.load() || tf == 60) ? bAccent.Get() : bText.Get());
     }
     for (auto& b : g_buttons) {
         if (b.id < 60 || b.id > 62) continue;
@@ -8787,6 +9781,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DISPLAYCHANGE:
             displayLockHandleDisplayChange();
+            if (!g_inDisplayTransition) {
+                bool oldGpu = g_dgpuActive.load();
+                detectVddDisplay();
+                probeCaptureGpuState("display change");
+                if (oldGpu != g_dgpuActive.load()) applyPowerSync("display change", false);
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_LBUTTONDOWN: {
@@ -8817,6 +9817,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             g_settingsMsg = err;
                             g_settingsMsgOk = false;
                         }
+                    } else if (id == kBtnAutoLite) {
+                        bool next = !(g_autoLiteEnabled.load() != 0);
+                        g_autoLiteEnabled.store(next ? 1 : 0);
+                        saveAutoLiteMode(next ? 1 : 0);
+                        g_captureKb = -1;
+                        applyPowerSync("auto lite setting", false);
+                        g_settingsMsg = next ? "AUTO LITE MODE ENABLED - SAVED AND APPLIED" : "AUTO LITE MODE DISABLED - SAVED AND APPLIED";
+                        g_settingsMsgOk = true;
                     } else if (id >= kBtnKeybindFirst && id < kBtnKeybindFirst + KB_COUNT) {
                         g_captureKb = id - kBtnKeybindFirst;
                         g_settingsMsg.clear();
@@ -8910,6 +9918,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_app.suspendWasActive.exchange(false)) {
                 llog("system resume: reconnecting previous active session");
                 detectVddDisplay();
+                probeCaptureGpuState("resume");
                 applyPowerSync("resume", true);
                 if (!g_app.connected.load() && !g_app.launchBusy.load()) {
                     g_autoLaunchDesired.store(true);
@@ -8934,6 +9943,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     bool ac = queryAcOnline();
                     bool changed = (ac != g_app.acOnline.load());
                     g_app.acOnline.store(ac);
+                    probeCaptureGpuState("power event");
                     applyPowerSync(changed ? (ac ? "AC online" : "AC lost") : "power event", false);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
@@ -9014,6 +10024,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         beginLaunchAsync();
                     }
                 }
+                // GPU state probe every ~3 s (4 x 500 ms ticks): detects the dGPU being disabled/enabled
+                // or the VDD output moving off the discrete adapter so Auto Lite can switch immediately.
+                static int gpuPollTick = 0;
+                if ((++gpuPollTick % 6) == 0) {
+                    bool oldGpu2 = g_dgpuActive.load();
+                    probeCaptureGpuState("poll");
+                    if (oldGpu2 != g_dgpuActive.load()) applyPowerSync("gpu state changed", false);
+                }
                 if (!IsIconic(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
             }
             (void)once;
@@ -9058,6 +10076,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_app.syncMode.store(loadSyncMode());
     g_app.resolutionMode.store(loadResolutionMode());
     g_app.acOnline.store(queryAcOnline());
+    g_autoLiteEnabled.store(loadAutoLiteMode());
+    g_liteTestMask = 0;
+    {
+        wchar_t lb[32] = {};
+        if (GetEnvironmentVariableW(L"LIMITLESS_FORCE_LITE", lb, 31) > 0) {
+            if (wcscmp(lb, L"1") == 0 || wcscmp(lb, L"battery") == 0) g_liteTestMask = 1;
+            else if (wcscmp(lb, L"2") == 0 || wcscmp(lb, L"dgpu") == 0 || wcscmp(lb, L"no-dgpu") == 0) g_liteTestMask = 2;
+            else if (wcscmp(lb, L"3") == 0 || wcscmp(lb, L"both") == 0) g_liteTestMask = 3;
+        }
+        wchar_t sb[16] = {};
+        if (GetEnvironmentVariableW(L"LIMITLESS_LITE_SOFTWARE", sb, 15) > 0 && sb[0] == L'1') g_liteForceSoftware.store(true);
+    }
     {
         int sm = g_app.syncMode.load();
         bool ac = g_app.acOnline.load();
@@ -9092,6 +10122,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     g_acNotify = RegisterPowerSettingNotification(g_hwnd, &kGuidAcdcPowerSource, DEVICE_NOTIFY_WINDOW_HANDLE);
     detectVddDisplay();
+    probeCaptureGpuState("startup");
+    {
+        int reason = 0;
+        bool wantLite = liteModeWanted(&reason);
+        g_liteReason.store(reason);
+        g_liteActive.store(wantLite ? 1 : 0);
+        if (wantLite) {
+            g_app.targetFps.store(kLiteFps);
+            llog("lite mode: ON (" + liteReasonText(reason) + ")" + (g_liteTestMask ? " [TEST OVERRIDE]" : "") +
+                 " -> 1920x1080@60 only, H.264 10 Mbps over USB2");
+        } else if (g_autoLiteEnabled.load()) {
+            llog("lite mode: ARMED (AC + dGPU) autoLite=ON");
+        } else {
+            llog("lite mode: OFF (autoLite=OFF)");
+        }
+    }
     applyDisplayTransition(g_tabletPortrait.load(), "startup");
     applyPowerSync("startup", true);
     registerStartupKeybinds(g_hwnd);

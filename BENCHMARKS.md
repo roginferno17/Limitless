@@ -516,3 +516,14 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Close to tray**: `WM_CLOSE` -> window hidden, process alive, streaming continued ~118 fps / 0 drops; log `window: closed to system tray`.
 - **Restore**: tray click callback and second-instance launch both restored the hidden window (single process).
 - **Tray menu**: Open Limitless restored hidden window; Settings... opened KEYBINDS screen; Deck -> Control Deck on tablet, Display -> streaming resumed; Start on startup toggled HKCU Run value on (`"D:\coding\projects\Limitless\dist\Limitless.exe"`) then off (removed); Stop Stream -> Launch reconnected ok; Exit removed tray icon and exited cleanly (process count 0).
+
+### Session 48 USB2 Auto Lite verification (2026-12-16)
+- **Build/package**: host `/W4` build clean; full `windows/package.ps1` -> APK 3,395,706 bytes (versionCode 6 / 0.3.4); `dist\Limitless.exe` 15,160,832 bytes (14.46 MB); tablet auto-update 5 -> 6 verified (`versionCode=6 versionName=0.3.4`).
+- **VDD mode install**: installed `vdd_settings.xml` gained 1920x1080@60; VDD device restart re-enumerated DISPLAY10; host detected VDD and switched 2560x1600@120 <-> 1920x1080@60 on demand (`rc=0`).
+- **Normal (AC + dGPU, setting ON)**: `gpu: capture adapter NVIDIA GeForce RTX 4060 Laptop GPU vendor=0x10DE (on dGPU)`, `lite mode: ARMED (AC + dGPU) autoLite=ON`; NVENC HEVC 2560x1600@120, 0 drops (~98-115 fps observed depending on adaptive bitrate/startup transient).
+- **Lite no-dGPU override** (`LIMITLESS_FORCE_LITE=2`): Intel QSV H264 1920x1080@60, 10 Mbps CBR; sentFps 59.0-60.0, tablet presented 59.0-60.4 fps, E2E 25.7-29.5 ms, 9.4-10.6 Mbps, drops 0, skip 0; tablet decoder `OMX.qcom.video.decoder.avc 1920x1080 video/avc lowLatency=true`; tablet screenshot 16:9 letterboxed (bars ~80 px physical top/bottom on 2560x1600) aspect-correct.
+- **Lite battery override** (`LIMITLESS_FORCE_LITE=1`): Intel QSV H264 1920x1080@60; sentFps 59.7-60.0, tablet ~59.4-60.1 fps, E2E ~28 ms, 9.9-10.6 Mbps, drops 0.
+- **Touch viewport mapping**: tablet `(1280,100)` -> host `(2880,15)`, `(1280,200)` -> `(2880,90)`, `(2400,1400)` -> `(3720,990)`, top-bar `(1280,40)` ignored (cursor stayed `100,100`).
+- **Live toggle off/on with condition present**: DISABLED -> VDD 2560x1600@120 + NVENC HEVC (~110-113 fps / 0 drops); ENABLED -> VDD 1920x1080@60 + Intel QSV H264 (~59-60 fps / 0 drops); registry autoLiteMode 0/1 updated.
+- **Software fallback override** (`LIMITLESS_FORCE_LITE=2 LIMITLESS_LITE_SOFTWARE=1`): `SOFTWARE H264 FALLBACK` surfaced in log/status; 60 fps, 0 drops, E2E ~329-333 ms (17-frame software MFT buffering) - documented, never silent.
+- **Final state**: host running normal/armed mode, autoLiteMode=1, resolutionMode=1, tablet 0.3.4/versionCode 6, all test env vars unset.

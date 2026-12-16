@@ -67,7 +67,7 @@ Legend: **[V]** verified by measurement on this hardware · **[R]** reported/doc
 
 ### Encoders (laptop) **[R]**
 - NVIDIA NVENC on RTX 4060 (Ada): HEVC/H.264/AV1; `nvEncodeAPI64.dll` present in `System32`.
-- Intel Iris Xe Quick Sync (oneVPL, `libmfx*` DLLs present).
+- Intel Iris Xe Quick Sync (oneVPL, `libmfx*` DLLs present); Media Foundation "Intel Quick Sync Video H.264 Encoder MFT" (`CLSID {4be8d3c0-0515-4a37-ad55-e4bae19af471}`) verified in Session 48 at 1920x1080@60 H.264 (~10 Mbps CBR, ~26-30 ms E2E) for USB2 Auto Lite without dGPU use.
 
 ### Tablet panel **[V]**
 - `settings system peak_refresh_rate=120`, `secure miui_refresh_rate=120`, `mCurrentFocus` launcher at 120 Hz mode 1.

@@ -116,7 +116,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 ## 6. Display integration (Windows)
 
 - Driver: **VirtualDrivers/Virtual-Display-Driver** (signed, MIT). Config: `C:\VirtualDisplayDriver\vdd_settings.xml`.
-- Modes configured: 1920×1200@120/60 (default 120), 2560×1600@120/60, 1600×1000@120/60.
+- Modes configured: 1920x1200@120/60 (default 120), 2560x1600@120/60, 1600x1000@120/60, 1920x1080@60 (USB2 Auto Lite; installed VDD config updated + device restarted in Session 48, device re-enumerated as DISPLAY10).
 - Monitor identified via `QueryDisplayConfig` device path; layout profile (position relative to primary, scaling 100%)
   stored in `%APPDATA%\Limitless\profiles.json` and applied with `SetDisplayConfig`.
 - Mode switching (Adaptive Power Sync / settings): `ChangeDisplaySettingsEx` on the VDD monitor only
@@ -137,6 +137,25 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   exact 60.0 fps / ~35 ms E2E. 1920x1200 keeps the tuned cap of 12 and 120.0 fps.
 - Adaptive Power Sync: `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST`;
   AC lost → 60 Hz VDD mode + 60 fps encode + tablet DisplayInfo(60) → panel mode 60; AC restored → 120. Events, no polling.
+- **USB2 Auto Lite mode (Session 48)**: host Settings `USB2 AUTO LITE MODE` toggle (`HKCU\Software\Limitless\autoLiteMode`,
+  default ON). When enabled and (`AC lost` OR the capture/VDD display output is not on a discrete GPU) the host switches
+  the extension to a fixed simple profile: VDD `1920x1080@60` (portrait `1080x1920`), stream 60 FPS only, 10 Mbps CBR
+  H.264 via Intel Quick Sync Video H.264 Encoder MFT (Media Foundation async MFT on the iGPU; CPU AVX2 BGRA->NV12 + CPU
+  capture staging), and tablet `DisplayInfo(60)` -> H.264 hardware decoder `OMX.qcom.video.decoder.avc`. Designed for the
+  USB 2.0 HS link (~10 Mbps vs ~263 Mbps tunnel). `probeCaptureGpuState()` enumerates DXGI adapters/outputs (VDD preferred,
+  else primary/secondary) at startup, display/power events and every ~3 s; `g_dgpuActive` is true only when that output's
+  adapter is NVIDIA/AMD (or Intel Arc). `applyPowerSync()` computes effective target FPS/resolution; entering/leaving Lite
+  calls `applyDisplayTransition()` which stops the worker, switches VDD mode, syncs geometry/DisplayInfo and restarts the
+  correct worker (`streamWorkerThread` NVENC HEVC or `streamWorkerThreadLite` H.264). Leaving Lite (AC + dGPU with setting
+  ON) restores the saved `resolutionMode` and Power Sync FPS/NVENC pipeline. Lite encodes H.264 (`VFrame` codec=2) with
+  SPS/PPS CONFIG packets before first/key frames. Hardware label `INTEL QSV H264`; if QSV MFT creation/init fails, Microsoft
+  H.264 Encoder MFT software fallback is used and explicitly surfaced in log/status/UI/telemetry (`SOFTWARE H264 FALLBACK`)
+  - never silent (recorded in BENCHMARKS.md). Telemetry `stream.encoder` reports `INTEL QSV H264 (LITE 1080p60)` /
+  `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
+  UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
+  overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
+  `[TEST OVERRIDE]`). Android 0.3.4 (versionCode 6) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Tablet orientation sync**: `Orientation` message 109 drives `applyTabletOrientation()` -> `applyDisplayTransition()`
   on the host UI thread: stops the video worker, switches the VDD between landscape and portrait at the selected
   resolution (balanced `1920x1200 <-> 1200x1920`, max `2560x1600 <-> 1600x2560` at `1920,0`) via `ChangeDisplaySettingsEx`
@@ -345,7 +364,7 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 5 / 0.3.3), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 6 / 0.3.4), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -362,12 +381,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 5, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 6, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.3.3 / versionCode 5; handshake appVersion string updated to 0.3.3.
+  app version is 0.3.4 / versionCode 6; handshake appVersion string updated to 0.3.4.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),

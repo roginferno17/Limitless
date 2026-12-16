@@ -12,6 +12,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.roundToInt
 
 /**
  * RGB video output path with lockstep vsync presentation.
@@ -51,6 +52,35 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         private var bufferWidth = AppState.streamWidth.coerceAtLeast(100)
         private var bufferHeight = AppState.streamHeight.coerceAtLeast(100)
         private var hasFrame = false
+        private var viewW = 0
+        private var viewH = 0
+        private var viewportX = 0f
+        private var viewportY = 0f
+        private var viewportW = 0f
+        private var viewportH = 0f
+
+        /** Fit the stream inside the panel preserving aspect ratio (letterbox 16:9 1080p on the 16:10
+         *  tablet; 16:10 streams fill the panel exactly as before). */
+        private fun updateViewport() {
+            if (viewW <= 0 || viewH <= 0 || bufferWidth <= 0 || bufferHeight <= 0) {
+                viewportX = 0f; viewportY = 0f
+                viewportW = viewW.toFloat(); viewportH = viewH.toFloat()
+                return
+            }
+            val viewAR = viewW.toFloat() / viewH.toFloat()
+            val videoAR = bufferWidth.toFloat() / bufferHeight.toFloat()
+            if (videoAR > viewAR) {
+                viewportW = viewW.toFloat()
+                viewportH = viewportW / videoAR
+                viewportX = 0f
+                viewportY = (viewH.toFloat() - viewportH) / 2f
+            } else {
+                viewportH = viewH.toFloat()
+                viewportW = viewportH * videoAR
+                viewportX = (viewW.toFloat() - viewportW) / 2f
+                viewportY = 0f
+            }
+        }
 
         fun setBufferSize(w: Int, h: Int) {
             if (w < 100 || h < 100) return
@@ -61,6 +91,7 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                 surfaceTexture?.setDefaultBufferSize(w, h)
             } catch (_: Throwable) {
             }
+            updateViewport()
         }
 
         private val quad: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
@@ -98,6 +129,9 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         }
 
         override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+            viewW = width
+            viewH = height
+            updateViewport()
             GLES20.glViewport(0, 0, width, height)
         }
 
@@ -112,6 +146,7 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                     st.setDefaultBufferSize(wantW, wantH)
                 } catch (_: Throwable) {
                 }
+                updateViewport()
             }
             try {
                 st.updateTexImage()
@@ -122,8 +157,14 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             // Queue exactly one decoded frame for the next vsync as early as possible (ordered,
             // no SurfaceTexture drops), keeping the current frame intact for this draw.
             AppState.releaseNextDecoded?.invoke()
+            GLES20.glViewport(0, 0, viewW, viewH)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             if (!hasFrame) return
+            val vx = viewportX.roundToInt()
+            val vwPx = viewportW.roundToInt().coerceAtLeast(1)
+            val vhPx = viewportH.roundToInt().coerceAtLeast(1)
+            val vy = (viewH.toFloat() - viewportY - viewportH).roundToInt()
+            GLES20.glViewport(vx, vy, vwPx, vhPx)
             GLES20.glUseProgram(program)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)

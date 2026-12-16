@@ -4,7 +4,7 @@
 # Run elevated (UAC). During the driver import Windows Security shows a "Would you like to install this
 # device software?" prompt for "MikeTheTech Display adapters" (SignPath Foundation) - click Install.
 # Verified working on 2026-12-15 (driver imported as oem168.inf, device ROOT\MTTVDD\0000 installed
-# without reboot, modes 1920x1200@120/60, 2560x1600@120/60, 1600x1000@120/60, topology saved).
+# without reboot, modes 1920x1200@120/60, 1920x1080@60 (USB2 Auto Lite), 2560x1600@120/60, 1600x1000@120/60, topology saved).
 $ErrorActionPreference = 'Continue'
 $dst = 'C:\VirtualDisplayDriver'
 $result = Join-Path $dst 'install_result.txt'
