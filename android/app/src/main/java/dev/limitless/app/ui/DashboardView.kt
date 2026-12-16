@@ -1,9 +1,7 @@
 package dev.limitless.app.ui
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
@@ -17,44 +15,33 @@ import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import dev.limitless.app.core.AppState
-import dev.limitless.app.core.MixerApp
 import dev.limitless.app.core.PcTelemetry
 import dev.limitless.app.core.PcTelemetryStore
-import java.util.ArrayDeque
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Native Android UI for Performance (mode 1) and the Control Deck (mode 2).
+ * Native Android UI for the Control Deck (mode 2, the only native mode).
  * Rendered with hardware-accelerated Canvas using bundled Geist / Geist Mono; nothing is streamed.
  * Visual language: obsidian black, burgundy washes, signature crimson accents and clean white
- * instruments. The Control Deck follows the modular rail / hero / side cards / mixer layout.
+ * instruments. The Control Deck follows the modular reference layout; mode switching happens only
+ * through the Limitless Island (no mode header here). The bottom-right panel is a real media player
+ * fed by host SMTC metadata with seekable progress and transport controls.
  */
 class DashboardView(context: Context) : View(context) {
     interface Listener {
-        fun onModeTab(mode: Int)
         fun onDeck(label: String, op: String, argsJson: String)
         fun onDeckBrightness(pct: Int)
     }
 
-    var mode: Int = 1
-        set(value) {
-            field = value
-            hits.clear()
-            downHit = null
-            endDragInternal(false)
-            pressGoal.clear()
-            invalidate()
-        }
     var listener: Listener? = null
 
     // ------------------------------------------------------------------ interaction state
     private class Hit(
         val kind: Int, val key: String, val rect: RectF, val pid: Int = -1,
-        val op: String = "", val args: String = "{}", val label: String = "",
-        val mode: Int = -1
+        val op: String = "", val args: String = "{}", val label: String = ""
     )
 
     private val hits = ArrayList<Hit>()
@@ -83,6 +70,8 @@ class DashboardView(context: Context) : View(context) {
     private val deckFrameCore = 0xFF0F0B0E.toInt()
     private val masterTrack = RectF()
     private val brightTrack = RectF()
+    private val mediaTrack = RectF()
+    private var dragSeekMs = 0L
     private val appTracks = HashMap<Int, RectF>()
 
     // smooth press feedback (Choreographer only while pressed)
@@ -128,10 +117,6 @@ class DashboardView(context: Context) : View(context) {
         for (k in pressGoal.keys) pressGoal[k] = 0f
     }
 
-    // previews shown in local 2560-wide coordinates
-    private val streamHist = ArrayDeque<Float>()
-    private val gameHist = ArrayDeque<Float>()
-    private var lastSampleMs = 0L
     private var lastBatteryReadMs = 0L
 
     var lastResult: String = ""
@@ -185,72 +170,6 @@ class DashboardView(context: Context) : View(context) {
         }
     }
 
-    private fun sampleHistory(pc: PcTelemetry?) {
-        val now = System.currentTimeMillis()
-        if (now - lastSampleMs < 400) return
-        lastSampleMs = now
-        if (pc == null) {
-            streamHist.clear()
-            gameHist.clear()
-            return
-        }
-        if (!pc.streamLive) {
-            streamHist.clear()
-        } else {
-            val stream = pc.sendFps
-            if (stream != null && stream > 1.0) {
-                streamHist.addLast(stream.toFloat())
-                while (streamHist.size > 150) streamHist.removeFirst()
-            }
-        }
-        val game = pc.gameFps
-        if (game == null) {
-            gameHist.clear()
-        } else {
-            gameHist.addLast(game.toFloat())
-            while (gameHist.size > 150) gameHist.removeFirst()
-        }
-    }
-
-    // ------------------------------------------------------------------ shared chrome
-    private fun drawHeader(c: Canvas, u: Float) {
-        val w = width.toFloat()
-        val m = 76f * u
-        val base = 74f * u
-        Art.mark(c, m, base - 26f * u, 26f * u, Palette.TEXT, 2.8f * u)
-        val bw = Art.text(c, "LIMITLESS", m + 42f * u, base, 30f * u, Palette.TEXT, Fonts.semi, spacing = 0.05f)
-        val divX = m + 42f * u + bw + 30f * u
-        Art.vr(c, divX, base - 24f * u, base + 2f * u, 0x33FFFFFF, 1.5f * u)
-        val idx = if (mode == 1) "01" else "02"
-        val ttl = if (mode == 1) "PERFORMANCE" else "CONTROL DECK"
-        Art.text(c, idx, divX + 24f * u, base, 18f * u, Palette.PINK, Fonts.monoMedium, spacing = 0.08f)
-        Art.text(c, ttl, divX + 62f * u, base, 18f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.16f)
-
-        val labels = arrayOf("DISPLAY", "PERFORMANCE", "DECK")
-        val tw = 196f * u
-        val x0 = w - m - 3f * tw
-        for (i in 0 until 3) {
-            val left = x0 + i * tw
-            val r = RectF(left, 16f * u, left + tw, 104f * u)
-            hits.add(Hit(K_TAB, "tab$i", r, mode = i))
-            val selected = i == mode
-            val p = pOf("tab$i")
-            val cx = left + tw / 2f
-            val col = if (selected) Palette.TEXT else Art.mix(Palette.TEXT_DIM, Palette.TEXT, p)
-            if (p > 0.01f && !selected) {
-                Art.inset(c, RectF(left + 14f * u, 24f * u, left + tw - 14f * u, 96f * u), 36f * u, u, 0xFF1D1418.toInt(), Palette.LINE_SOFT)
-            }
-            Art.textC(c, labels[i], cx, 60f * u, 16.5f * u, col, if (selected) Fonts.monoMedium else Fonts.mono, Paint.Align.CENTER, 0.12f)
-            if (selected) {
-                paintFill.shader = null
-                paintFill.alpha = 255
-                paintFill.color = Palette.ACCENT_BRIGHT
-                c.drawRoundRect(RectF(cx - 26f * u, 88f * u, cx + 26f * u, 92f * u), 2f * u, 2f * u, paintFill)
-            }
-        }
-        Art.hr(c, m, w - m, 124f * u, 0x1FFFFFFF, 1.2f * u)
-    }
-
     private fun drawFooter(c: Canvas, u: Float) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -276,394 +195,6 @@ class DashboardView(context: Context) : View(context) {
         }
     }
 
-    // ------------------------------------------------------------------ drawing helpers
-    private val paintFill = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    private fun drawChart(c: Canvas, r: RectF, hist: ArrayDeque<Float>, u: Float, target: Double? = null, onGradient: Boolean = false) {
-        val gridCol = if (onGradient) 0x22FFFFFF else Palette.LINE_SOFT
-        val faintCol = if (onGradient) Palette.ON_GRADIENT_FAINT else Palette.TEXT_FAINT
-        val lineCol = if (onGradient) Palette.ON_GRADIENT else Palette.ACCENT_BRIGHT
-        for (i in 0..3) {
-            val y = r.top + r.height() * i / 3f
-            Art.hr(c, r.left, r.right, y, gridCol, 1f * u)
-        }
-        if (hist.size < 2) {
-            Art.textC(c, "AWAITING TELEMETRY", r.centerX(), r.centerY(), 14f * u, faintCol, Fonts.mono, Paint.Align.CENTER, 0.18f)
-            return
-        }
-        var mn = Float.MAX_VALUE
-        var mx = -Float.MAX_VALUE
-        for (v in hist) {
-            if (v < mn) mn = v
-            if (v > mx) mx = v
-        }
-        val span = mx - mn
-        if (span < 8f) {
-            val c0 = (mx + mn) / 2f
-            mn = c0 - 4.5f
-            mx = c0 + 4.5f
-        } else {
-            val pad = span * 0.16f
-            mn -= pad
-            mx += pad
-        }
-        fun yOf(v: Float): Float = r.bottom - ((v - mn) / (mx - mn)) * r.height()
-        val n = hist.size
-        fun xOf(i: Int): Float = r.left + r.width() * i / (n - 1).coerceAtLeast(1)
-        val line = Path()
-        var i = 0
-        var firstX = 0f
-        var lastX = 0f
-        var lastY = 0f
-        for (v in hist) {
-            val x = xOf(i)
-            val y = yOf(v)
-            if (i == 0) {
-                line.moveTo(x, y)
-                firstX = x
-            } else line.lineTo(x, y)
-            lastX = x
-            lastY = y
-            i++
-        }
-        val area = Path(line)
-        area.lineTo(lastX, r.bottom)
-        area.lineTo(firstX, r.bottom)
-        area.close()
-        Art.fill.shader = LinearGradient(
-            0f, r.top, 0f, r.bottom,
-            if (onGradient) intArrayOf(0x4DFFFFFF, 0x05FFFFFF) else intArrayOf(0x44FF2D5A, 0x05EE0039),
-            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
-        )
-        Art.fill.alpha = 255
-        c.drawPath(area, Art.fill)
-        Art.fill.shader = null
-        if (target != null && target >= mn && target <= mx) {
-            val ty = yOf(target.toFloat())
-            Art.stroke.color = if (onGradient) 0x70FFFFFF else 0x66FFFFFF
-            Art.stroke.strokeWidth = 1.2f * u
-            Art.stroke.pathEffect = DashPathEffect(floatArrayOf(7f * u, 9f * u), 0f)
-            c.drawLine(r.left, ty, r.right, ty, Art.stroke)
-            Art.stroke.pathEffect = null
-            Art.text(c, "TARGET", r.right, ty - 8f * u, 12.5f * u, faintCol, Fonts.mono, Paint.Align.RIGHT, 0.1f)
-        }
-        Art.stroke.pathEffect = null
-        Art.stroke.color = lineCol
-        Art.stroke.strokeWidth = 3.0f * u
-        c.drawPath(line, Art.stroke)
-        Art.dot(c, lastX, lastY, 5.2f * u, lineCol)
-        Art.dot(c, lastX, lastY, 2.1f * u, if (onGradient) Palette.BURGUNDY else Palette.CORE)
-    }
-
-    private fun drawBar(c: Canvas, r: RectF, frac: Float?, u: Float, activeColor: Int = Palette.ACCENT_BRIGHT) {
-        Art.fill.shader = null
-        Art.fill.alpha = 255
-        Art.fill.color = 0xFF2A1D23.toInt()
-        c.drawRoundRect(r, r.height() / 2f, r.height() / 2f, Art.fill)
-        if (frac != null) {
-            val f = frac.coerceIn(0f, 1f)
-            val w = r.width() * f
-            if (w > 2f * u) {
-                Art.fill.shader = LinearGradient(r.left, 0f, r.right, 0f, intArrayOf(Palette.ACCENT, Palette.ACCENT_BRIGHT), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
-                Art.fill.alpha = 255
-                c.drawRoundRect(RectF(r.left, r.top, r.left + w, r.bottom), r.height() / 2f, r.height() / 2f, Art.fill)
-                Art.fill.shader = null
-            }
-        }
-    }
-
-    private fun drawAppIcon(c: Canvas, cx: Float, cy: Float, size: Float, app: MixerApp, u: Float) {
-        val half = size / 2f
-        val dst = RectF(cx - half, cy - half, cx + half, cy + half)
-        val bmp: Bitmap? = AppIcons.bitmapFor(app.icon)
-        Art.fill.shader = null
-        Art.fill.alpha = 255
-        Art.fill.color = 0xFF281C22.toInt()
-        c.drawRoundRect(dst, 12f * u, 12f * u, Art.fill)
-        if (bmp != null) {
-            c.save()
-            val path = Path()
-            path.addRoundRect(dst, 12f * u, 12f * u, Path.Direction.CW)
-            c.clipPath(path)
-            val ip = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            c.drawBitmap(bmp, null, dst, ip)
-            c.restore()
-        } else {
-            val ch = (app.name.firstOrNull() ?: '?').uppercaseChar().toString()
-            Art.textC(c, ch, cx, cy, size * 0.48f, Palette.TEXT, Fonts.semi, Paint.Align.CENTER)
-        }
-        Art.stroke.pathEffect = null
-        Art.stroke.color = 0x24FFFFFF
-        Art.stroke.strokeWidth = 1.0f * u
-        c.drawRoundRect(dst, 12f * u, 12f * u, Art.stroke)
-    }
-
-    // ------------------------------------------------------------------ PERFORMANCE
-    private fun drawPerformance(c: Canvas, u: Float) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val m = 76f * u
-        val top = 154f * u
-        val pc = PcTelemetryStore.latest
-        sampleHistory(pc)
-        val gap = 22f * u
-        val innerW = w - 2f * m
-        val rightW = 880f * u
-        val leftW = innerW - gap - rightW
-        val rightX = m + leftW + gap
-        val heroH = 540f * u
-        val heroR = RectF(m, top, m + leftW, top + heroH)
-        drawPerfHero(c, heroR, u, pc)
-        val gpuR = RectF(rightX, top, w - m, top + 258f * u)
-        drawPerfGpu(c, gpuR, u, pc)
-        val sysR = RectF(rightX, top + 258f * u + gap, w - m, top + heroH)
-        drawPerfSystem(c, sysR, u, pc)
-
-        val pipeR = RectF(m, top + heroH + gap, w - m, top + heroH + gap + 244f * u)
-        drawPerfPipeline(c, pipeR, u, pc)
-
-        val bottomY = pipeR.bottom + gap
-        val bottomH = (h - 122f * u) - bottomY
-        val colW = (innerW - 2f * gap) / 3f
-        drawPerfLink(c, RectF(m, bottomY, m + colW, bottomY + bottomH), u, pc)
-        drawPerfActive(c, RectF(m + colW + gap, bottomY, m + 2f * colW + gap, bottomY + bottomH), u, pc)
-        drawPerfTablet(c, RectF(m + 2f * (colW + gap), bottomY, w - m, bottomY + bottomH), u, pc)
-    }
-
-    private fun drawPerfHero(c: Canvas, r: RectF, u: Float, pc: PcTelemetry?) {
-        Art.gradientPanel(c, r, 38f * u, u)
-        val pad = 44f * u
-        val x = r.left + pad
-        val right = r.right - pad
-        val top = r.top + pad
-        val on = Palette.ON_GRADIENT
-        val onDim = Palette.ON_GRADIENT_DIM
-        val onFaint = Palette.ON_GRADIENT_FAINT
-        val game = pc?.gameFps
-        val streamFps = pc?.sendFps
-        val streamActive = pc?.streamLive == true && streamFps != null
-        val isGame = game != null || !streamActive
-        val valD = if (game != null) game else if (streamActive) streamFps else null
-        val label = if (game != null) "GAME FPS" else if (streamActive) "STREAM FPS" else "GAME FPS"
-        val targetFps = pc?.targetFps ?: AppState.hostRefreshHz
-        Art.dot(c, x + 6f * u, top + 11f * u, 4.8f * u, if (valD != null) Palette.PINK else onFaint)
-        Art.text(c, label, x + 24f * u, top + 19f * u, 19f * u, onDim, Fonts.monoMedium, spacing = 0.16f)
-        val rightTxt = pc?.encoder?.let { String.format(Locale.US, "%s  /  TARGET %d", it.uppercase(Locale.US), targetFps) }
-            ?: String.format(Locale.US, "TARGET %d FPS", targetFps)
-        Art.text(c, rightTxt, right, top + 19f * u, 14.5f * u, onFaint, Fonts.mono, Paint.Align.RIGHT, 0.1f)
-
-        val numStr = when {
-            valD == null -> "N/A"
-            isGame -> String.format(Locale.US, "%.0f", valD)
-            else -> String.format(Locale.US, "%.1f", valD)
-        }
-        val numBase = r.top + 236f * u
-        val nw = Art.text(c, numStr, x - 6f * u, numBase, if (valD != null) 188f * u else 132f * u, if (valD != null) on else onFaint, Fonts.semi, spacing = -0.035f)
-        if (valD != null) Art.text(c, "FPS", x - 6f * u + nw + 16f * u, numBase, 30f * u, onDim, Fonts.monoMedium, spacing = 0.12f)
-
-        val lineY = r.top + 278f * u
-        Art.hr(c, x, right, lineY, 0x33FFFFFF, 1.2f * u)
-        val cells: List<Pair<String, String>> = if (isGame) listOf(
-            "TARGET" to "$targetFps FPS",
-            "AVERAGE" to (pc?.avgFps?.let { String.format(Locale.US, "%.1f", it) } ?: "N/A"),
-            "1% LOW" to (pc?.low1Fps?.let { String.format(Locale.US, "%.1f", it) } ?: "N/A")
-        ) else listOf(
-            "CAPTURE" to (pc?.captureFps?.let { String.format(Locale.US, "%.1f", it) } ?: "N/A"),
-            "ENCODE" to (pc?.encodeFps?.let { String.format(Locale.US, "%.1f", it) } ?: "N/A"),
-            "DROPS" to (pc?.streamDrops?.toString() ?: "N/A")
-        )
-        val colW = (right - x) / 3f
-        for ((i, cell) in cells.withIndex()) {
-            val cx = x + i * colW
-            if (i > 0) Art.vr(c, cx - 24f * u, lineY + 20f * u, lineY + 74f * u, 0x26FFFFFF, 1.2f * u)
-            Art.text(c, cell.first, cx, lineY + 36f * u, 14f * u, onFaint, Fonts.mono, spacing = 0.14f)
-            Art.text(c, cell.second, cx, lineY + 72f * u, 28f * u, if (cell.second == "N/A") onFaint else on, Fonts.medium)
-        }
-        val chart = RectF(x, lineY + 104f * u, right, r.bottom - 36f * u)
-        val hist = if (game != null) gameHist else if (streamActive) streamHist else gameHist
-        if (hist.isNotEmpty()) {
-            drawChart(c, chart, hist, u, target = if (game != null) targetFps.toDouble() else null, onGradient = true)
-        } else {
-            drawChart(c, chart, ArrayDeque(), u, onGradient = true)
-        }
-    }
-
-    private fun drawPerfGpu(c: Canvas, r: RectF, u: Float, pc: PcTelemetry?) {
-        Art.panel(c, r, 34f * u, u)
-        val x = r.left + 40f * u
-        val right = r.right - 40f * u
-        val top = r.top + 34f * u
-        Art.text(c, "GPU", x, top + 12f * u, 16f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.16f)
-        val gpu = pc?.gpu
-        val name = (gpu?.name ?: "NVIDIA GPU").uppercase(Locale.US)
-        Art.text(c, Art.fit(name, 13.5f * u, Fonts.mono, 0.08f, (right - x) * 0.58f), right, top + 12f * u, 13.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.08f)
-        val util = gpu?.util
-        val base = r.top + 164f * u
-        val uStr = util?.toString() ?: "N/A"
-        val nw = Art.text(c, uStr, x - 4f * u, base, if (util != null) 116f * u else 78f * u, if (util != null) Palette.TEXT else Palette.TEXT_FAINT, Fonts.semi, spacing = -0.03f)
-        if (util != null) Art.text(c, "%", x - 4f * u + nw + 8f * u, base, 28f * u, Palette.TEXT_DIM, Fonts.monoMedium)
-        Art.text(c, "UTILIZATION", x, base + 30f * u, 13.5f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.14f)
-
-        val gx = r.left + r.width() * 0.47f
-        val gw = (right - gx) / 2f
-        val cells = listOf(
-            "TEMP" to (gpu?.tempC?.let { "$it\u00B0C" } ?: "N/A"),
-            "POWER" to (gpu?.powerW?.let { String.format(Locale.US, "%.0f W", it) } ?: "N/A"),
-            "VRAM" to (if (gpu?.memUsedMb != null && gpu?.memTotalMb != null) String.format(Locale.US, "%.1f / %.1f GB", gpu.memUsedMb / 1024.0, gpu.memTotalMb / 1024.0) else "N/A"),
-            "CLOCK" to (gpu?.clockMhz?.let { "$it MHz" } ?: "N/A")
-        )
-        for ((i, cell) in cells.withIndex()) {
-            val cx = gx + (i % 2) * gw
-            val cy = r.top + (if (i < 2) 96f * u else 178f * u)
-            Art.text(c, cell.first, cx, cy, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.12f)
-            Art.text(c, cell.second, cx, cy + 34f * u, if (cell.second.length > 10) 24f * u else 28f * u, if (cell.second == "N/A") Palette.TEXT_FAINT else Palette.TEXT, Fonts.medium)
-        }
-        drawBar(c, RectF(x, r.bottom - 34f * u, right, r.bottom - 28f * u), util?.let { it / 100f }, u)
-    }
-
-    private fun drawPerfSystem(c: Canvas, r: RectF, u: Float, pc: PcTelemetry?) {
-        Art.panel(c, r, 34f * u, u)
-        val x = r.left + 40f * u
-        val right = r.right - 40f * u
-        val top = r.top + 34f * u
-        Art.text(c, "SYSTEM", x, top + 12f * u, 16f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.16f)
-        Art.text(c, "CPU / MEMORY / POWER", right, top + 12f * u, 13.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
-        val cpu = pc?.cpuUtil
-        val cpuStr = cpu?.let { String.format(Locale.US, "%.0f%%", it) } ?: "N/A"
-        Art.text(c, "CPU", x, r.top + 84f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.14f)
-        Art.text(c, cpuStr, x - 4f * u, r.top + 148f * u, if (cpu != null) 76f * u else 54f * u, if (cpu != null) Palette.TEXT else Palette.TEXT_FAINT, Fonts.semi, spacing = -0.02f)
-        val cpuSub = "TEMP " + (pc?.cpuTempC?.let { "$it\u00B0C" } ?: "N/A") + "   CLOCK " + (pc?.cpuClockMhz?.let { String.format(Locale.US, "%.1f GHZ", it / 1000.0) } ?: "N/A")
-        Art.text(c, cpuSub, x, r.bottom - 34f * u, 13f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.06f)
-
-        val rx = r.left + r.width() * 0.50f
-        val ramStr = if (pc?.ramUsedMb != null && pc?.ramTotalMb != null) String.format(Locale.US, "%.1f / %.1f GB", pc.ramUsedMb / 1024.0, pc.ramTotalMb / 1024.0) else "N/A"
-        val ramFrac = if (pc?.ramUsedMb != null && pc?.ramTotalMb != null && pc.ramTotalMb > 0) pc.ramUsedMb.toFloat() / pc.ramTotalMb else null
-        Art.text(c, "MEMORY", rx, r.top + 84f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.14f)
-        Art.text(c, ramStr, rx, r.top + 124f * u, 27f * u, if (ramStr == "N/A") Palette.TEXT_FAINT else Palette.TEXT, Fonts.medium)
-        drawBar(c, RectF(rx, r.top + 142f * u, right, r.top + 148f * u), ramFrac, u)
-        val lapBat = pc?.laptopBattery?.let { "$it%" } ?: "N/A"
-        val lapAc = when (pc?.laptopAc) { true -> "AC"; false -> "BAT"; null -> "N/A" }
-        val tabBat = if (AppState.tabletBatteryPct >= 0) "${AppState.tabletBatteryPct}%" + if (AppState.tabletCharging) " CHG" else "" else "N/A"
-        Art.text(c, "LAPTOP", rx, r.top + 182f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.12f)
-        Art.text(c, "$lapBat  $lapAc", rx, r.top + 208f * u, 20f * u, if (lapBat == "N/A") Palette.TEXT_FAINT else Palette.TEXT, Fonts.medium)
-        Art.text(c, "TABLET", rx + (right - rx) * 0.56f, r.top + 182f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.12f)
-        Art.text(c, tabBat, rx + (right - rx) * 0.56f, r.top + 208f * u, 20f * u, if (tabBat == "N/A") Palette.TEXT_FAINT else Palette.TEXT, Fonts.medium)
-    }
-
-    private fun drawPerfPipeline(c: Canvas, r: RectF, u: Float, pc: PcTelemetry?) {
-        Art.panel(c, r, 34f * u, u)
-        val x = r.left + 40f * u
-        val right = r.right - 40f * u
-        val top = r.top + 34f * u
-        Art.text(c, "STREAM PIPELINE", x, top + 12f * u, 16f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.16f)
-        val targetFps = (pc?.targetFps ?: AppState.hostRefreshHz).coerceAtLeast(1)
-        val rightTxt = String.format(Locale.US, "IN-FLIGHT %s  /  TARGET %d FPS  /  %s",
-            pc?.inFlight?.toString() ?: "-", targetFps, (pc?.encoder ?: "N/A").uppercase(Locale.US))
-        Art.text(c, rightTxt, right, top + 12f * u, 13.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.08f)
-        val present = if (pc?.streamLive == true) AppState.stats.fpsPresented.toDouble().takeIf { it > 0.5 } else null
-        val stages = listOf(
-            "CAPTURE" to pc?.captureFps,
-            "ENCODE" to pc?.encodeFps,
-            "SEND" to pc?.sendFps,
-            "PRESENT" to present
-        )
-        val step = (right - x) / 4f
-        for ((i, s) in stages.withIndex()) {
-            val cx = x + i * step
-            if (i > 0) Art.vr(c, cx - 16f * u, top + 48f * u, r.bottom - 34f * u, Palette.LINE_SOFT, 1.2f * u)
-            Art.text(c, String.format(Locale.US, "%02d", i + 1), cx, top + 58f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.1f)
-            val v = s.second
-            Art.text(c, v?.let { String.format(Locale.US, "%.1f", it) } ?: "N/A", cx - 2f * u, top + 122f * u, if (v != null) 50f * u else 36f * u, if (v != null) Palette.TEXT else Palette.TEXT_FAINT, Fonts.semi, spacing = -0.02f)
-            Art.text(c, s.first, cx, top + 152f * u, 14f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
-            val bx1 = cx + step - 38f * u
-            drawBar(c, RectF(cx, r.bottom - 38f * u, bx1, r.bottom - 32f * u), v?.let { (it / targetFps).toFloat().coerceIn(0f, 1f) }, u)
-        }
-    }
-
-    private fun drawPerfLink(c: Canvas, r: RectF, u: Float, pc: PcTelemetry?) {
-        Art.panel(c, r, 32f * u, u)
-        val x = r.left + 38f * u
-        val right = r.right - 38f * u
-        val top = r.top + 36f * u
-        Art.text(c, "LINK", x, top + 14f * u, 16f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.16f)
-        Art.text(c, "ADB TUNNEL", right, top + 14f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
-        val cells = listOf(
-            "LATENCY" to (pc?.streamLatencyMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "N/A"),
-            "BITRATE" to (pc?.bitrateMbps?.let { String.format(Locale.US, "%.1f Mbps", it) } ?: "N/A"),
-            "PING" to (pc?.pingMs?.let { String.format(Locale.US, "%.0f ms", it) } ?: "N/A"),
-            "DROPS" to (pc?.streamDrops?.toString() ?: "N/A"),
-            "IN-FLIGHT" to (pc?.inFlight?.toString() ?: "N/A"),
-            "PRESET" to (pc?.presetMbps?.let { String.format(Locale.US, "%.0f Mbps", it) } ?: "N/A")
-        )
-        val cw = (right - x) / 2f
-        val rowH = (r.bottom - top - 58f * u) / 3f
-        for ((i, cell) in cells.withIndex()) {
-            val cx = x + (i % 2) * (cw + 16f * u)
-            val cy = top + 62f * u + (i / 2) * rowH
-            if (i % 2 == 1) Art.vr(c, cx - 22f * u, cy - 8f * u, cy + rowH - 30f * u, Palette.LINE_SOFT, 1.2f * u)
-            if (i >= 2) Art.hr(c, x, right, cy - 20f * u, Palette.LINE_SOFT, 1.2f * u)
-            Art.text(c, cell.first, cx, cy + 18f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.14f)
-            Art.text(c, cell.second, cx, cy + 56f * u, 30f * u, if (cell.second == "N/A") Palette.TEXT_FAINT else Palette.TEXT, Fonts.medium, spacing = -0.01f)
-        }
-    }
-
-    private fun drawPerfActive(c: Canvas, r: RectF, u: Float, pc: PcTelemetry?) {
-        Art.panel(c, r, 32f * u, u)
-        val x = r.left + 38f * u
-        val right = r.right - 38f * u
-        val top = r.top + 36f * u
-        Art.text(c, "ACTIVE WINDOW", x, top + 14f * u, 16f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.16f)
-        val app = pc?.activeApp
-        Art.text(c, Art.fit(app ?: "N/A", 38f * u, Fonts.medium, -0.01f, right - x), x - 2f * u, top + 92f * u, 38f * u, if (app != null) Palette.TEXT else Palette.TEXT_FAINT, Fonts.medium, spacing = -0.01f)
-        Art.text(c, "FOREGROUND ON PC", x, top + 126f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.12f)
-        val rows = listOf(
-            "MODE" to (if (mode == 2) "CONTROL DECK" else "PERFORMANCE"),
-            "ENCODER" to ((pc?.encoder ?: "N/A").uppercase(Locale.US)),
-            "POWER SYNC" to ((pc?.syncMode ?: "N/A").uppercase(Locale.US) + " / " + (pc?.targetFps?.let { "$it FPS" } ?: "N/A")),
-            "TELEPORT KEY" to AppState.teleportKey.uppercase(Locale.US)
-        )
-        val startY = top + 186f * u
-        val rowH = (r.bottom - startY - 26f * u) / rows.size
-        for ((i, row) in rows.withIndex()) {
-            val y = startY + i * rowH
-            if (i > 0) Art.hr(c, x, right, y - 16f * u, Palette.LINE_SOFT, 1.2f * u)
-            Art.text(c, row.first, x, y + 10f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.14f)
-            Art.text(c, Art.fit(row.second, 20f * u, Fonts.mono, 0.03f, (right - x) * 0.6f), right, y + 10f * u, 20f * u, if (row.second == "N/A") Palette.TEXT_FAINT else Palette.TEXT, Fonts.mono, Paint.Align.RIGHT, 0.03f)
-        }
-    }
-
-    private fun drawPerfTablet(c: Canvas, r: RectF, u: Float, pc: PcTelemetry?) {
-        Art.panel(c, r, 32f * u, u)
-        val x = r.left + 38f * u
-        val right = r.right - 38f * u
-        val top = r.top + 36f * u
-        Art.text(c, "TABLET", x, top + 14f * u, 16f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.16f)
-        Art.text(c, "PANEL", right, top + 14f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.1f)
-        val pct = AppState.tabletBatteryPct
-        val pctStr = if (pct >= 0) "$pct%" else "N/A"
-        Art.text(c, pctStr, x - 3f * u, top + 118f * u, 68f * u, if (pct >= 0) Palette.TEXT else Palette.TEXT_FAINT, Fonts.semi, spacing = -0.02f)
-        val status = if (pct < 0) "N/A" else if (AppState.tabletCharging) "CHARGING" else "ON BATTERY"
-        Art.text(c, status, right, top + 66f * u, 17f * u, if (AppState.tabletCharging) Palette.PINK else Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.RIGHT, 0.1f)
-        val temp = if (AppState.tabletTempC > 0f) String.format(Locale.US, "%.1f\u00B0C", AppState.tabletTempC) else "N/A"
-        Art.text(c, "TEMP $temp", right, top + 96f * u, 14f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.08f)
-        val curUa = AppState.tabletCurrentUa
-        val curStr = if (curUa != 0) String.format(Locale.US, "%.2f A", abs(curUa) / 1_000_000.0) else "N/A"
-        val rows = listOf(
-            "BRIGHTNESS" to "${AppState.tabletBrightness}%",
-            "CHARGE CURRENT" to curStr,
-            "REFRESH / STREAM" to String.format(Locale.US, "%d HZ / %dx%d", AppState.refreshHz.roundToInt(), AppState.streamWidth, AppState.streamHeight),
-            "PRESENTED" to (if (pc?.streamLive == true || mode == 0) AppState.stats.fpsPresented.takeIf { it > 0.5f }?.let { String.format(Locale.US, "%.1f FPS", it) } ?: "N/A" else "N/A")
-        )
-        val startY = top + 180f * u
-        val rowH = (r.bottom - startY - 28f * u) / rows.size
-        for ((i, row) in rows.withIndex()) {
-            val y = startY + i * rowH
-            if (i > 0) Art.hr(c, x, right, y - 16f * u, Palette.LINE_SOFT, 1.2f * u)
-            Art.text(c, row.first, x, y + 10f * u, 13f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.14f)
-            Art.text(c, Art.fit(row.second, 19f * u, Fonts.mono, 0.03f, (right - x) * 0.58f), right, y + 10f * u, 19f * u, if (row.second == "N/A") Palette.TEXT_FAINT else Palette.TEXT, Fonts.mono, Paint.Align.RIGHT, 0.03f)
-        }
-    }
-
     // ------------------------------------------------------------------ CONTROL DECK
     private data class RailTool(val key: String, val label: String, val icon: Int, val op: String, val args: String, val active: Boolean)
 
@@ -683,14 +214,14 @@ class DashboardView(context: Context) : View(context) {
      */
     private inner class DeckGeo(val u: Float) {
         private val ox = 362f * u
-        private val oy = 184f * u
+        private val oy = 136f * u
         private val sx = (1836f / 508f) * u
         private val sy = (1266f / 350f) * u
         fun mx(x: Float): Float = ox + (x - 112f) * sx
         fun my(y: Float): Float = oy + (y - 150f) * sy
         fun rect(l: Float, t: Float, r: Float, b: Float): RectF = RectF(mx(l), my(t), mx(r), my(b))
 
-        val frame = RectF(314f * u, 136f * u, 2246f * u, 1498f * u)
+        val frame = RectF(314f * u, 88f * u, 2246f * u, 1446f * u)
         val sparkCx = mx(140.5f)
         val sparkCy = my(171.5f)
         val rail = rect(121f, 201f, 160f, 497f)
@@ -708,7 +239,6 @@ class DashboardView(context: Context) : View(context) {
 
     private fun drawDeck(c: Canvas, u: Float) {
         val pc = PcTelemetryStore.latest
-        sampleHistory(pc)
         appTracks.clear()
         val g = DeckGeo(u)
 
@@ -904,12 +434,12 @@ class DashboardView(context: Context) : View(context) {
             op = "audio_to_tablet", args = "{}", label = "Speaker override"))
         drawRailTile(c, cx, spY, 24f * u, Icons.SPEAKER, "SPKR", AppState.audioToTablet, spP, u)
 
-        // bottom circular display-mode button
+        // bottom circular task-manager button (mode switching lives only in the Island)
         val botCy = g.my(480f)
         val br = 54f * u
-        val bp = pOf("rail:display")
+        val bp = pOf("rail:tasks")
         val brect = RectF(cx - br - 8f * u, botCy - br - 6f * u, cx + br + 8f * u, min(rail.bottom, botCy + br + 4f * u))
-        hits.add(Hit(K_TAB, "rail:display", brect, mode = 0))
+        hits.add(Hit(K_BTN, "rail:tasks", brect, op = "task_manager", args = "{}", label = "Task manager"))
         c.save()
         val bsc = 1f - 0.06f * bp
         c.scale(bsc, bsc, cx, botCy)
@@ -922,7 +452,7 @@ class DashboardView(context: Context) : View(context) {
         Art.stroke.strokeWidth = 1.2f * u
         c.drawCircle(cx, botCy, br, Art.stroke)
         Icons.draw(c, Icons.MONITOR, cx, botCy - 9f * u, 27f * u, deckInk, 2.0f * u)
-        Art.textC(c, "DISPLAY", cx, botCy + 21f * u, 9.5f * u, deckInkDim, Fonts.monoMedium, Paint.Align.CENTER, 0.08f)
+        Art.textC(c, "TASKS", cx, botCy + 21f * u, 9.5f * u, deckInkDim, Fonts.monoMedium, Paint.Align.CENTER, 0.08f)
         c.restore()
     }
 
@@ -1251,64 +781,144 @@ class DashboardView(context: Context) : View(context) {
         }
     }
 
-    private fun drawDeckMedia(c: Canvas, g: DeckGeo, u: Float, @Suppress("UNUSED_PARAMETER") pc: PcTelemetry?) {
+    private fun formatMediaTime(ms: Long): String {
+        val total = (ms.coerceAtLeast(0L) / 1000L)
+        return String.format(Locale.US, "%d:%02d", total / 60L, total % 60L)
+    }
+
+    private fun mediaSourceName(raw: String): String {
+        val lower = raw.lowercase(Locale.US)
+        return when {
+            lower.contains("spotify") -> "SPOTIFY"
+            lower.contains("brave") -> "BRAVE"
+            lower.contains("msedge") || lower.contains("edge") -> "EDGE"
+            lower.contains("chrome") -> "CHROME"
+            lower.contains("firefox") -> "FIREFOX"
+            lower.contains("zunemusic") || lower.contains("mediaplayer") || lower.contains("wmplayer") -> "MEDIA PLAYER"
+            lower.contains("vlc") -> "VLC"
+            lower.contains("music") -> "MUSIC"
+            lower.contains("opera") -> "OPERA"
+            else -> {
+                val after = raw.substringAfterLast('!').substringAfterLast('\\').substringBefore('?')
+                after.substringBefore('_').substringBefore('.').ifEmpty { "MEDIA" }.uppercase(Locale.US)
+            }
+        }
+    }
+
+    private fun drawDeckMedia(c: Canvas, g: DeckGeo, u: Float, pc: PcTelemetry?) {
         val r = g.mediaPanel
         Art.panel(c, r, 50f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt())
-        // white header pill
-        val hp = RectF(r.left + 28f * u, r.top + 32f * u, r.left + 204f * u, r.top + 78f * u)
+        val m = pc?.media
+        val hasMedia = m != null && (m.title.isNotEmpty() || m.artist.isNotEmpty())
+        val playing = m?.playing == true
+        val duration = m?.durationMs ?: 0L
+        val nowMs = SystemClock.uptimeMillis()
+        val rawPos = if (m == null) 0L else m.positionMs + if (m.playing) (nowMs - m.updatedAtMs).coerceAtLeast(0L) else 0L
+        val pos = if (dragKind == 4) dragSeekMs else rawPos.coerceIn(0L, if (duration > 0L) duration else Long.MAX_VALUE)
+
+        // source header pill
+        val hp = RectF(r.left + 26f * u, r.top + 24f * u, r.left + 206f * u, r.top + 66f * u)
         Art.fill.shader = null
         Art.fill.alpha = 255
         Art.fill.color = deckCream
         c.drawRoundRect(hp, hp.height() / 2f, hp.height() / 2f, Art.fill)
-        Art.textC(c, "MEDIA", hp.centerX(), hp.centerY(), 13f * u, deckInk, Fonts.monoMedium, Paint.Align.CENTER, 0.14f)
+        val src = if (m != null && m.source.isNotEmpty()) mediaSourceName(m.source) else "NOW PLAYING"
+        Art.textC(c, Art.fit(src, 11f * u, Fonts.monoMedium, 0.1f, hp.width() - 26f * u), hp.centerX(), hp.centerY(), 11f * u, deckInk, Fonts.monoMedium, Paint.Align.CENTER, 0.1f)
 
-        // top-right circle button = screenshot (reference circular lens)
-        val scx = r.right - 52f * u
-        val scy = r.top + 58f * u
-        val sr = 32f * u
-        val shotKey = "deck:shot"
-        val shotR = RectF(scx - sr - 10f * u, scy - sr - 10f * u, scx + sr + 10f * u, scy + sr + 10f * u)
-        hits.add(Hit(K_BTN, shotKey, shotR, op = "screenshot", args = "{}", label = "Screenshot"))
-        val sp = pOf(shotKey)
+        // album disc + play/pause quick toggle
+        val dcx = r.right - 52f * u
+        val dcy = r.top + 58f * u
+        val dr = 32f * u
+        val discKey = "media:playpause"
+        hits.add(Hit(K_BTN, discKey, RectF(dcx - dr - 8f * u, dcy - dr - 8f * u, dcx + dr + 8f * u, dcy + dr + 8f * u),
+            op = "media", args = "{\"key\":\"playpause\"}", label = "Play / Pause"))
+        val dp = pOf(discKey)
         c.save()
-        val ssc = 1f - 0.06f * sp
-        c.scale(ssc, ssc, scx, scy)
-        Art.fill.shader = null
+        val dsc = 1f - 0.06f * dp
+        c.scale(dsc, dsc, dcx, dcy)
+        Art.fill.shader = RadialGradient(dcx - dr * 0.3f, dcy - dr * 0.35f, dr * 1.25f,
+            intArrayOf(0xFF402B36.toInt(), 0xFF181217.toInt(), 0xFF0E0B10.toInt()), floatArrayOf(0f, 0.65f, 1f), Shader.TileMode.CLAMP)
         Art.fill.alpha = 255
-        Art.fill.color = if (sp > 0.05f) 0xFF33242C.toInt() else 0xFF181216.toInt()
-        c.drawCircle(scx, scy, sr, Art.fill)
+        c.drawCircle(dcx, dcy, dr, Art.fill)
+        Art.fill.shader = null
+        c.save()
+        c.rotate(((nowMs / 28L) % 360L).toFloat(), dcx, dcy)
         Art.stroke.pathEffect = null
-        Art.stroke.color = if (sp > 0.05f) Palette.PINK else Palette.LINE
+        Art.stroke.color = 0x30FFFFFF
+        Art.stroke.strokeWidth = 1.0f * u
+        c.drawCircle(dcx, dcy, dr * 0.78f, Art.stroke)
+        Art.stroke.color = 0x20FFFFFF
+        c.drawCircle(dcx, dcy, dr * 0.60f, Art.stroke)
+        Art.stroke.color = 0x14FFFFFF
+        c.drawCircle(dcx, dcy, dr * 0.42f, Art.stroke)
+        c.restore()
+        Art.fill.color = if (playing) deckCream else 0xFF2B1F26.toInt()
+        c.drawCircle(dcx, dcy, dr * 0.36f, Art.fill)
+        Icons.draw(c, if (playing) Icons.PAUSE else Icons.PLAY, dcx, dcy, dr * 0.62f, if (playing) deckInk else deckCream, 2.0f * u)
+        Art.stroke.pathEffect = null
+        Art.stroke.color = if (playing) 0x66FF3B66 else 0x44FFFFFF
         Art.stroke.strokeWidth = 1.4f * u
-        c.drawCircle(scx, scy, sr, Art.stroke)
-        Icons.draw(c, Icons.SHOT, scx, scy, 23f * u, if (sp > 0.05f) Palette.TEXT else Palette.TEXT_DIM, 1.9f * u)
+        c.drawCircle(dcx, dcy, dr, Art.stroke)
         c.restore()
 
-        // fanned media cards clipped to the panel
+        // now playing text
+        val tx = r.left + 26f * u
+        val tr = r.right - 26f * u
+        val title = if (hasMedia) m!!.title.ifEmpty { "UNKNOWN TITLE" } else "NOTHING PLAYING"
+        Art.text(c, Art.fit(title, 19f * u, Fonts.semi, -0.01f, tr - tx), tx, r.top + 100f * u, 19f * u,
+            if (hasMedia) Palette.TEXT else Palette.TEXT_FAINT, Fonts.semi, spacing = -0.01f)
+        val sub = if (!hasMedia) "OPEN A MEDIA APP ON THE PC" else
+            listOf(m!!.artist, m.album).filter { it.isNotEmpty() }.joinToString("  \u00B7  ").ifEmpty { "NOW PLAYING" }
+        Art.text(c, Art.fit(sub, 10.5f * u, Fonts.mono, 0.06f, tr - tx), tx, r.top + 122f * u, 10.5f * u,
+            if (hasMedia) Palette.TEXT_DIM else Palette.TEXT_FAINT, Fonts.mono, spacing = 0.06f)
+
+        // progress bar with seek drag
+        val track = RectF(tx, r.top + 140f * u, tr, r.top + 146f * u)
+        mediaTrack.set(track)
+        hits.add(Hit(K_MEDIA_SEEK, "media:seek", RectF(tx - 12f * u, r.top + 124f * u, tr + 12f * u, r.top + 164f * u)))
+        val frac = if (duration > 0L) (pos.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
+        Art.fill.shader = null
+        Art.fill.alpha = 255
+        Art.fill.color = 0xFF2B1E24.toInt()
+        c.drawRoundRect(track, track.height() / 2f, track.height() / 2f, Art.fill)
+        if (frac > 0f) {
+            val fillR = RectF(track.left, track.top, track.left + maxOf(track.width() * frac, track.height()), track.bottom)
+            Art.fill.shader = LinearGradient(track.left, track.centerY(), track.right, track.centerY(),
+                intArrayOf(Palette.ACCENT, Palette.ACCENT_BRIGHT, Palette.BURGUNDY_BRIGHT),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            c.drawRoundRect(fillR, track.height() / 2f, track.height() / 2f, Art.fill)
+            Art.fill.shader = null
+        }
+        if (duration > 0L) {
+            val kx = track.left + track.width() * frac
+            Art.fill.color = if (dragKind == 4) Palette.PINK else Palette.TEXT
+            c.drawCircle(kx, track.centerY(), 5.2f * u, Art.fill)
+        }
+        Art.textC(c, formatMediaTime(if (duration > 0L) pos else 0L), tx, r.top + 160f * u, 9.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.LEFT, 0.04f)
+        Art.textC(c, if (duration > 0L) formatMediaTime(duration) else "--:--", tr, r.top + 160f * u, 9.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.04f)
+
+        // fanned media controls
         c.save()
         val clip = Path()
         clip.addRoundRect(r, 50f * u, 50f * u, Path.Direction.CW)
         c.clipPath(clip)
-        drawRotatedCard(c, RectF(r.left + 8f * u, r.top + 150f * u, r.left + 162f * u, r.bottom + 12f * u), -18f, 0xFF3B2530.toInt(), u)
-        drawRotatedCard(c, RectF(r.left + 68f * u, r.top + 134f * u, r.left + 240f * u, r.bottom + 12f * u), -10f, 0xFF6E4A58.toInt(), u)
-        drawRotatedCard(c, RectF(r.left + 160f * u, r.top + 118f * u, r.right + 10f * u, r.bottom + 8f * u), -4f, deckCream, u)
+        drawRotatedCard(c, RectF(r.left + 8f * u, r.top + 214f * u, r.left + 162f * u, r.bottom + 12f * u), -18f, 0xFF3B2530.toInt(), u)
+        drawRotatedCard(c, RectF(r.left + 68f * u, r.top + 200f * u, r.left + 240f * u, r.bottom + 12f * u), -10f, 0xFF6E4A58.toInt(), u)
+        drawRotatedCard(c, RectF(r.left + 160f * u, r.top + 188f * u, r.right + 10f * u, r.bottom + 8f * u), -4f, deckCream, u)
         c.restore()
-
-        // media controls on the exposed card faces (unrotated for crisp icons/text)
         val nextCx = r.left + 55f * u
         val prevCx = r.left + 150f * u
         val playCx = r.left + 300f * u
-        val cy = r.bottom - 132f * u
-        hits.add(Hit(K_BTN, "media:next", RectF(r.left + 8f * u, r.top + 118f * u, r.left + 102f * u, r.bottom - 6f * u),
+        val cy = r.bottom - 102f * u
+        hits.add(Hit(K_BTN, "media:next", RectF(r.left + 8f * u, r.top + 186f * u, r.left + 102f * u, r.bottom - 6f * u),
             op = "media", args = "{\"key\":\"next\"}", label = "Next"))
-        hits.add(Hit(K_BTN, "media:prev", RectF(r.left + 102f * u, r.top + 118f * u, r.left + 208f * u, r.bottom - 6f * u),
+        hits.add(Hit(K_BTN, "media:prev", RectF(r.left + 102f * u, r.top + 186f * u, r.left + 208f * u, r.bottom - 6f * u),
             op = "media", args = "{\"key\":\"prev\"}", label = "Previous"))
-        hits.add(Hit(K_BTN, "media:playpause", RectF(r.left + 208f * u, r.top + 118f * u, r.right - 8f * u, r.bottom - 6f * u),
+        hits.add(Hit(K_BTN, "media:playpause", RectF(r.left + 208f * u, r.top + 186f * u, r.right - 8f * u, r.bottom - 6f * u),
             op = "media", args = "{\"key\":\"playpause\"}", label = "Play / Pause"))
-
         drawMediaFace(c, nextCx, cy, 21f * u, Icons.NEXT, "NEXT", Palette.TEXT_DIM, pOf("media:next"), u)
         drawMediaFace(c, prevCx, cy, 21f * u, Icons.PREV, "PREV", Palette.TEXT, pOf("media:prev"), u)
-        drawMediaFace(c, playCx, cy, 30f * u, Icons.PAUSE, "PLAY/PAUSE", deckInk, pOf("media:playpause"), u)
+        drawMediaFace(c, playCx, cy, 30f * u, if (playing) Icons.PAUSE else Icons.PLAY, "PLAY / PAUSE", deckInk, pOf("media:playpause"), u)
     }
 
     private fun drawRotatedCard(c: Canvas, rect: RectF, angle: Float, color: Int, u: Float) {
@@ -1333,7 +943,7 @@ class DashboardView(context: Context) : View(context) {
         c.scale(sc, sc, cx, cy)
         Icons.draw(c, icon, cx, cy, iconSize, color, 2.1f * u)
         c.restore()
-        Art.textC(c, label, cx, cy + 36f * u, 9.5f * u, color, Fonts.monoMedium, Paint.Align.CENTER, 0.1f)
+        Art.textC(c, label, cx, cy + 32f * u, 9.5f * u, color, Fonts.monoMedium, Paint.Align.CENTER, 0.1f)
     }
 
     // ------------------------------------------------------------------ entry points / input
@@ -1344,11 +954,7 @@ class DashboardView(context: Context) : View(context) {
         hits.clear()
         val u = width / 2560f
         Art.background(canvas, width.toFloat(), height.toFloat())
-        when (mode) {
-            1 -> drawPerformance(canvas, u)
-            2 -> drawDeck(canvas, u)
-        }
-        drawHeader(canvas, u)
+        drawDeck(canvas, u)
         drawFooter(canvas, u)
     }
 
@@ -1362,7 +968,7 @@ class DashboardView(context: Context) : View(context) {
         return a.kind == b.kind && a.key == b.key
     }
 
-    /** Host mouse clicks/drags forwarded from the PC in native modes (Performance / Deck). */
+    /** Host mouse clicks/drags forwarded from the PC in native Control Deck mode. */
     fun remoteTouch(action: Int, x: Float, y: Float) {
         val now = SystemClock.uptimeMillis()
         val act = when (action) {
@@ -1395,6 +1001,11 @@ class DashboardView(context: Context) : View(context) {
                         K_MASTER_SLIDER -> beginDrag(1, -1, AppState.masterVolume, x)
                         K_BRIGHT_SLIDER -> beginDrag(2, -1, AppState.tabletBrightness, x)
                         K_APP_SLIDER -> pendingAppPid = h.pid // tap = mute, horizontal drag = volume
+                        K_MEDIA_SEEK -> {
+                            dragKind = 4
+                            dragSeekMs = seekMsFor(x)
+                            invalidate()
+                        }
                     }
                 }
                 startAnim()
@@ -1480,6 +1091,13 @@ class DashboardView(context: Context) : View(context) {
         return (((x - track.left) / track.width()).coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
     }
 
+    private fun seekMsFor(x: Float): Long {
+        val dur = PcTelemetryStore.latest?.media?.durationMs ?: 0L
+        if (dur <= 0L || mediaTrack.width() <= 1f) return 0L
+        val frac = ((x - mediaTrack.left) / mediaTrack.width()).coerceIn(0f, 1f)
+        return (dur * frac).toLong()
+    }
+
     private fun updateDrag(x: Float, force: Boolean) {
         val now = SystemClock.uptimeMillis()
         when (dragKind) {
@@ -1512,6 +1130,13 @@ class DashboardView(context: Context) : View(context) {
                     invalidate()
                 }
                 sendApp(dragPid, v, force)
+            }
+            4 -> {
+                val v = seekMsFor(x)
+                if (v != dragSeekMs) {
+                    dragSeekMs = v
+                    invalidate()
+                }
             }
         }
     }
@@ -1550,6 +1175,7 @@ class DashboardView(context: Context) : View(context) {
                     appOverrideUntil = SystemClock.uptimeMillis() + 1600
                     sendApp(dragPid, dragVal, true)
                 }
+                4 -> listener?.onDeck("Media seek", "media_seek", "{\"positionMs\":$dragSeekMs}")
             }
         }
         dragKind = 0
@@ -1558,7 +1184,6 @@ class DashboardView(context: Context) : View(context) {
 
     private fun fire(h: Hit) {
         when (h.kind) {
-            K_TAB -> listener?.onModeTab(h.mode)
             K_BTN -> listener?.onDeck(h.label.ifEmpty { h.op }, h.op, h.args)
             K_MASTER_MUTE -> {
                 val next = !AppState.masterMuted
@@ -1569,11 +1194,11 @@ class DashboardView(context: Context) : View(context) {
     }
 
     companion object {
-        private const val K_TAB = 0
-        private const val K_BTN = 1
+        private const val K_BTN = 0
         private const val K_MASTER_SLIDER = 2
         private const val K_BRIGHT_SLIDER = 3
         private const val K_APP_SLIDER = 4
         private const val K_MASTER_MUTE = 5
+        private const val K_MEDIA_SEEK = 6
     }
 }

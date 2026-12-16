@@ -489,3 +489,10 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Touch RPCs verified**: lock (`display_lock` ok=1), master mute (`set_mute`), mixer tap (`set_app_mute`), mixer drag (`set_app_volume` 57->65->100), SPKR (`audio_to_tablet`), media (`media playpause`), screenshot (`screenshot` saved PNG), brightness slider local 50->73->50%.
 - **PC mouse forwarding**: Click-Cursor on VDD (2385,1251) toggled SPKR via host polling `Touch`; PC drag on brightness slider moved tablet brightness to 73% (screenshot verified); Island hook move forwarding + touch pass-through implemented.
 - **Final**: `dist\Limitless.exe` running connected in Deck mode; master muted 0%, Wallpaper64 100% unmuted, display lock released, no active audio route, brightness 50%.
+
+### Session 44 liquid-glass Island + Performance removal + Deck media player verification (2026-12-16)
+- **Package**: `dist\\Limitless.exe` `15,229,952` bytes (14.52 MB), versionCode 5 / app 0.3.3; clean runtime extraction 12 files; auto-update 4 -> 5.
+- **Host SMTC media**: Brave temporary HTML/WAV session reported `media: Limitless Test Track | Test Artist | playing pos=14/30000`; pause via PC mouse -> `paused pos=26299/30000`; seek drag -> `media_seek {"positionMs":15016}` -> `media seek 15016 ms`; telemetry media JSON includes title/artist/album/source/status/positionMs/durationMs/can*.
+- **Island**: compact 860x312 design px glass panel (mixer 860x486) over desktop and white page; 2 tabs DISPLAY/DECK; mixer toggle & master drag via PC mouse -> set_volume 46/63/79; DISPLAY tab switch resumed stream first frame +413 ms; DECK tab switch back; restored master 0% muted.
+- **Deck**: header/tabs gone; TASKS rail button; MEDIA panel idle + playing + paused + seek screenshots verified.
+- **Stream**: sentFps ~96-114 / devFps ~96-113 / drops=0 / e2e ~43-58 ms.

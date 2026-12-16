@@ -70,6 +70,13 @@ target_include_directories(Limitless PRIVATE
     third_party/nv-codec-headers/include
     src
 )
+# C++/WinRT projection headers for Windows.Media.Control (SMTC media session metadata).
+file(GLOB _limitless_cppwinrt_dirs LIST_DIRECTORIES true "C:/Program Files (x86)/Windows Kits/10/Include/10.*/cppwinrt")
+if(_limitless_cppwinrt_dirs)
+    list(SORT _limitless_cppwinrt_dirs)
+    list(GET _limitless_cppwinrt_dirs -1 _limitless_cppwinrt_dir)
+    target_include_directories(Limitless PRIVATE "${_limitless_cppwinrt_dir}")
+endif()
 target_compile_definitions(Limitless PRIVATE ${LIMITLESS_COMMON_DEFS})
 target_link_libraries(Limitless PRIVATE
     ws2_32 winmm d3d11 dxgi d2d1 dwrite dwmapi windowscodecs ole32 oleaut32 shell32 powrprof iphlpapi advapi32 gdi32 user32 uuid

@@ -117,9 +117,15 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
   `adb kill-server` while the S23 tethering session depends on it (reconnect uses `adb reconnect offline`/forward refresh).
 
 14. **Native-mode pointer forwarding**: the host's existing polling thread forwards left-click/drag `Touch`
-    packets to the tablet's own native Performance/Deck UI only while the tablet is in a native dashboard mode
+    packets to the tablet's own native Control Deck UI only while the tablet is in the Control Deck mode
     (stream stopped), the Island is collapsed, and the PC cursor is inside the confirmed Tablet/VDD display
     rectangle; coordinates are clamped to that display, clicks on the laptop/other displays are untouched, and no
     new hook is installed (the existing `WH_MOUSE_LL` hook remains scoped to the expanded Island and now also
     forwards move events during captured Island slider drags). `DashboardView.remoteTouch` only synthesizes
     `MotionEvent`s into our own view hierarchy.
+
+15. **Media session (SMTC)**: the host reads now-playing metadata from the current Windows media session via
+    `winrt::Windows::Media::Control` (`GlobalSystemMediaTransportControlsSessionManager`) read-only; metadata is sent in
+    telemetry and never logs media content to files. `media_seek` validates a single non-negative `positionMs`
+    (<= 604800000 ms, flat JSON only) and calls `TryChangePlaybackPositionAsync` on the current session (returning
+    `media seek unavailable` when no session/seek support); `media` keeps using `SendInput` media keys.

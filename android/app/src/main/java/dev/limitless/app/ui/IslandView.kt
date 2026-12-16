@@ -20,14 +20,16 @@ import dev.limitless.app.core.AppState
 import dev.limitless.app.core.MixerApp
 import dev.limitless.app.core.PcTelemetryStore
 import java.util.Locale
+import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * Limitless Island - compact obsidian/burgundy command pill that expands into a unified control
- * center: mode switch, master volume slider (real Windows endpoint + wheel), tablet brightness
- * slider, display lock / screenshot / camera / speaker / window teleport / immersive actions and an
- * expandable per-application audio mixer. Native Canvas only; no focus stealing.
+ * Limitless Island - compact liquid-glass command surface that expands from the top-center
+ * hover/tap zone. Only DISPLAY and DECK modes are switchable here (the Control Deck has no mode
+ * header of its own). Contains a frosted glass mode switcher, master volume (with mute + mixer),
+ * tablet brightness, six quick actions and an expandable per-app mixer.
  */
 class IslandView(context: Context) : View(context) {
     interface Listener {
@@ -53,16 +55,15 @@ class IslandView(context: Context) : View(context) {
     private enum class St { HIDDEN, ARMED, EXPANDED, COLLAPSING }
     private var state = St.HIDDEN
 
-    // geometry in design pixels (2560-wide design grid, scaled by u = width / 2560)
+    // design coordinates on the 2560-wide canvas, scaled by u = width / 2560
     private val DESIGN_W = 2560f
-    private val PILL_W = 268f
-    private val PILL_H = 48f
-    private val PANEL_W = 1320f
-    private val BASE_H = 470f
-    private val MIXER_H = 238f
-    private val TOP = 22f
+    private val PILL_W = 214f
+    private val PILL_H = 44f
+    private val PANEL_W = 860f
+    private val BASE_H = 312f
+    private val MIXER_H = 174f
+    private val TOP = 20f
 
-    // smooth expand / mixer animation (Choreographer only while animating)
     private var expand = 0f
     private var expandFrom = 0f
     private var expandTo = 0f
@@ -83,9 +84,7 @@ class IslandView(context: Context) : View(context) {
     private var downHit: Hit? = null
     private var lastCursorX = -1f
     private var lastCursorY = -1f
-    private var lastCursorVisible = false
 
-    // slider dragging
     private var dragKind = 0
     private var dragPid = -1
     private var dragVal = 0
@@ -100,7 +99,6 @@ class IslandView(context: Context) : View(context) {
     private var appOverrideVal = 0
     private var appOverrideUntil = 0L
 
-    // transient action result shown in header
     private var resultText = ""
     private var resultOk = true
     private var resultUntil = 0L
@@ -115,8 +113,9 @@ class IslandView(context: Context) : View(context) {
     private val ticker = object : Runnable {
         override fun run() {
             if (state == St.EXPANDED) {
+                // Also animates the slow liquid-glass caustics while the panel is visible.
                 invalidate()
-                handler.postDelayed(this, 250)
+                handler.postDelayed(this, 70)
             }
         }
     }
@@ -165,32 +164,36 @@ class IslandView(context: Context) : View(context) {
     private inner class Geo {
         val u = this@IslandView.u()
         val p = finalRect()
-        val pad = 28f * u
+        val pad = 24f * u
         val innerL = p.left + pad
         val innerR = p.right - pad
         val innerW = innerR - innerL
-        val tabR = RectF(innerL, p.top + 86f * u, innerR, p.top + 138f * u)
-        val cardW = (innerW - 18f * u) / 2f
-        val masterCard = RectF(innerL, p.top + 152f * u, innerL + cardW, p.top + 288f * u)
-        val brightCard = RectF(innerR - cardW, p.top + 152f * u, innerR, p.top + 288f * u)
-        val masterTrack = RectF(masterCard.left + 30f * u, masterCard.top + 96f * u, masterCard.right - 30f * u, masterCard.top + 110f * u)
-        val brightTrack = RectF(brightCard.left + 30f * u, brightCard.top + 96f * u, brightCard.right - 30f * u, brightCard.top + 110f * u)
-        val muteCx = masterCard.right - 42f * u
-        val muteCy = masterCard.top + 44f * u
-        val muteR = 21f * u
+        val headerCy = p.top + 32f * u
+        val tabR = RectF(innerL, p.top + 50f * u, innerR, p.top + 90f * u)
+        val cardGap = 12f * u
+        val cardW = (innerW - cardGap) / 2f
+        val cardTop = p.top + 100f * u
+        val cardBottom = p.top + 186f * u
+        val masterCard = RectF(innerL, cardTop, innerL + cardW, cardBottom)
+        val brightCard = RectF(innerR - cardW, cardTop, innerR, cardBottom)
+        val masterTrack = RectF(masterCard.left + 18f * u, masterCard.top + 62f * u, masterCard.right - 18f * u, masterCard.top + 72f * u)
+        val brightTrack = RectF(brightCard.left + 18f * u, brightCard.top + 62f * u, brightCard.right - 18f * u, brightCard.top + 72f * u)
+        val muteCx = masterCard.left + 112f * u
+        val muteCy = masterCard.top + 25f * u
+        val muteR = 14f * u
         val muteRect = RectF(muteCx - muteR - 6f * u, muteCy - muteR - 6f * u, muteCx + muteR + 6f * u, muteCy + muteR + 6f * u)
-        val mixerBtn = RectF(masterCard.right - 73f * u - 112f * u, masterCard.top + 25f * u, masterCard.right - 73f * u, masterCard.top + 63f * u)
-        val quickGap = 14f * u
+        val mixerBtn = RectF(masterCard.left + 134f * u, masterCard.top + 12f * u, masterCard.left + 198f * u, masterCard.top + 38f * u)
+        val quickGap = 10f * u
         val quickW = (innerW - 5 * quickGap) / 6f
-        val quickTop = p.top + 302f * u
-        val quickH = 140f * u
-        val dividerY = p.top + 466f * u
-        val mixerHeaderCy = p.top + 489f * u
-        val gridTop = p.top + 511f * u
-        val cellGapX = 16f * u
-        val cellGapY = 12f * u
+        val quickTop = p.top + 198f * u
+        val quickH = 80f * u
+        val dividerY = p.top + 294f * u
+        val mixerHeaderCy = p.top + 314f * u
+        val gridTop = p.top + 330f * u
+        val cellGapX = 12f * u
+        val cellGapY = 10f * u
         val cellW = (innerW - cellGapX) / 2f
-        val cellH = 84f * u
+        val cellH = 62f * u
 
         fun quickRect(i: Int): RectF {
             val l = innerL + i * (quickW + quickGap)
@@ -206,7 +209,7 @@ class IslandView(context: Context) : View(context) {
         }
 
         fun appTrack(cell: RectF): RectF =
-            RectF(cell.left + 72f * u, cell.top + 58f * u, cell.right - 24f * u, cell.top + 68f * u)
+            RectF(cell.left + 16f * u, cell.top + 41f * u, cell.right - 16f * u, cell.top + 49f * u)
     }
 
     private data class Quick(
@@ -219,18 +222,20 @@ class IslandView(context: Context) : View(context) {
         val cam = AppState.cameraOverride
         val speaker = AppState.audioToTablet
         val imm = AppState.immersive
-        val key = AppState.teleportKey.uppercase(Locale.US)
         return listOf(
-            Quick("LOCK", if (lock) "LOCKED" else "DISPLAY", Icons.CURSOR_LOCK, "Display lock", "display_lock", "{}", if (lock) 1 else 0),
-            Quick("SHOT", "CURSOR", Icons.SHOT, "Screenshot", "screenshot", "{}", 0),
-            Quick("CAMERA", if (cam) "ON" else "OFF", Icons.CAMERA, "Camera override", "camera_override", "{}", if (cam) 1 else 0),
-            Quick("SPEAKER", if (speaker) "TABLET" else "PC", Icons.SPEAKER, "Tablet audio", "audio_to_tablet", "{}", if (speaker) 1 else 0),
-            Quick("TELEPORT", key, Icons.TELEPORT, "Window teleport", "window_teleport", "{}", 0),
+            Quick("LOCK", if (lock) "LOCKED" else "OFF", Icons.CURSOR_LOCK, "Display lock", "display_lock", "{}", if (lock) 1 else 0),
+            Quick("SHOT", "SCREEN", Icons.SHOT, "Screenshot", "screenshot", "{}", 0),
+            Quick("CAM", if (cam) "ON" else "OFF", Icons.CAMERA, "Camera override", "camera_override", "{}", if (cam) 1 else 0),
+            Quick("AUDIO", if (speaker) "TABLET" else "PC", Icons.SPEAKER, "Tablet audio", "audio_to_tablet", "{}", if (speaker) 1 else 0),
+            Quick("TELEPORT", "WINDOW", Icons.TELEPORT, "Window teleport", "window_teleport", "{}", 0),
             Quick("IMMERSIVE", if (imm) "ON" else "OFF", Icons.IMMERSIVE, "Immersive mode", "immersive", "{}", if (imm) 1 else 0)
         )
     }
 
     private fun mixerApps(): List<MixerApp> = PcTelemetryStore.latest?.mixer ?: emptyList()
+
+    private fun modeValues(): IntArray = intArrayOf(0, 2)
+    private fun modeLabels(): Array<String> = arrayOf("DISPLAY", "DECK")
 
     // ------------------------------------------------------------------ hit testing
     private fun expandRect(r: RectF, d: Float): RectF = RectF(r.left - d, r.top - d, r.right + d, r.bottom + d)
@@ -239,20 +244,22 @@ class IslandView(context: Context) : View(context) {
         hits.clear()
         if (width == 0) return
         val g = Geo()
-        val segW = g.tabR.width() / 3f
-        for (i in 0..2) {
-            hits.add(Hit(H_MODE, i.toString(), RectF(g.tabR.left + i * segW, g.tabR.top, g.tabR.left + (i + 1) * segW, g.tabR.bottom)))
+        val uu = g.u
+        val vals = modeValues()
+        val segW = g.tabR.width() / 2f
+        for (i in 0..1) {
+            hits.add(Hit(H_MODE, vals[i].toString(), RectF(g.tabR.left + i * segW, g.tabR.top, g.tabR.left + (i + 1) * segW, g.tabR.bottom)))
         }
         for (i in 0..5) hits.add(Hit(H_QUICK, i.toString(), g.quickRect(i)))
         hits.add(Hit(H_MUTE_MASTER, "", expandRect(g.muteRect, 0f)))
-        hits.add(Hit(H_MIXER_TOGGLE, "", expandRect(g.mixerBtn, 4f * g.u)))
-        hits.add(Hit(H_MASTER, "", RectF(g.masterCard.left + 16f * g.u, g.masterCard.top + 82f * g.u, g.masterCard.right - 16f * g.u, g.masterCard.top + 128f * g.u)))
-        hits.add(Hit(H_BRIGHT, "", RectF(g.brightCard.left + 16f * g.u, g.brightCard.top + 82f * g.u, g.brightCard.right - 16f * g.u, g.brightCard.top + 128f * g.u)))
+        hits.add(Hit(H_MIXER_TOGGLE, "", expandRect(g.mixerBtn, 5f * uu)))
+        hits.add(Hit(H_MASTER, "", RectF(g.masterCard.left + 12f * uu, g.masterCard.top + 44f * uu, g.masterCard.right - 12f * uu, g.masterCard.top + 82f * uu)))
+        hits.add(Hit(H_BRIGHT, "", RectF(g.brightCard.left + 12f * uu, g.brightCard.top + 44f * uu, g.brightCard.right - 12f * uu, g.brightCard.top + 82f * uu)))
         if (mixer > 0.25f) {
             mixerApps().take(4).forEachIndexed { idx, app ->
                 val cell = g.appCellRect(idx)
-                hits.add(Hit(H_APP_MUTE, app.pid.toString(), RectF(cell.right - 56f * g.u, cell.top + 8f * g.u, cell.right - 6f * g.u, cell.top + 56f * g.u)))
-                hits.add(Hit(H_APP, app.pid.toString(), RectF(cell.left + 54f * g.u, cell.top + 49f * g.u, cell.right - 14f * g.u, cell.bottom - 2f * g.u)))
+                hits.add(Hit(H_APP_MUTE, app.pid.toString(), RectF(cell.right - 44f * uu, cell.top + 2f * uu, cell.right - 4f * uu, cell.top + 38f * uu)))
+                hits.add(Hit(H_APP, app.pid.toString(), RectF(cell.left + 14f * uu, cell.top + 36f * uu, cell.right - 14f * uu, cell.bottom - 2f * uu)))
             }
         }
     }
@@ -300,7 +307,7 @@ class IslandView(context: Context) : View(context) {
         startAnim()
         listener?.onIslandExpanded(finalRect())
         handler.removeCallbacks(ticker)
-        handler.postDelayed(ticker, 250)
+        handler.postDelayed(ticker, 70)
         invalidate()
     }
 
@@ -375,7 +382,6 @@ class IslandView(context: Context) : View(context) {
     fun onHostCursor(x: Float, y: Float, visible: Boolean) {
         lastCursorX = x
         lastCursorY = y
-        lastCursorVisible = visible
         if (width == 0) return
         val inZone = visible && zoneRect().contains(x, y)
         val inPanel = visible && finalRect().contains(x, y)
@@ -441,7 +447,6 @@ class IslandView(context: Context) : View(context) {
         val x = event.x
         val y = event.y
         if (state == St.EXPANDED && event.actionMasked == MotionEvent.ACTION_DOWN && !finalRect().contains(x, y)) {
-            // Tapping outside the open panel collapses it and lets the same tap reach the UI underneath.
             collapseNow()
             return false
         }
@@ -713,34 +718,65 @@ class IslandView(context: Context) : View(context) {
         invalidate()
     }
 
-    // ------------------------------------------------------------------ rendering
-    override fun onDraw(c: Canvas) {
-        super.onDraw(c)
-        if (width == 0) return
-        val t = expand
-        if (t <= 0.001f) return
-        val uu = u()
-        val cur = currentRect()
-        val p = finalRect()
-        val rad = PILL_H * uu / 2f + (46f * uu - PILL_H * uu / 2f) * easeOutCubic(t.coerceIn(0f, 1f))
-        val a = min(1f, t * 2.6f)
+    // ------------------------------------------------------------------ liquid glass rendering
+    private fun withAlpha(color: Int, a: Float): Int {
+        val aa = (Color.alpha(color) * a.coerceIn(0f, 1f)).toInt()
+        return (color and 0x00FFFFFF) or (aa shl 24)
+    }
 
-        // drop shadow
+    private fun glassFill(c: Canvas, rect: RectF, rad: Float, uu: Float, alpha: Float, active: Boolean, hot: Boolean) {
         fillPaint.shader = null
         fillPaint.alpha = 255
-        fillPaint.color = Color.argb((150 * a).toInt(), 0, 0, 0)
-        c.drawRoundRect(RectF(cur.left - 2f * uu, cur.top + 9f * uu, cur.right + 2f * uu, cur.bottom + 13f * uu), rad + 2f * uu, rad + 2f * uu, fillPaint)
+        if (active) {
+            fillPaint.shader = LinearGradient(rect.left, rect.top, rect.right, rect.bottom,
+                intArrayOf(withAlpha(0xFFEE0039.toInt(), alpha), withAlpha(0xFFB3002B.toInt(), alpha), withAlpha(0xFF54091B.toInt(), alpha)),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            c.drawRoundRect(rect, rad, rad, fillPaint)
+            fillPaint.shader = null
+            c.save()
+            val clip = Path()
+            clip.addRoundRect(rect, rad, rad, Path.Direction.CW)
+            c.clipPath(clip)
+            fillPaint.shader = LinearGradient(rect.left, rect.top, rect.left, rect.bottom,
+                intArrayOf(withAlpha(0x66FFFFFF, alpha), withAlpha(0x0AFFFFFF, alpha), 0x00FFFFFF),
+                floatArrayOf(0f, 0.42f, 1f), Shader.TileMode.CLAMP)
+            fillPaint.alpha = 255
+            c.drawRect(rect, fillPaint)
+            fillPaint.shader = null
+            c.restore()
+        } else {
+            fillPaint.shader = LinearGradient(rect.left, rect.top, rect.right, rect.bottom,
+                intArrayOf(withAlpha(if (hot) 0x40FFFFFF else 0x24FFFFFF, alpha), withAlpha(0x0FFFFFFF, alpha), withAlpha(if (hot) 0x1AFFFFFF else 0x09FFFFFF, alpha)),
+                floatArrayOf(0f, 0.48f, 1f), Shader.TileMode.CLAMP)
+            c.drawRoundRect(rect, rad, rad, fillPaint)
+            fillPaint.shader = null
+        }
+        borderPaint.pathEffect = null
+        borderPaint.shader = LinearGradient(rect.left, rect.top, rect.right, rect.bottom,
+            intArrayOf(withAlpha(if (active) 0x99FFFFFF.toInt() else if (hot) 0x80FFFFFF.toInt() else 0x4DFFFFFF, alpha), withAlpha(0x14FFFFFF, alpha), withAlpha(if (active) 0x55FFFFFF else 0x33FFFFFF, alpha)),
+            floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+        borderPaint.strokeWidth = 1.05f * uu
+        c.drawRoundRect(rect, rad, rad, borderPaint)
+        borderPaint.shader = null
+    }
 
-        // obsidian / burgundy body
-        bgPaint.shader = LinearGradient(
-            cur.left, cur.top, cur.right, cur.bottom,
+    private fun drawLiquidPanel(c: Canvas, cur: RectF, rad: Float, uu: Float, alpha: Float) {
+        // soft layered shadow
+        fillPaint.shader = null
+        for (i in 0..2) {
+            val grow = (i * 0.9f + 0.4f) * uu
+            fillPaint.alpha = 255
+            fillPaint.color = Color.argb(((34 - i * 9) * alpha).toInt(), 0, 0, 0)
+            c.drawRoundRect(RectF(cur.left - grow, cur.top + (6f + i * 4f) * uu, cur.right + grow, cur.bottom + (10f + i * 5f) * uu), rad + grow, rad + grow, fillPaint)
+        }
+        // smoked glass body
+        bgPaint.shader = LinearGradient(cur.left, cur.top, cur.right, cur.bottom,
             intArrayOf(
-                Color.argb((255 * a).toInt(), 30, 19, 24),
-                Color.argb((252 * a).toInt(), 15, 10, 13),
-                Color.argb((252 * a).toInt(), 25, 9, 15)
+                Color.argb((224 * alpha).toInt(), 28, 25, 34),
+                Color.argb((210 * alpha).toInt(), 12, 11, 17),
+                Color.argb((222 * alpha).toInt(), 25, 13, 20)
             ),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
-        )
+            floatArrayOf(0f, 0.52f, 1f), Shader.TileMode.CLAMP)
         c.drawRoundRect(cur, rad, rad, bgPaint)
         bgPaint.shader = null
 
@@ -748,46 +784,99 @@ class IslandView(context: Context) : View(context) {
         val clip = Path()
         clip.addRoundRect(cur, rad, rad, Path.Direction.CW)
         c.clipPath(clip)
-        fillPaint.shader = RadialGradient(
-            cur.left + cur.width() * 0.08f, cur.top, maxOf(cur.width() * 0.72f, 1f),
-            intArrayOf(Color.argb((78 * a).toInt(), 238, 0, 57), Color.argb((18 * a).toInt(), 180, 0, 44), 0x00000000),
-            floatArrayOf(0f, 0.48f, 1f), Shader.TileMode.CLAMP
-        )
+
+        // slowly drifting liquid-light caustics
+        val phase = (SystemClock.uptimeMillis() % 14000L) / 14000f * 6.2831855f
+        val w = cur.width()
+        val h = cur.height()
+        val b1x = cur.left + w * (0.16f + 0.055f * sin(phase))
+        val b1y = cur.top + h * (0.04f + 0.09f * cos(phase * 1.25f))
+        fillPaint.shader = RadialGradient(b1x, b1y, w * 0.44f,
+            intArrayOf(Color.argb((76 * alpha).toInt(), 255, 255, 255), Color.argb((18 * alpha).toInt(), 255, 255, 255), 0x00FFFFFF),
+            floatArrayOf(0f, 0.46f, 1f), Shader.TileMode.CLAMP)
+        fillPaint.alpha = 255
+        c.drawRect(cur, fillPaint)
+        val b2x = cur.right - w * (0.12f + 0.06f * cos(phase * 0.9f + 0.6f))
+        val b2y = cur.bottom - h * (0.02f + 0.12f * sin(phase * 1.1f + 1.2f))
+        fillPaint.shader = RadialGradient(b2x, b2y, w * 0.36f,
+            intArrayOf(Color.argb((58 * alpha).toInt(), 255, 59, 102), Color.argb((14 * alpha).toInt(), 124, 15, 41), 0x0054091B),
+            floatArrayOf(0f, 0.44f, 1f), Shader.TileMode.CLAMP)
+        fillPaint.alpha = 255
+        c.drawRect(cur, fillPaint)
+        val b3x = cur.left + w * (0.60f + 0.08f * sin(phase * 0.7f + 2f))
+        val b3y = cur.top + h * (0.78f + 0.10f * cos(phase * 0.8f))
+        fillPaint.shader = RadialGradient(b3x, b3y, w * 0.30f,
+            intArrayOf(Color.argb((26 * alpha).toInt(), 186, 224, 255), 0x00B8DCFF),
+            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
         fillPaint.alpha = 255
         c.drawRect(cur, fillPaint)
         fillPaint.shader = null
-        fillPaint.shader = LinearGradient(
-            cur.left, cur.top, cur.left, cur.bottom,
-            intArrayOf(0x16FFFFFF, 0x00FFFFFF), floatArrayOf(0f, 0.45f), Shader.TileMode.CLAMP
-        )
+
+        // frosted top sheet (glass thickness)
+        fillPaint.shader = LinearGradient(cur.left, cur.top, cur.left, cur.bottom,
+            intArrayOf(Color.argb((96 * alpha).toInt(), 255, 255, 255), Color.argb((22 * alpha).toInt(), 255, 255, 255), 0x00FFFFFF),
+            floatArrayOf(0f, 0.30f, 0.62f), Shader.TileMode.CLAMP)
         fillPaint.alpha = 255
         c.drawRect(cur, fillPaint)
         fillPaint.shader = null
         c.restore()
 
-        borderPaint.color = Color.argb((105 * a).toInt(), 255, 255, 255)
+        // refractive rim + crisp specular edge
+        borderPaint.pathEffect = null
+        borderPaint.shader = LinearGradient(cur.left, cur.top, cur.right, cur.bottom,
+            intArrayOf(Color.argb((190 * alpha).toInt(), 255, 255, 255), Color.argb((54 * alpha).toInt(), 255, 255, 255),
+                Color.argb((20 * alpha).toInt(), 255, 255, 255), Color.argb((104 * alpha).toInt(), 255, 255, 255)),
+            floatArrayOf(0f, 0.32f, 0.58f, 1f), Shader.TileMode.CLAMP)
         borderPaint.strokeWidth = 1.5f * uu
-        c.drawRoundRect(RectF(cur.left + 0.8f * uu, cur.top + 0.8f * uu, cur.right - 0.8f * uu, cur.bottom - 0.8f * uu), rad, rad, borderPaint)
-        borderPaint.color = Color.argb((40 * a).toInt(), 255, 255, 255)
+        c.drawRoundRect(RectF(cur.left + 0.75f * uu, cur.top + 0.75f * uu, cur.right - 0.75f * uu, cur.bottom - 0.75f * uu), rad, rad, borderPaint)
+        borderPaint.shader = LinearGradient(cur.left, cur.top, cur.right, cur.top,
+            intArrayOf(Color.argb((150 * alpha).toInt(), 255, 255, 255), Color.argb((20 * alpha).toInt(), 255, 255, 255)),
+            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
         borderPaint.strokeWidth = 1.0f * uu
-        c.drawRoundRect(RectF(cur.left + 4.0f * uu, cur.top + 4.0f * uu, cur.right - 4.0f * uu, cur.bottom - 4.0f * uu), (rad - 3.5f * uu).coerceAtLeast(2f), (rad - 3.5f * uu).coerceAtLeast(2f), borderPaint)
+        val inset = 4f * uu
+        c.drawRoundRect(RectF(cur.left + inset, cur.top + inset, cur.right - inset, cur.bottom - inset), (rad - inset).coerceAtLeast(2f), (rad - inset).coerceAtLeast(2f), borderPaint)
+        borderPaint.shader = null
+    }
+
+    private fun drawSliderCard(
+        c: Canvas, g: Geo, card: RectF, uu: Float, alpha: Float, label: String, value: String, icon: Int,
+        track: RectF, frac: Float, dim: Boolean, hot: Boolean
+    ) {
+        glassFill(c, card, 22f * uu, uu, alpha, false, hot)
+        Icons.draw(c, icon, card.left + 22f * uu, card.top + 25f * uu, 15f * uu, if (dim) withAlpha(Palette.PINK, alpha) else withAlpha(Palette.TEXT_DIM, alpha), 1.7f * uu)
+        Art.textC(c, label, card.left + 36f * uu, card.top + 25f * uu, 9.6f * uu, withAlpha(Palette.TEXT_DIM, alpha), Fonts.monoMedium, spacing = 0.1f)
+        Art.textC(c, value, card.right - 18f * uu, card.top + 26f * uu, 23f * uu, withAlpha(if (dim) Palette.TEXT_DIM else Palette.TEXT, alpha), Fonts.semi, Paint.Align.RIGHT, -0.02f)
+        Art.slider(c, track, frac, uu, active = true, dim = dim)
+    }
+
+    override fun onDraw(c: Canvas) {
+        super.onDraw(c)
+        if (width == 0) return
+        val t = expand
+        if (t <= 0.001f) return
+        val uu = u()
+        val cur = currentRect()
+        val rad = PILL_H * uu / 2f + (30f * uu - PILL_H * uu / 2f) * easeOutCubic(t.coerceIn(0f, 1f))
+        val a = min(1f, t * 2.6f)
+
+        drawLiquidPanel(c, cur, rad, uu, a)
 
         // collapsed pill identity
         val pillA = (1f - t / 0.44f).coerceIn(0f, 1f)
         if (pillA > 0.01f) {
             val cx = cur.centerX()
             val cy = cur.top + PILL_H * uu / 2f
-            Art.mark(c, cx - 92f * uu, cy - 11f * uu, 22f * uu, Color.argb((255 * pillA).toInt(), 255, 255, 255), 2.6f * uu)
-            Art.textC(c, "LIMITLESS", cx - 60f * uu, cy, 17f * uu, Color.argb((255 * pillA).toInt(), 255, 255, 255), Fonts.semi, spacing = 0.12f)
-            Art.dot(c, cx + 100f * uu, cy, 3.5f * uu, Color.argb((255 * pillA).toInt(), 255, 177, 196))
-            // tiny live/status dot when connected
-            if (AppState.controlConnected) Art.dot(c, cx + 112f * uu, cy, 2.4f * uu, Color.argb((170 * pillA).toInt(), 255, 255, 255))
+            Art.mark(c, cx - 68f * uu, cy - 8.5f * uu, 17f * uu, withAlpha(Color.WHITE, pillA), 2.1f * uu)
+            Art.textC(c, "LIMITLESS", cx - 44f * uu, cy, 13.5f * uu, withAlpha(Color.WHITE, pillA), Fonts.semi, spacing = 0.14f)
+            Art.dot(c, cx + 66f * uu, cy, 3.0f * uu, withAlpha(Palette.PINK, pillA))
+            if (AppState.controlConnected) Art.dot(c, cx + 77f * uu, cy, 2.2f * uu, withAlpha(Color.WHITE, 0.68f * pillA))
         }
 
-        // expanded content
         val ca = ((t - 0.46f) / 0.38f).coerceIn(0f, 1f)
         if (ca > 0.01f) {
             c.save()
+            val clip = Path()
+            clip.addRoundRect(cur, rad, rad, Path.Direction.CW)
             c.clipPath(clip)
             c.saveLayerAlpha(cur, (ca * 255).toInt())
             drawPanelContent(c, Geo(), uu)
@@ -802,49 +891,61 @@ class IslandView(context: Context) : View(context) {
         val mode = modeProvider()
 
         // header: brand + live status
-        val hy = p.top + 46f * uu
-        Art.mark(c, g.innerL, hy - 14f * uu, 28f * uu, Palette.ACCENT_BRIGHT, 2.8f * uu)
-        Art.textC(c, "LIMITLESS", g.innerL + 40f * uu, hy, 24f * uu, Palette.TEXT, Fonts.semi, spacing = 0.06f)
+        val hy = g.headerCy
+        Art.mark(c, g.innerL, hy - 9f * uu, 18f * uu, Palette.ACCENT_BRIGHT, 2.0f * uu)
+        Art.textC(c, "LIMITLESS", g.innerL + 26f * uu, hy, 15.5f * uu, Palette.TEXT, Fonts.semi, spacing = 0.12f)
         val resultFresh = SystemClock.uptimeMillis() < resultUntil && resultText.isNotEmpty()
         val status = if (resultFresh) resultText.uppercase(Locale.US) else statusLine()
         val statusCol = if (resultFresh) (if (resultOk) Palette.PINK else Palette.ERROR) else Palette.TEXT_DIM
-        val sw = min(Art.measure(status, 13.5f * uu, Fonts.mono, 0.08f), g.innerW - 340f * uu)
-        val shown = Art.fit(status, 13.5f * uu, Fonts.mono, 0.08f, g.innerW - 340f * uu)
+        val maxStatusW = g.innerW - 190f * uu
+        val shown = Art.fit(status, 9.8f * uu, Fonts.mono, 0.08f, maxStatusW)
+        val sw = Art.measure(shown, 9.8f * uu, Fonts.mono, 0.08f)
         val live = AppState.controlConnected
-        Art.dot(c, g.innerR - min(sw, Art.measure(shown, 13.5f * uu, Fonts.mono, 0.08f)) - 16f * uu, hy, 4.2f * uu, if (live) Palette.PINK else Palette.TEXT_FAINT)
-        Art.textC(c, shown, g.innerR, hy, 13.5f * uu, statusCol, Fonts.mono, Paint.Align.RIGHT, 0.08f)
+        Art.dot(c, g.innerR - sw - 12f * uu, hy, 3.2f * uu, if (live) Palette.PINK else Palette.TEXT_FAINT)
+        Art.textC(c, shown, g.innerR, hy, 9.8f * uu, statusCol, Fonts.mono, Paint.Align.RIGHT, 0.08f)
 
-        // mode segmented rail
-        Art.inset(c, g.tabR, 26f * uu, uu, 0xFF171114.toInt(), Palette.LINE_SOFT)
-        val segW = g.tabR.width() / 3f
-        val labels = arrayOf("DISPLAY", "PERFORMANCE", "DECK")
-        for (i in 0..2) {
-            val r = RectF(g.tabR.left + i * segW + 4f * uu, g.tabR.top + 4f * uu, g.tabR.left + (i + 1) * segW - 4f * uu, g.tabR.bottom - 4f * uu)
-            val selected = i == mode
-            val hot = hoverHit?.let { it.kind == H_MODE && it.value == i.toString() } == true ||
-                downHit?.let { it.kind == H_MODE && it.value == i.toString() } == true
+        // mode glass switch: DISPLAY / DECK (only switch location)
+        val vals = modeValues()
+        val labels = modeLabels()
+        // soft glass track
+        glassFill(c, g.tabR, g.tabR.height() / 2f, uu, 1f, false, false)
+        val segW = g.tabR.width() / 2f
+        for (i in 0..1) {
+            val r = RectF(g.tabR.left + i * segW + 3f * uu, g.tabR.top + 3f * uu, g.tabR.left + (i + 1) * segW - 3f * uu, g.tabR.bottom - 3f * uu)
+            val selected = vals[i] == mode
+            val hot = hoverHit?.let { it.kind == H_MODE && it.value == vals[i].toString() } == true ||
+                downHit?.let { it.kind == H_MODE && it.value == vals[i].toString() } == true
             if (selected) {
-                fillPaint.shader = LinearGradient(r.left, r.top, r.right, r.bottom, intArrayOf(0xFFFFFFFF.toInt(), 0xFFEDE4E7.toInt()), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
-                fillPaint.alpha = 255
-                c.drawRoundRect(r, 22f * uu, 22f * uu, fillPaint)
+                // luminous frosted white glass selection
                 fillPaint.shader = null
+                fillPaint.alpha = 255
+                fillPaint.color = Color.argb(70, 255, 255, 255)
+                c.drawRoundRect(RectF(r.left, r.top + 2f * uu, r.right, r.bottom + 2f * uu), r.height() / 2f, r.height() / 2f, fillPaint)
+                fillPaint.shader = LinearGradient(r.left, r.top, r.right, r.bottom,
+                    intArrayOf(0xFAFFFFFF.toInt(), 0xF1ECE2E6.toInt(), 0xE2D9CBD2.toInt()),
+                    floatArrayOf(0f, 0.52f, 1f), Shader.TileMode.CLAMP)
+                fillPaint.alpha = 255
+                c.drawRoundRect(r, r.height() / 2f, r.height() / 2f, fillPaint)
+                fillPaint.shader = null
+                borderPaint.color = 0xAAFFFFFF.toInt()
+                borderPaint.shader = null
+                borderPaint.strokeWidth = 1.0f * uu
+                c.drawRoundRect(r, r.height() / 2f, r.height() / 2f, borderPaint)
             } else if (hot) {
-                Art.inset(c, r, 22f * uu, uu, 0xFF2A1B22.toInt(), Palette.LINE)
+                glassFill(c, r, r.height() / 2f, uu, 1f, false, true)
             }
-            Art.textC(
-                c, labels[i], r.centerX(), r.centerY(), 15.5f * uu,
+            Art.textC(c, labels[i], r.centerX(), r.centerY(), 12.2f * uu,
                 if (selected) 0xFF171013.toInt() else if (hot) Palette.TEXT else Palette.TEXT_DIM,
-                if (selected) Fonts.monoMedium else Fonts.mono, Paint.Align.CENTER, 0.1f
-            )
+                if (selected) Fonts.monoMedium else Fonts.mono, Paint.Align.CENTER, 0.14f)
         }
 
-        // ---------------- slider cards
+        // ---------------- slider glass cards
         val masterVal = if (dragKind == H_MASTER) dragVal else AppState.masterVolume
         val muted = AppState.masterMuted
         val masterKnown = AppState.masterKnown || dragKind == H_MASTER
-        drawSliderCard(c, g, g.masterCard, uu, "MASTER VOLUME", if (masterKnown) "$masterVal%" else "--%",
-            if (muted) Icons.MUTE else Icons.VOLUME, Palette.PINK.takeIf { muted } ?: Palette.TEXT_DIM, g.masterTrack,
-            if (masterKnown) masterVal / 100f else 0f, dim = muted)
+        val masterHot = hoverHit?.kind == H_MASTER || downHit?.kind == H_MASTER
+        drawSliderCard(c, g, g.masterCard, uu, 1f, "MASTER", if (masterKnown) "$masterVal%" else "--%",
+            if (muted) Icons.MUTE else Icons.VOLUME, g.masterTrack, if (masterKnown) masterVal / 100f else 0f, muted, masterHot)
         // mute button
         val mHot = hoverHit?.kind == H_MUTE_MASTER || downHit?.kind == H_MUTE_MASTER
         if (muted) {
@@ -853,144 +954,111 @@ class IslandView(context: Context) : View(context) {
             fillPaint.alpha = 255
             c.drawCircle(g.muteCx, g.muteCy, g.muteR, fillPaint)
             fillPaint.shader = null
+            borderPaint.color = 0x88FFFFFF.toInt()
         } else {
-            fillPaint.color = if (mHot) 0xFF33222A.toInt() else 0xFF231920.toInt()
-            fillPaint.alpha = 255
-            c.drawCircle(g.muteCx, g.muteCy, g.muteR, fillPaint)
-            borderPaint.color = Palette.LINE
-            borderPaint.strokeWidth = 1.2f * uu
-            c.drawCircle(g.muteCx, g.muteCy, g.muteR, borderPaint)
-        }
-        Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, g.muteCx, g.muteCy, 22f * uu, Palette.TEXT, 2.0f * uu)
-
-        // mixer toggle button
-        val mxHot = hoverHit?.kind == H_MIXER_TOGGLE || downHit?.kind == H_MIXER_TOGGLE
-        if (mixerTarget) {
-            fillPaint.shader = LinearGradient(g.mixerBtn.left, g.mixerBtn.top, g.mixerBtn.right, g.mixerBtn.bottom,
-                intArrayOf(0xFF7C0F29.toInt(), 0xFF3B0A17.toInt()), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
-            fillPaint.alpha = 255
-            c.drawRoundRect(g.mixerBtn, 19f * uu, 19f * uu, fillPaint)
             fillPaint.shader = null
-            borderPaint.color = 0x55FFFFFF
-        } else {
-            fillPaint.color = if (mxHot) 0xFF31212A.toInt() else 0xFF21171D.toInt()
             fillPaint.alpha = 255
-            c.drawRoundRect(g.mixerBtn, 19f * uu, 19f * uu, fillPaint)
-            borderPaint.color = Palette.LINE
+            fillPaint.color = if (mHot) 0xFF3D2B34.toInt() else 0x33FFFFFF
+            c.drawCircle(g.muteCx, g.muteCy, g.muteR, fillPaint)
+            borderPaint.shader = null
+            borderPaint.color = if (mHot) 0x88FFFFFF.toInt() else 0x40FFFFFF
         }
-        borderPaint.strokeWidth = 1.2f * uu
-        c.drawRoundRect(g.mixerBtn, 19f * uu, 19f * uu, borderPaint)
-        val mixLbl = "MIXER"
-        val chevCx = g.mixerBtn.right - 18f * uu
-        Art.textC(c, mixLbl, g.mixerBtn.left + 15f * uu, g.mixerBtn.centerY(), 12.5f * uu, if (mixerTarget) Palette.TEXT else Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.1f)
+        borderPaint.strokeWidth = 1.0f * uu
+        c.drawCircle(g.muteCx, g.muteCy, g.muteR, borderPaint)
+        Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, g.muteCx, g.muteCy, 15f * uu, Palette.TEXT, 1.8f * uu)
+
+        // mixer glass pill toggle
+        val mxHot = hoverHit?.kind == H_MIXER_TOGGLE || downHit?.kind == H_MIXER_TOGGLE
+        glassFill(c, g.mixerBtn, g.mixerBtn.height() / 2f, uu, 1f, mixerTarget, mxHot)
+        val mixTxt = "MIX"
+        val chevCx = g.mixerBtn.right - 14f * uu
+        Art.textC(c, mixTxt, g.mixerBtn.left + 14f * uu, g.mixerBtn.centerY(), 9.6f * uu, if (mixerTarget) Palette.ON_GRADIENT else Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.1f)
         c.save()
         c.rotate(180f * mixer.coerceIn(0f, 1f), chevCx, g.mixerBtn.centerY())
-        Icons.draw(c, Icons.CHEVRON, chevCx, g.mixerBtn.centerY(), 14f * uu, if (mixerTarget) Palette.TEXT else Palette.TEXT_DIM, 2.2f * uu)
+        Icons.draw(c, Icons.CHEVRON, chevCx, g.mixerBtn.centerY(), 12f * uu, if (mixerTarget) Palette.ON_GRADIENT else Palette.TEXT_DIM, 1.9f * uu)
         c.restore()
 
-        // brightness card
+        // brightness glass card
         val brightVal = if (dragKind == H_BRIGHT) dragVal else AppState.tabletBrightness
-        drawSliderCard(c, g, g.brightCard, uu, "TABLET BRIGHTNESS", "$brightVal%", Icons.BRIGHTNESS, Palette.TEXT_DIM,
-            g.brightTrack, brightVal / 100f, dim = false)
+        val brightHot = hoverHit?.kind == H_BRIGHT || downHit?.kind == H_BRIGHT
+        drawSliderCard(c, g, g.brightCard, uu, 1f, "BRIGHTNESS", "$brightVal%", Icons.BRIGHTNESS,
+            g.brightTrack, brightVal / 100f, false, brightHot)
 
-        // ---------------- quick action tiles
+        // ---------------- quick action glass tiles
         val quicks = quickItems()
         for ((i, q) in quicks.withIndex()) {
             val r = g.quickRect(i)
             val active = q.activeKind == 1
             val hot = hoverHit?.let { it.kind == H_QUICK && it.value == i.toString() } == true
             val pressed = downHit?.let { it.kind == H_QUICK && it.value == i.toString() } == true
-            if (active) {
-                fillPaint.shader = LinearGradient(r.left, r.top, r.right, r.bottom,
-                    intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
-                    floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
-                fillPaint.alpha = 255
-                c.drawRoundRect(r, 26f * uu, 26f * uu, fillPaint)
-                fillPaint.shader = null
-                borderPaint.color = 0x55FFFFFF
-            } else {
-                fillPaint.shader = null
-                fillPaint.alpha = 255
-                fillPaint.color = if (pressed) 0xFF33222A.toInt() else if (hot) 0xFF291C23.toInt() else 0xFF1A1217.toInt()
-                c.drawRoundRect(r, 26f * uu, 26f * uu, fillPaint)
-                borderPaint.color = if (hot || pressed) 0x44FFFFFF else Palette.LINE_SOFT
-            }
-            borderPaint.strokeWidth = 1.2f * uu
-            c.drawRoundRect(r, 26f * uu, 26f * uu, borderPaint)
+            glassFill(c, r, 18f * uu, uu, 1f, active, hot || pressed)
             val iconCol = if (active) Palette.ON_GRADIENT else if (hot || pressed) Palette.TEXT else Palette.TEXT_DIM
-            Icons.draw(c, q.icon, r.centerX(), r.top + 46f * uu, 34f * uu, iconCol, 2.2f * uu)
-            Art.textC(c, q.label, r.centerX(), r.top + 94f * uu, 13.5f * uu, if (active) Palette.ON_GRADIENT else Palette.TEXT, Fonts.monoMedium, Paint.Align.CENTER, 0.08f)
-            val sub = Art.fit(q.sub, 10.5f * uu, Fonts.mono, 0.08f, r.width() - 16f * uu)
-            Art.textC(c, sub, r.centerX(), r.top + 118f * uu, 10.5f * uu, if (active) Palette.ON_GRADIENT_DIM else Palette.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.08f)
+            Icons.draw(c, q.icon, r.centerX(), r.top + 26f * uu, 21f * uu, iconCol, 1.85f * uu)
+            Art.textC(c, q.label, r.centerX(), r.top + 51f * uu, 9.4f * uu, if (active) Palette.ON_GRADIENT else if (hot) Palette.TEXT else Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.CENTER, 0.05f)
+            val sub = Art.fit(q.sub, 8.4f * uu, Fonts.mono, 0.06f, r.width() - 12f * uu)
+            Art.textC(c, sub, r.centerX(), r.top + 65f * uu, 8.4f * uu, if (active) Palette.ON_GRADIENT_DIM else Palette.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.06f)
         }
 
-        // ---------------- expandable per-app mixer
+        // ---------------- expandable glass app mixer
         if (mixer > 0.001f) {
             val ma = mixer.coerceIn(0f, 1f)
             c.saveLayerAlpha(RectF(p.left, g.dividerY - 4f * uu, p.right, p.top + (BASE_H + MIXER_H) * uu), (ma * 255).toInt())
-            Art.hr(c, g.innerL, g.innerR, g.dividerY, Palette.LINE_SOFT, 1.2f * uu)
-            Art.textC(c, "APP AUDIO MIXER", g.innerL + 4f * uu, g.mixerHeaderCy, 13.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
+            Art.hr(c, g.innerL, g.innerR, g.dividerY, 0x33FFFFFF, 1.0f * uu)
+            Art.textC(c, "APP AUDIO", g.innerL + 4f * uu, g.mixerHeaderCy, 10.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
             val apps = mixerApps()
             val info = if (apps.isEmpty()) "NO ACTIVE APPS" else if (apps.size > 4) "${apps.size} APPS  +${apps.size - 4} MORE" else "${apps.size} APPS"
-            Art.textC(c, info, g.innerR - 4f * uu, g.mixerHeaderCy, 11.5f * uu, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.12f)
+            Art.textC(c, info, g.innerR - 4f * uu, g.mixerHeaderCy, 9.2f * uu, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.12f)
             if (apps.isEmpty()) {
                 val areaTop = g.gridTop
-                val areaBottom = p.top + (BASE_H + MIXER_H - 18f) * uu
-                Art.textC(c, "NO ACTIVE AUDIO APPS", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f - 12f * uu, 18f * uu, Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.CENTER, 0.14f)
-                Art.textC(c, "AUDIO PLAYING ON THE PC APPEARS HERE", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f + 18f * uu, 11.5f * uu, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.1f)
+                val areaBottom = p.top + (BASE_H + MIXER_H - 16f) * uu
+                glassFill(c, RectF(g.innerL, areaTop, g.innerR, areaBottom), 20f * uu, uu, 1f, false, false)
+                Art.textC(c, "NO ACTIVE AUDIO APPS", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f - 8f * uu, 12.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.CENTER, 0.12f)
+                Art.textC(c, "PLAY AUDIO ON THE PC", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f + 12f * uu, 9.2f * uu, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.1f)
             } else {
                 val now = SystemClock.uptimeMillis()
                 for ((idx, app) in apps.take(4).withIndex()) {
-                    val cell = g.appCellRect(idx)
-                    drawMixerCell(c, g, cell, app, uu, now)
+                    drawMixerCell(c, g, g.appCellRect(idx), app, uu, now)
                 }
             }
             c.restore()
         }
     }
 
-    private fun drawSliderCard(
-        c: Canvas, g: Geo, card: RectF, uu: Float, label: String, value: String, icon: Int, iconColor: Int,
-        track: RectF, frac: Float, dim: Boolean
-    ) {
-        Art.inset(c, card, 26f * uu, uu, 0xFF1A1216.toInt(), Palette.LINE_SOFT)
-        Icons.draw(c, icon, card.left + 38f * uu, card.top + 46f * uu, 28f * uu, iconColor, 2.0f * uu)
-        Art.text(c, label, card.left + 66f * uu, card.top + 37f * uu, 13f * uu, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.12f)
-        Art.text(c, value, card.left + 66f * uu, card.top + 74f * uu, 31f * uu, if (dim) Palette.TEXT_DIM else Palette.TEXT, Fonts.semi, spacing = -0.01f)
-        Art.slider(c, track, frac, uu, active = true, dim = dim)
-    }
-
     private fun drawMixerCell(c: Canvas, g: Geo, cell: RectF, app: MixerApp, uu: Float, now: Long) {
-        Art.inset(c, cell, 20f * uu, uu, 0xFF1A1216.toInt(), Palette.LINE_SOFT)
-        drawAppIcon(c, cell.left + 38f * uu, cell.top + 37f * uu, 38f * uu, app, uu)
-        val name = Art.fit(app.name, 16f * uu, Fonts.medium, 0f, cell.width() - 72f * uu - 124f * uu)
-        Art.textC(c, name, cell.left + 68f * uu, cell.top + 32f * uu, 16f * uu, Palette.TEXT, Fonts.medium)
-        if (app.active) Art.dot(c, cell.left + 68f * uu - 9f * uu, cell.top + 32f * uu, 3f * uu, Palette.ACCENT_BRIGHT)
+        val hot = hoverHit?.let { it.kind == H_APP && it.value == app.pid.toString() } == true
+        glassFill(c, cell, 20f * uu, uu, 1f, false, hot)
+        drawAppIcon(c, cell.left + 25f * uu, cell.top + 20f * uu, 25f * uu, app, uu)
+        val nameMax = cell.width() - 46f * uu - 92f * uu
+        val name = Art.fit(app.name, 12f * uu, Fonts.medium, 0f, nameMax)
+        Art.textC(c, name, cell.left + 44f * uu, cell.top + 19f * uu, 12f * uu, Palette.TEXT, Fonts.medium)
+        if (app.active) Art.dot(c, cell.left + 44f * uu - 6f * uu, cell.top + 19f * uu, 2.4f * uu, Palette.ACCENT_BRIGHT)
         val vol = when {
             dragKind == H_APP && dragPid == app.pid -> dragVal
             appOverridePid == app.pid && now < appOverrideUntil -> appOverrideVal
             else -> app.vol
         }
-        // mute button
-        val mcx = cell.right - 30f * uu
-        val mcy = cell.top + 32f * uu
-        val mr = 17f * uu
+        val mcx = cell.right - 24f * uu
+        val mcy = cell.top + 19f * uu
+        val mr = 12.5f * uu
         val mHot = hoverHit?.let { it.kind == H_APP_MUTE && it.value == app.pid.toString() } == true
         if (app.muted) {
             fillPaint.shader = LinearGradient(mcx - mr, mcy - mr, mcx + mr, mcy + mr, intArrayOf(Palette.ACCENT, Palette.BURGUNDY), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
             fillPaint.alpha = 255
             c.drawCircle(mcx, mcy, mr, fillPaint)
             fillPaint.shader = null
+            borderPaint.color = 0x88FFFFFF.toInt()
         } else {
-            fillPaint.color = if (mHot) 0xFF34232B.toInt() else 0xFF241A20.toInt()
+            fillPaint.shader = null
             fillPaint.alpha = 255
+            fillPaint.color = if (mHot) 0xFF3D2B34.toInt() else 0x33FFFFFF
             c.drawCircle(mcx, mcy, mr, fillPaint)
-            borderPaint.color = Palette.LINE_SOFT
-            borderPaint.strokeWidth = 1.1f * uu
-            c.drawCircle(mcx, mcy, mr, borderPaint)
+            borderPaint.shader = null
+            borderPaint.color = if (mHot) 0x88FFFFFF.toInt() else 0x3DFFFFFF
         }
-        Icons.draw(c, if (app.muted) Icons.MUTE else Icons.VOLUME, mcx, mcy, 18f * uu, Palette.TEXT, 2.0f * uu)
-        Art.textC(c, "$vol%", cell.right - 56f * uu, cell.top + 32f * uu, 13f * uu, if (app.muted) Palette.TEXT_FAINT else Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.RIGHT, 0.04f)
+        borderPaint.strokeWidth = 1.0f * uu
+        c.drawCircle(mcx, mcy, mr, borderPaint)
+        Icons.draw(c, if (app.muted) Icons.MUTE else Icons.VOLUME, mcx, mcy, 13.5f * uu, Palette.TEXT, 1.7f * uu)
+        Art.textC(c, "$vol%", cell.right - 42f * uu, cell.top + 19f * uu, 10.2f * uu, if (app.muted) Palette.TEXT_FAINT else Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.RIGHT, 0.03f)
         Art.slider(c, g.appTrack(cell), vol / 100f, uu, active = true, dim = app.muted)
     }
 
@@ -998,25 +1066,25 @@ class IslandView(context: Context) : View(context) {
         val half = size / 2f
         val dst = RectF(cx - half, cy - half, cx + half, cy + half)
         val bmp: Bitmap? = AppIcons.bitmapFor(app.icon)
-        // base tile
         fillPaint.shader = null
         fillPaint.alpha = 255
-        fillPaint.color = 0xFF281C22.toInt()
-        c.drawRoundRect(dst, 11f * uu, 11f * uu, fillPaint)
+        fillPaint.color = 0x55281C22
+        c.drawRoundRect(dst, 7f * uu, 7f * uu, fillPaint)
         if (bmp != null) {
             c.save()
             val path = Path()
-            path.addRoundRect(dst, 11f * uu, 11f * uu, Path.Direction.CW)
+            path.addRoundRect(dst, 7f * uu, 7f * uu, Path.Direction.CW)
             c.clipPath(path)
             c.drawBitmap(bmp, null, dst, iconPaint)
             c.restore()
         } else {
             val ch = (app.name.firstOrNull() ?: '?').uppercaseChar().toString()
-            Art.textC(c, ch, cx, cy, 18f * uu, Palette.TEXT, Fonts.semi, Paint.Align.CENTER)
+            Art.textC(c, ch, cx, cy, 11f * uu, Palette.TEXT, Fonts.semi, Paint.Align.CENTER)
         }
-        borderPaint.color = 0x26FFFFFF
-        borderPaint.strokeWidth = 1.0f * uu
-        c.drawRoundRect(dst, 11f * uu, 11f * uu, borderPaint)
+        borderPaint.shader = null
+        borderPaint.color = 0x33FFFFFF
+        borderPaint.strokeWidth = 0.9f * uu
+        c.drawRoundRect(dst, 7f * uu, 7f * uu, borderPaint)
     }
 
     private fun statusLine(): String {
@@ -1028,8 +1096,8 @@ class IslandView(context: Context) : View(context) {
         val parts = ArrayList<String>()
         if (AppState.mode == 0) {
             parts.add(if (AppState.controlConnected || fps != null) "LIVE" else "STANDBY")
-            if (fps != null) parts.add(String.format(Locale.US, "%.1f FPS", fps))
-            if (lat != null) parts.add(String.format(Locale.US, "%.1f MS", lat))
+            if (fps != null) parts.add(String.format(Locale.US, "%.0f FPS", fps))
+            if (lat != null) parts.add(String.format(Locale.US, "%.0f MS", lat))
         } else {
             parts.add(if (AppState.controlConnected) "LINKED" else "OFFLINE")
         }

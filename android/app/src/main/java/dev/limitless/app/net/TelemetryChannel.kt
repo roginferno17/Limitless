@@ -178,11 +178,7 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
         stream.put("resets", st.resets)
         root.put("stream", stream)
         val ui = JSONObject()
-        ui.put("mode", when (AppState.mode) {
-            Proto.MODE_PERFORMANCE -> "Performance"
-            Proto.MODE_DECK -> "ControlDeck"
-            else -> "SecondaryDisplay"
-        })
+        ui.put("mode", if (AppState.mode == Proto.MODE_DECK) "ControlDeck" else "Display")
         root.put("ui", ui)
         root.put("app", JSONObject().put("version", Proto.VERSION_NAME))
         return root

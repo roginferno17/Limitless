@@ -38,6 +38,8 @@
 #include <mmreg.h>
 #include <ksmedia.h>
 #include <wrl/client.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Media.Control.h>
 
 #include "vcam/cam_shared.h"
 
@@ -81,8 +83,11 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "windowsapp.lib")
 
 using Microsoft::WRL::ComPtr;
+
+static bool mediaSeekToMs(double positionMs, std::string& msg);
 
 // ============================================================================ globals
 static const char* kSerial = "dd5697a0";
@@ -136,7 +141,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 4; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 5; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -267,7 +272,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.3.2", 5);
+            memcpy(hs + 12, "0.3.3", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -5137,6 +5142,13 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
             ok = keyTap(vk);
             msg = ok ? ("media " + k) : "media failed (SendInput blocked)";
         }
+    } else if (op == "media_seek") {
+        double posMs = 0;
+        if (!needNum("positionMs", posMs) || posMs < 0 || posMs > 604800000.0) {
+            msg = "media_seek blocked: invalid args";
+        } else {
+            ok = mediaSeekToMs(posMs, msg);
+        }
     } else if (op == "task_manager") {
         if (!noArgs()) msg = "task_manager blocked: invalid args";
         else {
@@ -5309,13 +5321,10 @@ static void controlReaderThread() {
             if (g_app.streaming.load() && g_app.mode.load() == 0 && !g_app.islandExpanded.load()) injectTouch(action, x, y);
         } else if (type == 107 && len >= 1) {
             int mode = payload[0];
-            if (mode < 0 || mode > 2) mode = 0; // Hybrid (3) removed
+            if (mode != 0 && mode != 2) mode = 0; // only Display (0) and Control Deck (2); Performance removed
             int old = g_app.mode.exchange(mode);
             if (old != mode) {
-                static const char* kModeNames[3] = {"Display", "Performance", "Control Deck"};
-                if (mode != 0) {
-                    setStatus(std::string("Tablet in ") + ((mode >= 1 && mode <= 2) ? kModeNames[mode] : "native") + " mode (native UI)");
-                }
+                if (mode == 2) setStatus("Tablet in Control Deck mode (native UI)");
                 g_wantStreaming.store(g_app.connected.load() && mode == 0);
                 PostMessageW(g_hwnd, WM_APP + 12, 0, 0); // UI thread reconciles the video worker state
             }
@@ -6844,6 +6853,108 @@ static std::string jsonEscape(const std::string& s) {
     return o;
 }
 
+// ============================================================================ media session metadata (SMTC)
+struct MediaSnapshot {
+    bool valid = false;
+    std::string title, artist, album, source, status = "none";
+    long long positionMs = 0, durationMs = 0;
+    bool canPlayPause = false, canNext = false, canPrev = false, canSeek = false;
+};
+
+static bool ensureMediaManager(winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager& mgr) {
+    if (mgr) return true;
+    try {
+        mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+        return static_cast<bool>(mgr);
+    } catch (const winrt::hresult_error& e) {
+        static bool logged = false;
+        if (!logged) { logged = true; llog("media: SMTC manager failed: " + winrt::to_string(e.message())); }
+        mgr = nullptr;
+        return false;
+    } catch (...) {
+        static bool logged = false;
+        if (!logged) { logged = true; llog("media: SMTC manager failed: unknown exception"); }
+        mgr = nullptr;
+        return false;
+    }
+}
+
+static MediaSnapshot queryMedia(winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager& mgr) {
+    MediaSnapshot m;
+    try {
+        if (!ensureMediaManager(mgr)) return m;
+        auto session = mgr.GetCurrentSession();
+        if (!session) return m;
+        auto props = session.TryGetMediaPropertiesAsync().get();
+        auto pb = session.GetPlaybackInfo();
+        auto tl = session.GetTimelineProperties();
+        auto controls = pb.Controls();
+        m.title = winrt::to_string(props.Title());
+        m.artist = winrt::to_string(props.Artist());
+        if (m.artist.empty()) m.artist = winrt::to_string(props.AlbumArtist());
+        m.album = winrt::to_string(props.AlbumTitle());
+        m.source = winrt::to_string(session.SourceAppUserModelId());
+        using St = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
+        auto st = pb.PlaybackStatus();
+        if (st == St::Playing) m.status = "playing";
+        else if (st == St::Paused) m.status = "paused";
+        else if (st == St::Changing) m.status = "changing";
+        else if (st == St::Stopped) m.status = "stopped";
+        else if (st == St::Opened) m.status = "opened";
+        else m.status = "closed";
+        auto posTicks = (tl.Position() - tl.StartTime()).count();
+        auto durTicks = (tl.EndTime() - tl.StartTime()).count();
+        m.positionMs = posTicks > 0 ? posTicks / 10000 : 0;
+        m.durationMs = durTicks > 0 ? durTicks / 10000 : 0;
+        if (m.durationMs > 0 && m.positionMs > m.durationMs) m.positionMs = m.durationMs;
+        try {
+            m.canPlayPause = controls.IsPlayPauseToggleEnabled() || controls.IsPlayEnabled() || controls.IsPauseEnabled();
+            m.canNext = controls.IsNextEnabled();
+            m.canPrev = controls.IsPreviousEnabled();
+            m.canSeek = controls.IsPlaybackPositionEnabled();
+        } catch (...) {
+            m.canPlayPause = true;
+        }
+        m.valid = true;
+    } catch (const winrt::hresult_error& e) {
+        static bool logged = false;
+        if (!logged) { logged = true; llog("media: SMTC query failed: " + winrt::to_string(e.message())); }
+        m = MediaSnapshot{};
+    } catch (...) {
+        static bool logged = false;
+        if (!logged) { logged = true; llog("media: SMTC query failed: unknown exception"); }
+        m = MediaSnapshot{};
+    }
+    return m;
+}
+
+static bool mediaSeekToMs(double positionMs, std::string& msg) {
+    bool inited = false;
+    bool ok = false;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        inited = true;
+        auto mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+        auto session = mgr ? mgr.GetCurrentSession() : nullptr;
+        if (session) {
+            auto tl = session.GetTimelineProperties();
+            auto start = tl.StartTime();
+            auto durTicks = (tl.EndTime() - start).count();
+            long long targetTicks = (long long)(positionMs * 10000.0);
+            if (durTicks > 0 && targetTicks > durTicks) targetTicks = durTicks;
+            if (targetTicks < 0) targetTicks = 0;
+            ok = session.TryChangePlaybackPositionAsync(targetTicks).get();
+        }
+    } catch (...) {
+        ok = false;
+    }
+    if (inited) {
+        try { winrt::uninit_apartment(); } catch (...) {}
+    }
+    msg = ok ? ("media seek " + std::to_string((long long)positionMs) + " ms") : "media seek unavailable";
+    return ok;
+}
+
 static std::string foregroundProcessName() {
     HWND fg = GetForegroundWindow();
     if (!fg) return "";
@@ -6868,6 +6979,14 @@ static std::string foregroundProcessName() {
 
 static void telemetryThread() {
     g_nvml.load();
+    bool winrtInited = false;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        winrtInited = true;
+    } catch (...) {
+    }
+    winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager mediaMgr{nullptr};
+    std::string lastMediaLog;
     ULARGE_INTEGER prevIdle{}, prevKernel{}, prevUser{};
     GetSystemTimes((FILETIME*)&prevIdle, (FILETIME*)&prevKernel, (FILETIME*)&prevUser);
     while (g_app.running.load() && !g_telStop.load()) {
@@ -6997,7 +7116,28 @@ static void telemetryThread() {
         json += ",\"audio\":" + audioJson;
         json += ",\"immersive\":" + std::string(g_immersive.load() ? "true" : "false");
         json += ",\"displayLock\":{\"active\":" + std::string(dlActive ? "true" : "false") + ",\"target\":\"" + jsonEscape(lockTarget) + "\"}";
-        json += ",\"teleportKey\":\"" + jsonEscape(g_tpHotkeyOk.load() ? g_tpHotkeyLabel : std::string("")) + "\"}";
+        json += ",\"teleportKey\":\"" + jsonEscape(g_tpHotkeyOk.load() ? g_tpHotkeyLabel : std::string("")) + "\"";
+        MediaSnapshot media = queryMedia(mediaMgr);
+        {
+            std::string key = media.valid ? (media.title + " | " + media.artist + " | " + media.status) : std::string("none");
+            if (key != lastMediaLog) {
+                lastMediaLog = key;
+                llog("media: " + key + (media.valid ? (" pos=" + std::to_string(media.positionMs) + "/" + std::to_string(media.durationMs)) : ""));
+            }
+        }
+        if (media.valid) {
+            json += ",\"media\":{\"title\":\"" + jsonEscape(media.title) + "\",\"artist\":\"" + jsonEscape(media.artist) +
+                    "\",\"album\":\"" + jsonEscape(media.album) + "\",\"source\":\"" + jsonEscape(media.source) +
+                    "\",\"status\":\"" + media.status + "\",\"positionMs\":" + std::to_string(media.positionMs) +
+                    ",\"durationMs\":" + std::to_string(media.durationMs) +
+                    ",\"canPlayPause\":" + (media.canPlayPause ? "true" : "false") +
+                    ",\"canNext\":" + (media.canNext ? "true" : "false") +
+                    ",\"canPrev\":" + (media.canPrev ? "true" : "false") +
+                    ",\"canSeek\":" + (media.canSeek ? "true" : "false") + "}";
+        } else {
+            json += ",\"media\":null";
+        }
+        json += "}";
         sendTelemetry(json);
         int pollTick = 0;
         for (;;) {
@@ -7008,6 +7148,9 @@ static void telemetryThread() {
             Sleep((DWORD)(remainMs > 100 ? 100 : remainMs));
             if ((++pollTick % 2) == 0) sendAudioLevel(false);
         }
+    }
+    if (winrtInited) {
+        try { winrt::uninit_apartment(); } catch (...) {}
     }
 }
 
@@ -7374,11 +7517,13 @@ static void uiBuildButtons(float w) {
     bool conn = g_app.connected.load();
     const wchar_t* primaryLabel = g_app.streaming.load() ? L"STOP STREAM" : L"LAUNCH";
     g_buttons.push_back({1, D2D1::RectF(w - 40 - 208, 104, w - 40, 160), primaryLabel, 1, true});
-    const wchar_t* modes[3] = {L"SECONDARY", L"PERFORMANCE", L"DECK"};
-    for (int i = 0; i < 3; i++) {
-        bool active = conn && g_app.mode.load() == i;
+    const wchar_t* modes[2] = {L"DISPLAY", L"DECK"};
+    const int modeIds[2] = {20, 22};
+    const int modeVals[2] = {0, 2};
+    for (int i = 0; i < 2; i++) {
+        bool active = conn && g_app.mode.load() == modeVals[i];
         float x = 40.0f + i * 176.0f;
-        g_buttons.push_back({20 + i, D2D1::RectF(x, 206, x + 176, 256), modes[i], active ? 2 : (conn ? 0 : 3), conn});
+        g_buttons.push_back({modeIds[i], D2D1::RectF(x, 206, x + 176, 256), modes[i], active ? 2 : (conn ? 0 : 3), conn});
     }
     // Resolution selector: 1920x1200 balanced (default) or 2560x1600 tablet max (native panel).
     {
@@ -7615,13 +7760,15 @@ static void uiRender() {
         }
     }
 
-    // mode rail
-    const wchar_t* modeIdx[3] = {L"01", L"02", L"03"};
-    const wchar_t* modeLbl[3] = {L"SECONDARY", L"PERFORMANCE", L"DECK"};
-    for (int i = 0; i < 3; i++) {
+    // mode rail: DISPLAY / DECK (Performance tab removed)
+    const wchar_t* modeIdx[2] = {L"01", L"02"};
+    const wchar_t* modeLbl[2] = {L"DISPLAY", L"DECK"};
+    const int modeIds[2] = {20, 22};
+    const int modeVals[2] = {0, 2};
+    for (int i = 0; i < 2; i++) {
         float x = m + i * 176.0f;
-        bool active = conn && g_app.mode.load() == i;
-        bool hot = conn && g_hotButton == (20 + i);
+        bool active = conn && g_app.mode.load() == modeVals[i];
+        bool hot = conn && g_hotButton == modeIds[i];
         drawText(modeIdx[i], D2D1::RectF(x, 212, x + 30, 240), g_fmtMonoMed.Get(), active ? bPink.Get() : bOnFaint.Get());
         ID2D1Brush* lblBrush = active ? bOn.Get() : (hot ? bOn.Get() : (conn ? bOnDim.Get() : bOnFaint.Get()));
         drawText(modeLbl[i], D2D1::RectF(x + 30, 212, x + 176, 240), g_fmtTab.Get(), lblBrush);
@@ -8028,15 +8175,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             }
                             lastPrimaryClick = GetTickCount64();
                         }
-                    } else if (id >= 20 && id <= 22) {
-                        int mode = id - 20;
+                    } else if (id == 20 || id == 22) {
+                        int mode = (id == 22) ? 2 : 0;
                         if (g_app.connected.load()) {
                             uint8_t payload[4] = {(uint8_t)mode, 0, 0, 0};
                             sendCtrl(2, payload, 4);
                             int old = g_app.mode.exchange(mode);
                             if (old != mode) {
-                                static const char* kModeNames[3] = {"Display", "Performance", "Control Deck"};
-                                if (mode != 0) setStatus(std::string("Tablet in ") + kModeNames[mode] + " mode (native UI)");
+                                if (mode == 2) setStatus("Tablet in Control Deck mode (native UI)");
                                 g_wantStreaming.store(mode == 0);
                                 PostMessageW(hwnd, WM_APP + 12, 0, 0);
                             }

@@ -17,13 +17,13 @@ object Icons {
     const val CAMERA = 8
     const val SPEAKER = 9
     const val BRIGHTNESS = 10
-    const val MIXER = 11
     const val TELEPORT = 12
     const val IMMERSIVE = 13
     const val VOLUME = 14
     const val MONITOR = 15
     const val CHEVRON = 16
     const val SPARK = 17
+    const val PLAY = 18
 
     private val st = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -62,6 +62,11 @@ object Icons {
             PAUSE -> {
                 c.drawLine(9f, 5.5f, 9f, 18.5f, st)
                 c.drawLine(15f, 5.5f, 15f, 18.5f, st)
+            }
+            PLAY -> {
+                val t = Path()
+                t.moveTo(8f, 4.8f); t.lineTo(19.2f, 12f); t.lineTo(8f, 19.2f); t.close()
+                c.drawPath(t, fl)
             }
             NEXT -> {
                 val t = Path()
@@ -120,15 +125,6 @@ object Icons {
                     val ix = 12f + kotlin.math.cos(a).toFloat() * 9.7f
                     val iy = 12f + kotlin.math.sin(a).toFloat() * 9.7f
                     c.drawLine(ox, oy, ix, iy, st)
-                }
-            }
-            MIXER -> {
-                val ys = floatArrayOf(6.5f, 12f, 17.5f)
-                val ks = floatArrayOf(8.2f, 15.2f, 10.4f)
-                for (i in 0..2) {
-                    c.drawLine(3.2f, ys[i], 20.8f, ys[i], st)
-                    c.drawCircle(ks[i], ys[i], 2.1f, fl)
-                    c.drawCircle(ks[i], ys[i], 2.1f, st)
                 }
             }
             TELEPORT -> {

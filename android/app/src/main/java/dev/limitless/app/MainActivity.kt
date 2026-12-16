@@ -143,12 +143,11 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     private fun applyMode(mode: Int) {
-        val safeMode = mode.coerceIn(Proto.MODE_SECONDARY, Proto.MODE_DECK)
+        val safeMode = if (mode == Proto.MODE_DECK) Proto.MODE_DECK else Proto.MODE_SECONDARY
         AppState.mode = safeMode
         val secondary = safeMode == Proto.MODE_SECONDARY
         surfaceView.visibility = if (secondary) View.VISIBLE else View.INVISIBLE
         dashboard.visibility = if (secondary) View.GONE else View.VISIBLE
-        dashboard.mode = safeMode
         dashboard.invalidate()
         // Pointer overlay is shown in every mode.
         cursorView.visibility = View.VISIBLE
@@ -193,7 +192,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     private fun setMode(mode: Int, notifyHost: Boolean) {
-        val safe = mode.coerceIn(Proto.MODE_SECONDARY, Proto.MODE_DECK)
+        val safe = if (mode == Proto.MODE_DECK) Proto.MODE_DECK else Proto.MODE_SECONDARY
         applyMode(safe)
         if (notifyHost) control?.sendModeChanged(safe)
     }
@@ -299,7 +298,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
                     2 -> island.pointerUp(vx, vy)
                 }
             } else if (AppState.mode != Proto.MODE_SECONDARY) {
-                // PC mouse over the tablet display drives the native Performance / Deck UI too.
+                // PC mouse over the tablet display drives the native Control Deck UI too.
                 dashboard.remoteTouch(action, vx, vy)
             }
         }
@@ -394,10 +393,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onHotkey(id: Int) {
         runOnUiThread {
-            when (id) {
-                1 -> island.forceToggle()
-                2 -> setMode((AppState.mode + 1) % 3, true)
-            }
+            if (id == 1) island.forceToggle()
         }
     }
 
@@ -467,10 +463,6 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     // ------------------------------------------------------------ DashboardView.Listener
-    override fun onModeTab(mode: Int) {
-        setMode(mode, true)
-    }
-
     override fun onDeck(label: String, op: String, argsJson: String) {
         if (op == "camera_override") requestCameraToggle()
         else sendDeck(label, op, argsJson)

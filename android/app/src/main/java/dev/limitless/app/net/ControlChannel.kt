@@ -137,7 +137,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                     Proto.T_SET_MODE -> {
                         if (p.isNotEmpty()) {
                             var mode = p[0].toInt() and 0xFF
-                            if (mode !in Proto.MODE_SECONDARY..Proto.MODE_DECK) mode = Proto.MODE_SECONDARY
+                            if (mode != Proto.MODE_DECK) mode = Proto.MODE_SECONDARY
                             AppState.mode = mode
                             listener?.onSetMode(mode)
                             sendModeChanged(mode)

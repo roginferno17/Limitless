@@ -1,16 +1,7 @@
 package dev.limitless.app.core
 
+import android.os.SystemClock
 import org.json.JSONObject
-
-data class GpuInfo(
-    val name: String,
-    val util: Int?,
-    val tempC: Int?,
-    val clockMhz: Int?,
-    val powerW: Double?,
-    val memUsedMb: Int?,
-    val memTotalMb: Int?
-)
 
 data class MixerApp(
     val pid: Int,
@@ -22,47 +13,37 @@ data class MixerApp(
     val icon: String?
 )
 
+data class MediaInfo(
+    val title: String,
+    val artist: String,
+    val album: String,
+    val source: String,
+    val status: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val canPlayPause: Boolean,
+    val canNext: Boolean,
+    val canPrev: Boolean,
+    val canSeek: Boolean,
+    val updatedAtMs: Long = SystemClock.uptimeMillis()
+) {
+    val playing: Boolean get() = status == "playing" || status == "changing"
+}
+
 data class PcTelemetry(
-    val gameFps: Double?,
-    val avgFps: Double?,
-    val low1Fps: Double?,
-    val cpuUtil: Double?,
-    val cpuTempC: Int?,
-    val cpuClockMhz: Int?,
-    val gpu: GpuInfo?,
-    val ramUsedMb: Int?,
-    val ramTotalMb: Int?,
-    val laptopBattery: Int?,
-    val laptopAc: Boolean?,
-    val pingMs: Double?,
-    val bitrateMbps: Double?,
-    val targetMbps: Double? = null,
-    val presetMbps: Double? = null,
-    val captureFps: Double?,
-    val encodeFps: Double?,
     val sendFps: Double?,
     val streamLatencyMs: Double?,
-    val streamDrops: Int?,
-    val inFlight: Int?,
-    val encoder: String?,
     val activeApp: String?,
     val streamLive: Boolean = false,
-    val targetFps: Int? = null,
-    val syncMode: String? = null,
-    val audioMaster: Int? = null,
-    val audioMuted: Boolean? = null,
     val mixer: List<MixerApp> = emptyList(),
-    val immersive: Boolean = false,
-    val lockActive: Boolean = false,
-    val lockTarget: String? = null,
-    val teleportKey: String? = null
+    val media: MediaInfo? = null
 )
 
 object PcTelemetryStore {
     @Volatile var latest: PcTelemetry? = null
         private set
 
-    /** Drops stale telemetry when the PC link goes away so the UI shows N/A instead of old values. */
+    /** Drops stale telemetry when the PC link goes away so the UI shows stale-free state. */
     fun clear() {
         latest = null
     }
@@ -105,28 +86,10 @@ object PcTelemetryStore {
     fun update(raw: String) {
         try {
             val o = JSONObject(raw)
-            val fps = o.optJSONObject("fps")
-            val cpu = o.optJSONObject("cpu")
-            val ram = o.optJSONObject("ram")
-            val bat = o.optJSONObject("battery")
-            val ping = o.optJSONObject("ping")
             val stream = o.optJSONObject("stream")
             val audio = o.optJSONObject("audio")
             val lock = o.optJSONObject("displayLock")
-            var gpuInfo: GpuInfo? = null
-            val arr = o.optJSONArray("gpu")
-            if (arr != null && arr.length() > 0) {
-                val g = arr.optJSONObject(0)
-                if (g != null) {
-                    gpuInfo = GpuInfo(
-                        g.str("name") ?: "GPU",
-                        g.int("util"), g.int("tempC"), g.int("clockMhz"), g.num("powerW"),
-                        g.int("memUsedMb"), g.int("memTotalMb")
-                    )
-                }
-            }
             val live = stream?.optBoolean("live", false) ?: false
-            val power = o.optJSONObject("power")
             val mixer = ArrayList<MixerApp>()
             val mixArr = audio?.optJSONArray("mixer")
             if (mixArr != null) {
@@ -152,36 +115,29 @@ object PcTelemetryStore {
             val lockActive = lock?.bool("active") ?: false
             val lockTarget = lock?.str("target")
             val teleportKey = o.str("teleportKey")
+            val mediaObj = o.optJSONObject("media")
+            val mediaStatus = mediaObj?.str("status") ?: "none"
+            val media = if (mediaObj == null || mediaStatus == "none" || mediaStatus == "closed") null else MediaInfo(
+                title = mediaObj.str("title") ?: "",
+                artist = mediaObj.str("artist") ?: "",
+                album = mediaObj.str("album") ?: "",
+                source = mediaObj.str("source") ?: "",
+                status = mediaStatus,
+                positionMs = (mediaObj.num("positionMs") ?: 0.0).toLong().coerceAtLeast(0L),
+                durationMs = (mediaObj.num("durationMs") ?: 0.0).toLong().coerceAtLeast(0L),
+                canPlayPause = mediaObj.bool("canPlayPause") ?: true,
+                canNext = mediaObj.bool("canNext") ?: false,
+                canPrev = mediaObj.bool("canPrev") ?: false,
+                canSeek = mediaObj.bool("canSeek") ?: false
+            )
             latest = PcTelemetry(
-                gameFps = fps?.num("game"), avgFps = fps?.num("avg"), low1Fps = fps?.num("low1"),
-                cpuUtil = cpu?.num("util"), cpuTempC = cpu?.int("tempC"), cpuClockMhz = cpu?.int("clockMhz"),
-                gpu = gpuInfo,
-                ramUsedMb = ram?.int("usedMb"), ramTotalMb = ram?.int("totalMb"),
-                laptopBattery = bat?.int("percent"), laptopAc = bat?.bool("ac"),
-                pingMs = ping?.num("ms"),
-                bitrateMbps = if (live) stream?.num("bitrateMbps") else null,
-                targetMbps = if (live) stream?.num("targetMbps") else null,
-                presetMbps = if (live) stream?.num("presetMbps") else null,
-                captureFps = if (live) stream?.num("captureFps") else null,
-                encodeFps = if (live) stream?.num("encodeFps") else null,
                 sendFps = if (live) stream?.num("sendFps") else null,
                 streamLatencyMs = if (live) stream?.num("latencyMs") else null,
-                streamDrops = if (live) stream?.int("dropped") else null,
-                inFlight = if (live) stream?.int("inFlight") else null,
-                encoder = if (live) stream?.str("encoder") else null,
                 activeApp = o.str("activeApp"),
                 streamLive = live,
-                targetFps = power?.int("targetFps"),
-                syncMode = power?.str("syncMode"),
-                audioMaster = audioMaster,
-                audioMuted = audioMuted,
                 mixer = mixer,
-                immersive = immersive,
-                lockActive = lockActive,
-                lockTarget = lockTarget,
-                teleportKey = teleportKey
+                media = media
             )
-            // Keep shared app state in sync for UI components that do not hold a telemetry object.
             if (audioMaster != null) {
                 AppState.masterVolume = audioMaster.coerceIn(0, 100)
                 AppState.masterKnown = true
