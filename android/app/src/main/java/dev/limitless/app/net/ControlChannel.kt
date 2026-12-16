@@ -372,24 +372,9 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         send(Proto.T_DECK_EXEC, bb.array())
     }
 
-    fun sendTouch(action: Int, pointerId: Int, tool: Int, buttons: Int, x: Int, y: Int, pressure: Int = 512) {
-        val bb = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN)
-        bb.put(action.toByte())
-        bb.put(pointerId.toByte())
-        bb.put(tool.toByte())
-        bb.put(buttons.toByte())
-        bb.putShort(x.toShort())
-        bb.putShort(y.toShort())
-        bb.putShort(pressure.toShort())
-        bb.putShort(0)
-        bb.putShort(0)
-        bb.putInt(0)
-        send(Proto.T_TOUCH, bb.array())
-    }
-
     /** Atomic multi-pointer touch frame: header (event, changedId, count, reserved) + n * 12 byte entries. */
-    fun sendTouchFrame(event: Int, changedPointerId: Int, ids: IntArray, xs: IntArray, ys: IntArray) {
-        val n = minOf(ids.size, 10)
+    fun sendTouchFrame(event: Int, changedPointerId: Int, ids: IntArray, xs: IntArray, ys: IntArray, count: Int = ids.size) {
+        val n = minOf(count, ids.size, xs.size, ys.size, 10).coerceAtLeast(0)
         val bb = ByteBuffer.allocate(4 + 12 * n).order(ByteOrder.LITTLE_ENDIAN)
         bb.put(event.toByte())
         bb.put(changedPointerId.toByte())

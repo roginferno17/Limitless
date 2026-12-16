@@ -50,7 +50,6 @@ object Palette {
     const val ACCENT_BRIGHT = 0xFFFF3B66.toInt()
     const val ACCENT_DARK = 0xFFB3002B.toInt()
     const val BURGUNDY = 0xFF54091B.toInt()
-    const val BURGUNDY_BRIGHT = 0xFF7C0F29.toInt()
     const val PINK = 0xFFFFB1C4.toInt()
     const val ON_GRADIENT = 0xFFFFFFFF.toInt()
     const val ON_GRADIENT_DIM = 0xCCFFFFFF.toInt()
@@ -391,13 +390,6 @@ object Art {
         stroke.color = color
         stroke.strokeWidth = w
         c.drawLine(x0, y, x1, y, stroke)
-    }
-
-    fun vr(c: Canvas, x: Float, y0: Float, y1: Float, color: Int = Palette.LINE, w: Float = 1.2f) {
-        stroke.pathEffect = null
-        stroke.color = color
-        stroke.strokeWidth = w
-        c.drawLine(x, y0, x, y1, stroke)
     }
 
     /** Textured-Infinity brand mark: a hand-drawn brush-ring infinity loop. */

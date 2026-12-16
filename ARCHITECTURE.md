@@ -11,7 +11,7 @@
 │  encode (IVideoEncoder: NVENC | QSV) ── frame headers + Annex-B  │                                   │
 │  transport (framing, bounded queues, credits, clock sync) ───────┤                                   │
 │  input (touch/pen injection, display lock, Island intercept, pointer bridge)                         │
-│  telemetry (PresentMon ETW, NVML/NVAPI, PDH, ASUS WMI, battery, ping)                               │
+│  telemetry (stream stats, foreground app, audio mixer, display lock; trimmed Session 63)                               │
 │  control (Control Deck RPC executor + macro engine)                                                 │
 └──────────────────────────────────────────────────────────────────┼──────────────────────────────────┘
                                                                    │ USB 2.0 HS 480 Mbps (adb tunnel ~263 Mbps)
@@ -49,7 +49,7 @@ clipped while suspended so it can't get stranded.
 |---|---|---|---|
 | 44001 | video | host → device | `VFrame` packets: seq, capture/encode timestamps, flags, HEVC/H.264 Annex-B payload |
 | 44002 | control | duplex | handshake/token, touch/pen/cursor input events, mode switch, island state/bounds, deck RPC + result, stats |
-| 44003 | telemetry | duplex | host PC metrics snapshots → tablet; tablet battery/thermal/stats → host (1–2 Hz) |
+| 44003 | telemetry | duplex | host stream/audio/foreground/lock snapshots → tablet (1 Hz; lean schema Session 63) |
 
 Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and never blocks control/telemetry
 (separate TCP connections → no head-of-line blocking between channels).
@@ -149,12 +149,13 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   correct worker (`streamWorkerThread` NVENC HEVC or `streamWorkerThreadLite` H.264). Leaving Lite (AC + dGPU with setting
   ON) restores the saved `resolutionMode` and Power Sync FPS/NVENC pipeline. Lite encodes H.264 (`VFrame` codec=2) with
   SPS/PPS CONFIG packets before first/key frames. Hardware label `INTEL QSV H264`; if QSV MFT creation/init fails, Microsoft
-  H.264 Encoder MFT software fallback is used and explicitly surfaced in log/status/UI/telemetry (`SOFTWARE H264 FALLBACK`)
-  - never silent (recorded in BENCHMARKS.md). Telemetry `stream.encoder` reports `INTEL QSV H264 (LITE 1080p60)` /
-  `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
+  H.264 Encoder MFT software fallback is used and explicitly surfaced in log/status/UI (`SOFTWARE H264 FALLBACK`)
+  - never silent (recorded in BENCHMARKS.md). The active encoder label (`INTEL QSV H264 (LITE 1080p60)` /
+  `SOFTWARE H264 FALLBACK (LITE 1080p60)` / `NVENC HEVC`) is surfaced in host logs/status/UI rather than telemetry
+  (Session 63 trimmed telemetry to fields consumed by the native UI); host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.4.6 (versionCode 18; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15; Session 60 removed the experimental Island themes/Violet Glass renderer and its IslandConfig theme byte/registry setting on 0.4.4/16; Session 61 removed the busy clock cursor shape so wait/app-starting cursors stay arrow on 0.4.5/17; Session 62 moved the Display-mode cursor into the 120 Hz GL video frame (shared CursorGlyph artwork; native CursorView only in Deck/expanded Island), redrew the existing texture on no-new-frame vsyncs instead of swapping an unrendered buffer, and removed the laptop benchmark console board on 0.4.6/18) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.4.7 (versionCode 19; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15; Session 60 removed the experimental Island themes/Violet Glass renderer and its IslandConfig theme byte/registry setting on 0.4.4/16; Session 61 removed the busy clock cursor shape so wait/app-starting cursors stay arrow on 0.4.5/17; Session 62 moved the Display-mode cursor into the 120 Hz GL video frame (shared CursorGlyph artwork; native CursorView only in Deck/expanded Island), redrew the existing texture on no-new-frame vsyncs instead of swapping an unrendered buffer, and removed the laptop benchmark console board on 0.4.6/18; Session 63 removed the unused host telemetry pipeline and device TabletTelemetry, added tablet-taskbar activation handoff, queued touch click injection and Island hook cleanup, and trimmed hot-path allocations on 0.4.7/19) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms) and `GetCursorInfo` only when connected; telemetry caches friendly exe names (icons already cached); host console repaints 1 Hz only while visible;
@@ -173,7 +174,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   collapse/hidden while unchanged), live header and hover/pressed overlays, uniform scale+fade content morph
   inside the rounded clip (no sliced cards/text), spring-driven shell/mixer states, and panel-only partial
   invalidation; measured open/close cycle jank dropped from ~30% to ~0.4% with zero slow bitmap uploads on
-  steady cycles (BENCHMARKS Session 52). **Session 62**: Display-mode cursor is rendered as a supersampled GL texture in `VideoGlView` with shared `CursorGlyph` artwork, lockstep with the video frame; the separate HWUI `CursorView` stays idle in Display mode and is only used in Deck / expanded Island, eliminating cursor-layer redraw jank/trails; the host console benchmark board/FPS graph was removed and the console compacted to 940x700 (BENCHMARKS Session 62).
+  steady cycles (BENCHMARKS Session 52). **Session 62**: Display-mode cursor is rendered as a supersampled GL texture in `VideoGlView` with shared `CursorGlyph` artwork, lockstep with the video frame; the separate HWUI `CursorView` stays idle in Display mode and is only used in Deck / expanded Island, eliminating cursor-layer redraw jank/trails; the host console benchmark board/FPS graph was removed and the console compacted to 940x700 (BENCHMARKS Session 62). **Session 63 hot-path trims**: `MainActivity` caches the stream->view aspect-fit viewport (invalidated only on root size/mode/stream dimension change) instead of allocating `Pair`/`FloatArray` per cursor or touch event, reuses a posted cursor Runnable for coalesced host packets, packs forwarded touch contacts into `Long`s with reusable `frameIds/frameXs/frameYs` arrays and a counted `sendTouchFrame`, and `IslandView.onHostCursor` performs primitive zone/panel bounds checks (no `RectF` allocations at 120 Hz) and shares one `Geo` per frame; `DashboardView` battery/temperature/current now arrive via the Activity battery receiver rather than device telemetry. Removed dead code: host `keyTap`/`toggleImmersive`, NVML/CPU/RAM/battery/ICMP telemetry fields and `iphlpapi` link, Android legacy `sendTouch`, `Proto.VERSION_NAME`, `T_TABLET_TELEMETRY`, `Theme.BURGUNDY_BRIGHT`/`vr`, `IslandView.wasExpanded`, and unused imports.
   **Session 60**: the experimental Violet Glass theme and its off-thread renderer were removed;
   the Island uses its Session 52 synchronous Obsidian/Burgundy content cache with single UI-thread paints.
   Measured impact and methodology are in `BENCHMARKS.md` Session 49.
@@ -209,6 +210,10 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   no hooks/game injection):
   - 1-finger tap = left click, double-tap = double click, drag after 4-DIP slop = left-button drag (cursor moves with
     the finger), press-and-hold 500 ms = right click context menu; extra fingers during a drag/long-press are ignored.
+  - Single-tap clicks are queued on the touch thread (`g_clickQueue`): cursor settles ~12 ms, button down, ~45 ms
+    hold, button up (same for right-click gestures), so taskbar/button clicks register reliably instead of an
+    instantaneous down+up; pending clicks are cancelled on drag start, release, disconnect/mode changes and lock
+    target changes. The Island hook ignores injected input (`LLMHF_INJECTED`) so synthetic clicks are never swallowed.
   - 2-finger pan = fractional horizontal/vertical wheel scrolling (`MOUSEEVENTF_WHEEL`/`HWHEEL`, 1.2 wheel units per
     screen px / DPI scale, cursor anchored to gesture centroid) with velocity-smoothed kinetic inertia (260 ms decay,
     stops at <0.03 units/ms); 2-finger pinch/spread = `Ctrl + wheel` zoom (1200 units per log distance ratio);
@@ -278,6 +283,18 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   are gone). Windows owns placement, minimize/restore, Show Desktop and DPI transitions natively; the touch
   gesture engine still sends standard `Win+D` on 3-finger swipe down. Display Lock, Immersive Mode, audio,
   camera, Auto Lite/Power Sync and touch gestures are unchanged.
+- **Tablet taskbar activation handoff (Session 63)**: Windows natively focuses an app's existing window on
+  whichever display owns it, so clicking a running app's tablet-taskbar icon while its window sits on the Laptop
+  appeared to do nothing on the Tablet. Without any hook or UIA, `cursorSenderThread` recognizes left-button
+  clicks whose down/up occurred on the Tablet's visible `Shell_SecondaryTrayWnd` rect (physical mouse or the
+  queued synthetic touch click; display-locked-away touches arm the same path from the touch thread), captures the
+  pre-click foreground handle/minimized state and input epoch, and watches foreground activation for up to 2.5 s.
+  If the shell activates or launches a normal app window on another display (not the pre-click window, not a
+  minimized-toggle fallback, not shell/Start/Search/taskbar/flyouts, not already on Tablet), a detached worker
+  moves it to the Tablet: windowed windows keep their relative position/physical size via `SetWindowPos` (with a
+  ~120 ms post-DPI refinement pass if the app rescaled itself on `WM_DPICHANGED`), maximized windows are restored,
+  moved and maximized on the Tablet. Start/Search/shell overlays, empty taskbar clicks, already-on-Tablet apps and
+  taskbar-toggle minimize clicks leave all windows untouched; logging is `taskbar open: ...`.
 - **Immersive Mode (Session 50 full work-area fix)**: host `immersive {}` hides every `Shell_SecondaryTrayWnd` on the
   Tablet/VDD monitor AND expands that monitor's work area to the full monitor rect via
   `SystemParametersInfoW(SPI_SETWORKAREA, 0, &monitorRect, 0)` (no SENDCHANGE so Explorer does not re-assert the
@@ -320,7 +337,10 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `WH_MOUSE_LL` in every mode, swallows clicks inside the panel and captures left-button up outside it (slider drags
   never stick), forwards `WM_MOUSEMOVE` while captured so glass sliders track continuously, forwards wheel notches
   as `IslandScroll` 19, and swallows right clicks as `IslandDismiss` 16 (peek dismiss + hover latch until cursor
-  leaves). Cursor moves drive slider drags through the normal `Cursor` stream; tapping outside an open panel
+  leaves). The hook ignores injected events (`LLMHF_INJECTED`) and `updateIslandHookOnUi` clears stale
+  left/right swallow flags (releasing an in-flight Island touch up when connected) whenever the hook is
+  unhooked or the panel is no longer expanded, so a collapse mid-drag can never swallow a later normal
+  click. Cursor moves drive slider drags through the normal `Cursor` stream; tapping outside an open panel
   collapses it and passes the same tap through to the underlying UI. Never steals focus; unhooks on
   collapse/dismiss/disconnect/host exit; collapses after dismiss timer, outside tap or 9 s touch idle. Touch/PC drag
   updates throttle RPC/brightness (~45/30 ms) and dedupe identical values.
@@ -333,14 +353,19 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 - Pointer Bridge (video suspended): PC pointer events over the confirmed Tablet/VDD display are forwarded as
   schema-fixed `Touch` packets into the Control Deck view (`DashboardView.remoteTouch`); no extra hook is installed.
 
-## 8. Telemetry session (Performance tab and media overlay removed)
+## 8. Telemetry session (lean UI-consumed fields, Session 63)
 
-The host telemetry thread still samples CPU/RAM/battery/ping/NVML GPU/stream/audio/displayLock/immersive
-into the 1 Hz JSON envelope (host console board uses its own atomics). After the Session 44 removal of the
-Performance tab, the tablet parser (`PcTelemetryStore`) keeps only what the native UI consumes: `stream.live`,
-`stream.sendFps`, `stream.latencyMs`, `activeApp`, `audio.master/muted/mixer` (also mirrored into `AppState`),
-`immersive` and `displayLock.{active,target}`; the unused GPU/CPU/RAM/FPS-history fields and
-Performance charts were deleted from Android. `DashboardView` no longer contains any FPS/Performance dashboard.
+The host telemetry thread sends a 1 Hz JSON envelope containing only fields consumed by the native UI:
+`stream.{live,sendFps,latencyMs}`, `activeApp`, `audio.{master,muted,mixer}` (with cached 32x32 PNG
+icons), `immersive` and `displayLock.{active,target}`. The former CPU/NVML GPU/RAM/battery/ping/encoder/power
+fields, outbound ICMP ping every second, NVML loader and device->host TabletTelemetry were dead and removed in
+Session 63; the host telemetry thread now has a stable 1 Hz cycle (audio level still polled ~5 Hz inside the
+cycle). Tablet battery percent/charging/temperature/current are read locally by the Activity's sticky
+`ACTION_BATTERY_CHANGED` receiver and `BatteryManager` for the Deck/Island; the tablet parser
+(`PcTelemetryStore`) keeps `stream.live`, `stream.sendFps`, `stream.latencyMs`, `activeApp`,
+`audio.master/muted/mixer` (also mirrored into `AppState`), `immersive` and `displayLock.{active,target}`.
+The host console uses its own internal atomics, not the JSON. `DashboardView` no longer contains any
+FPS/Performance dashboard.
 
 **Media overlay removed (Session 58)**: the Deck bottom-right MEDIA panel (source pill, album disc, progress bar/seek drag, fanned NEXT/PREV/PLAY-PAUSE transport cards), host C++/WinRT SMTC metadata polling (`Windows.Media.Control`), telemetry `media`, `media`/`media_seek` RPCs, Android `MediaInfo`/media parsing and the unused PAUSE/PLAY/NEXT/PREV icons were removed. Telemetry now omits `media`; the host no longer includes WinRT projections or links `windowsapp.lib`.
 
@@ -377,7 +402,7 @@ Performance charts were deleted from Android. `DashboardView` no longer contains
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 18 / 0.4.6), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 19 / 0.4.7), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -399,7 +424,7 @@ Performance charts were deleted from Android. `DashboardView` no longer contains
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.4.6 / versionCode 18; handshake appVersion string updated to 0.4.6.
+  app version is 0.4.7 / versionCode 19; handshake appVersion string updated to 0.4.7.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
@@ -412,7 +437,7 @@ Performance charts were deleted from Android. `DashboardView` no longer contains
   Island mouse hook also forwards `WM_MOUSEMOVE` while a left-button Island drag is captured, so sliders track the
   cursor continuously; tablet taps outside an open Island panel collapse it and pass the same tap through.
 - Device guard: every ADB invocation is built from `DeviceGuard::tablet()` = `-s dd5697a0` only after verifying
-  `ro.product.model=21051182G` & `ro.product.device=nabu`.
+  `ro.product.model=21051182G` & `ro.product.device=nabu`. All guest app updates install with `adb -s dd5697a0 install -r`.
 
 ## 11. Source layout
 

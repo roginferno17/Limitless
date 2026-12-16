@@ -2,11 +2,15 @@ package dev.limitless.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.RectF
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -57,6 +61,19 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var lastCursorPy = 0f
     private var lastCursorVis = false
     private var lastCursorShape = 0
+    // Cached stream->view mapping (recomputed only when root size, mode or stream dimensions change)
+    // so the 120 Hz cursor/touch hot paths do no per-packet allocations or layout math.
+    private var vpViewW = 0f
+    private var vpViewH = 0f
+    private var vpX = 0f
+    private var vpY = 0f
+    private var vpW = 0f
+    private var vpH = 0f
+    private var vpStreamW = 1920f
+    private var vpStreamH = 1200f
+    private var vpStreamWI = 1920
+    private var vpStreamHI = 1200
+    private var vpMode = -1
     private val uiHandler = Handler(Looper.getMainLooper())
     private val islandHideRunnable = Runnable {
         if (!island.isOpen()) {
@@ -64,10 +81,37 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             updateCursorLayers()
         }
     }
-    // Active forwarded tablet touch contacts: pointerId -> latest stream-space [x, y] (insertion order).
-    private val forwardedPointers = LinkedHashMap<Int, IntArray>()
+    // Active forwarded tablet touch contacts: pointerId -> packed stream-space (x shl 32 | y).
+    private val forwardedPointers = LinkedHashMap<Int, Long>()
+    private val frameIds = IntArray(10)
+    private val frameXs = IntArray(10)
+    private val frameYs = IntArray(10)
     private var activityResumed = false
     private var glRunning = true
+    private var batteryRegistered = false
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) { updateBattery(intent) }
+    }
+
+    private fun updateBattery(intent: Intent?) {
+        if (intent == null) return
+        try {
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+            if (level >= 0 && scale > 0) AppState.tabletBatteryPct = level * 100 / scale
+            AppState.tabletCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+            AppState.tabletTempC = if (tempTenths != Int.MIN_VALUE) tempTenths / 10f else 0f
+        } catch (_: Throwable) {
+        }
+        try {
+            val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val curUa = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
+            AppState.tabletCurrentUa = if (curUa != Int.MIN_VALUE && curUa != 0) curUa else 0
+        } catch (_: Throwable) {
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -107,7 +151,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val ctl = ControlChannel(PORT_CONTROL, token)
         ctl.listener = this
         control = ctl
-        val tel = TelemetryChannel(PORT_TELEMETRY, token, applicationContext)
+        val tel = TelemetryChannel(PORT_TELEMETRY, token)
         telemetry = tel
         val vid = VideoServer(PORT_VIDEO, token) { reason -> ctl.sendRequestIdr(reason) }
         video = vid
@@ -164,6 +208,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val safeMode = if (mode == Proto.MODE_DECK) Proto.MODE_DECK else Proto.MODE_SECONDARY
         if (safeMode != Proto.MODE_SECONDARY) cancelForwardedPointers()
         AppState.mode = safeMode
+        ensureViewport()
         val secondary = safeMode == Proto.MODE_SECONDARY
         surfaceView.visibility = if (secondary) View.VISIBLE else View.INVISIBLE
         dashboard.visibility = if (secondary) View.GONE else View.VISIBLE
@@ -231,62 +276,67 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         if (notifyHost) control?.sendModeChanged(safe)
     }
 
-    private fun streamSize(): Pair<Float, Float> {
-        val w = AppState.streamWidth.takeIf { it > 100 }
-            ?: AppState.stats.width.takeIf { it > 100 } ?: 1920
-        val h = AppState.streamHeight.takeIf { it > 100 }
-            ?: AppState.stats.height.takeIf { it > 100 } ?: 1200
-        return w.toFloat() to h.toFloat()
-    }
-
-    /** Viewport [x, y, w, h] of the stream inside the view: aspect-fit in Display mode (letterboxing
-     *  16:9 1080p USB2 Lite on the 16:10 panel), full-screen for native Deck/Island coordinates. */
-    private fun streamViewport(vw: Float, vh: Float): FloatArray {
-        if (AppState.mode != Proto.MODE_SECONDARY) return floatArrayOf(0f, 0f, vw, vh)
-        val (sw, sh) = streamSize()
-        val sar = sw / sh
-        val varRatio = vw / vh
-        return if (sar > varRatio) {
-            val h = vw / sar
-            floatArrayOf(0f, (vh - h) / 2f, vw, h)
+    private fun ensureViewport() {
+        if (!::root.isInitialized) return
+        val vw = root.width.coerceAtLeast(1).toFloat()
+        val vh = root.height.coerceAtLeast(1).toFloat()
+        val swRaw = AppState.streamWidth.takeIf { it > 100 } ?: AppState.stats.width.takeIf { it > 100 } ?: 1920
+        val shRaw = AppState.streamHeight.takeIf { it > 100 } ?: AppState.stats.height.takeIf { it > 100 } ?: 1200
+        val mode = AppState.mode
+        if (vw == vpViewW && vh == vpViewH && swRaw == vpStreamWI && shRaw == vpStreamHI && mode == vpMode) return
+        vpViewW = vw
+        vpViewH = vh
+        vpStreamWI = swRaw
+        vpStreamHI = shRaw
+        vpStreamW = swRaw.toFloat()
+        vpStreamH = shRaw.toFloat()
+        vpMode = mode
+        if (mode != Proto.MODE_SECONDARY) {
+            vpX = 0f; vpY = 0f; vpW = vw; vpH = vh
         } else {
-            val w = vh * sar
-            floatArrayOf((vw - w) / 2f, 0f, w, vh)
+            val sar = vpStreamW / vpStreamH
+            val varRatio = vw / vh
+            if (sar > varRatio) {
+                val h = vw / sar
+                vpX = 0f; vpY = (vh - h) / 2f; vpW = vw; vpH = h
+            } else {
+                val w = vh * sar
+                vpX = (vw - w) / 2f; vpY = 0f; vpW = w; vpH = vh
+            }
         }
     }
 
     // ------------------------------------------------------------ Activity touch → PC mouse (Secondary Display)
     private fun cancelForwardedPointers() {
         if (forwardedPointers.isEmpty()) return
-        control?.sendTouchFrame(3, 0, IntArray(0), IntArray(0), IntArray(0))
+        control?.sendTouchFrame(3, 0, IntArray(0), IntArray(0), IntArray(0), 0)
         forwardedPointers.clear()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (AppState.mode != Proto.MODE_SECONDARY) return super.onTouchEvent(event)
         if (!AppState.controlConnected) return super.onTouchEvent(event)
-        val vw = surfaceView.width.coerceAtLeast(1).toFloat()
-        val vh = surfaceView.height.coerceAtLeast(1).toFloat()
-        val (sw, sh) = streamSize()
-        val vp = streamViewport(vw, vh)
-        val swMax = sw.toInt().coerceAtLeast(1) - 1
-        val shMax = sh.toInt().coerceAtLeast(1) - 1
+        ensureViewport()
+        val swMax = (vpStreamWI - 1).coerceAtLeast(0)
+        val shMax = (vpStreamHI - 1).coerceAtLeast(0)
         fun inViewport(x: Float, y: Float): Boolean =
-            x >= vp[0] && x <= vp[0] + vp[2] && y >= vp[1] && y <= vp[1] + vp[3]
-        fun mapToStream(x: Float, y: Float): IntArray {
-            val sx = ((x - vp[0]) * sw / vp[2]).toInt().coerceIn(0, swMax)
-            val sy = ((y - vp[1]) * sh / vp[3]).toInt().coerceIn(0, shMax)
-            return intArrayOf(sx, sy)
+            x >= vpX && x <= vpX + vpW && y >= vpY && y <= vpY + vpH
+        fun mapToStream(x: Float, y: Float): Long {
+            val sx = ((x - vpX) * vpStreamW / vpW).toInt().coerceIn(0, swMax)
+            val sy = ((y - vpY) * vpStreamH / vpH).toInt().coerceIn(0, shMax)
+            return (sx.toLong() shl 32) or (sy.toLong() and 0xFFFFFFFFL)
         }
         fun sendFrame(frameEvent: Int, changed: Int) {
             val n = minOf(forwardedPointers.size, 10)
-            val ids = IntArray(n); val xs = IntArray(n); val ys = IntArray(n)
             var i = 0
             for ((id, p) in forwardedPointers) {
                 if (i >= n) break
-                ids[i] = id; xs[i] = p[0]; ys[i] = p[1]; i++
+                frameIds[i] = id
+                frameXs[i] = (p ushr 32).toInt()
+                frameYs[i] = p.toInt()
+                i++
             }
-            control?.sendTouchFrame(frameEvent, changed, ids, xs, ys)
+            control?.sendTouchFrame(frameEvent, changed, frameIds, frameXs, frameYs, n)
         }
         fun updateForwardedPositions() {
             val count = event.pointerCount
@@ -356,6 +406,15 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var pendCursorVisible = false
     private var pendCursorShape = 0
     private val cursorPosted = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val applyCursorRunnable = Runnable {
+        cursorPosted.set(false)
+        if (!::root.isInitialized || root.width <= 1 || root.height <= 1) return@Runnable
+        val cx: Int; val cy: Int; val cv: Boolean; val cs: Int
+        synchronized(cursorLock) {
+            cx = pendCursorX; cy = pendCursorY; cv = pendCursorVisible; cs = pendCursorShape
+        }
+        applyCursor(cx, cy, cv, cs)
+    }
 
     override fun onCursor(x: Int, y: Int, visible: Boolean, shape: Int) {
         synchronized(cursorLock) {
@@ -364,27 +423,13 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         // Coalesce bursts of host cursor packets into at most one pending UI update; the UI thread
         // always applies the freshest position/visibility/shape instead of queueing every packet.
         if (!cursorPosted.compareAndSet(false, true)) return
-        runOnUiThread {
-            cursorPosted.set(false)
-            val cx: Int; val cy: Int; val cv: Boolean; val cs: Int
-            synchronized(cursorLock) {
-                cx = pendCursorX; cy = pendCursorY; cv = pendCursorVisible; cs = pendCursorShape
-            }
-            if (root.width <= 1 || root.height <= 1) {
-                root.postOnAnimation { if (root.width > 1 && root.height > 1) applyCursor(cx, cy, cv, cs) }
-                return@runOnUiThread
-            }
-            applyCursor(cx, cy, cv, cs)
-        }
+        uiHandler.post(applyCursorRunnable)
     }
 
     private fun applyCursor(x: Int, y: Int, visible: Boolean, shape: Int) {
-        val vw = root.width.coerceAtLeast(1).toFloat()
-        val vh = root.height.coerceAtLeast(1).toFloat()
-        val (sw, sh) = streamSize()
-        val vp = streamViewport(vw, vh)
-        val vx = vp[0] + x * vp[2] / sw
-        val vy = vp[1] + y * vp[3] / sh
+        ensureViewport()
+        val vx = vpX + x * vpW / vpStreamW
+        val vy = vpY + y * vpH / vpStreamH
         lastCursorPx = vx; lastCursorPy = vy; lastCursorVis = visible; lastCursorShape = shape
         surfaceView.updateGlCursor(vx, vy, visible, shape)
         if (!glCursorActive) cursorView.updateCursor(vx, vy, visible, shape)
@@ -394,12 +439,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onHostTouch(action: Int, x: Int, y: Int) {
         runOnUiThread {
-            val vw = root.width.coerceAtLeast(1).toFloat()
-            val vh = root.height.coerceAtLeast(1).toFloat()
-            val (sw, sh) = streamSize()
-            val vp = streamViewport(vw, vh)
-            val vx = vp[0] + x * vp[2] / sw
-            val vy = vp[1] + y * vp[3] / sh
+            ensureViewport()
+            val vx = vpX + x * vpW / vpStreamW
+            val vy = vpY + y * vpH / vpStreamH
             if (island.isOpen()) {
                 when (action) {
                     0 -> island.pointerDown(vx, vy)
@@ -523,6 +565,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             if (width > 100 && height > 100) {
                 AppState.streamWidth = width
                 AppState.streamHeight = height
+                ensureViewport()
                 surfaceView.setVideoSize(width, height)
                 Log.i(TAG, "host display info ${width}x${height}@${refreshHz}Hz")
             }
@@ -559,15 +602,13 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             root.postOnAnimation { sendIslandRect(rectInView) }
             return
         }
-        val vw = root.width.coerceAtLeast(1).toFloat()
-        val vh = root.height.coerceAtLeast(1).toFloat()
-        val (sw, sh) = streamSize()
+        ensureViewport()
         control?.sendIslandState(
             2,
-            (rectInView.left * sw / vw).toInt(),
-            (rectInView.top * sh / vh).toInt(),
-            (rectInView.width() * sw / vw).toInt(),
-            (rectInView.height() * sh / vh).toInt()
+            ((rectInView.left - vpX) * vpStreamW / vpW).toInt(),
+            ((rectInView.top - vpY) * vpStreamH / vpH).toInt(),
+            (rectInView.width() * vpStreamW / vpW).toInt(),
+            (rectInView.height() * vpStreamH / vpH).toInt()
         )
     }
 
@@ -660,6 +701,13 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         super.onPause()
         activityResumed = false
         updateGlRunning()
+        if (batteryRegistered) {
+            try {
+                unregisterReceiver(batteryReceiver)
+            } catch (_: Throwable) {
+            }
+            batteryRegistered = false
+        }
         try {
             val v = AppState.tabletBrightness.coerceIn(5, 100)
             getSharedPreferences("limitless", MODE_PRIVATE).edit().putInt("tabletBrightness", v).apply()
@@ -671,6 +719,20 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         super.onResume()
         activityResumed = true
         updateGlRunning()
+        if (!batteryRegistered) {
+            try {
+                val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+                val sticky = if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    @Suppress("UnspecifiedRegisterReceiverFlag")
+                    registerReceiver(batteryReceiver, filter)
+                }
+                batteryRegistered = true
+                updateBattery(sticky)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onStop() {

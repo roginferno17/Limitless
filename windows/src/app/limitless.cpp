@@ -2,7 +2,7 @@
 // DXGI Desktop Duplication capture (primary display mirrored into 1920x1200@120 with letterbox),
 // CPU BGRA->NV12 conversion, NVENC HEVC ultra-low-latency encode, Limitless v1 transport,
 // control channel (touch->mouse, cursor sync, Island click interception, Control Deck RPCs),
-// telemetry channel (NVML/CPU/RAM/battery/ping/stream stats) and native Direct2D UI.
+// telemetry channel (stream stats, foreground app, audio mixer, display lock) and native Direct2D UI.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -18,8 +18,6 @@
 #include <shlobj.h>
 #include <sddl.h>
 #include <powrprof.h>
-#include <iphlpapi.h>
-#include <icmpapi.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfobjects.h>
@@ -81,7 +79,6 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "powrprof.lib")
-#pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
@@ -150,7 +147,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 18; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 19; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -301,7 +298,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.4.6", 5);
+            memcpy(hs + 12, "0.4.7", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -2365,7 +2362,7 @@ struct MixerSessionInfo {
     std::string icon;
 };
 
-static bool processInfoForPid(DWORD pid, std::string& appLower, std::string& fullPathOut, std::wstring& fullPathW) {
+static bool processInfoForPid(DWORD pid, std::string& appLower, std::wstring& fullPathW) {
     if (!pid) return false;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return false;
@@ -2375,7 +2372,6 @@ static bool processInfoForPid(DWORD pid, std::string& appLower, std::string& ful
     CloseHandle(h);
     if (!ok || n == 0) return false;
     fullPathW.assign(buf, n);
-    fullPathOut = utf8FromWide(fullPathW);
     std::wstring base = fullPathW;
     size_t pos = base.find_last_of(L"\\/");
     if (pos != std::wstring::npos) base = base.substr(pos + 1);
@@ -2414,9 +2410,9 @@ static std::vector<MixerSessionInfo> enumerateAudioMixer() {
         BOOL m = FALSE;
         if (FAILED(vol->GetMasterVolume(&f))) continue;
         vol->GetMute(&m);
-        std::string appLower, fullPath;
+        std::string appLower;
         std::wstring fullPathW;
-        if (!processInfoForPid(pid, appLower, fullPath, fullPathW)) continue;
+        if (!processInfoForPid(pid, appLower, fullPathW)) continue;
         MixerSessionInfo info;
         info.pid = (int)pid;
         info.app = appLower;
@@ -3466,16 +3462,6 @@ static bool streamToScreen(int x, int y, int& sx, int& sy) {
     return true;
 }
 
-static bool keyTap(WORD vk) {
-    INPUT in[2] = {};
-    in[0].type = INPUT_KEYBOARD;
-    in[0].ki.wVk = vk;
-    in[1].type = INPUT_KEYBOARD;
-    in[1].ki.wVk = vk;
-    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    return SendInput(2, in, sizeof(INPUT)) == 2;
-}
-
 struct TouchContactState {
     bool active = false;
     bool ignored = false;
@@ -3553,6 +3539,9 @@ struct TouchEngineState {
     bool synthActiveLogged = false;
     HSYNTHETICPOINTERDEVICE synthDev = nullptr;
     POINT synthLast{};
+    POINT synthStart{};
+    uint64_t synthStartNs = 0;
+    bool synthMoved = false;
 };
 
 struct TouchFramePoint {
@@ -3576,6 +3565,18 @@ static std::mutex g_touchQueueMu;
 static std::deque<TouchFrame> g_touchQueue;
 static HANDLE g_touchWakeEvent = nullptr;
 static std::atomic<bool> g_touchDown{false};
+
+// Tablet taskbar activation handoff from the touch thread (display-locked synthetic pointer path).
+static std::atomic<uint64_t> g_tbInputEpoch{0};
+static std::atomic<uint64_t> g_tbTouchArmMs{0};
+static std::atomic<uint64_t> g_tbTouchArmEpoch{0};
+static std::atomic<uintptr_t> g_tbTouchArmFg{0};
+static bool pointOnTabletTaskbar(POINT pt);
+static void armTabletTaskbarFromTouch(POINT pt) {
+    g_tbTouchArmEpoch.store(g_tbInputEpoch.load(std::memory_order_acquire), std::memory_order_relaxed);
+    g_tbTouchArmFg.store((uintptr_t)GetForegroundWindow(), std::memory_order_relaxed);
+    g_tbTouchArmMs.store(GetTickCount64(), std::memory_order_release);
+}
 
 static constexpr uint64_t kTouchLongPressNs = 500000000ULL;
 static constexpr uint64_t kTouchTapMaxNs = 420000000ULL;
@@ -3743,17 +3744,69 @@ static void touchSendCtrlWheel(int units) {
     SendInput(3, in, sizeof(INPUT));
 }
 
+// Queued synthetic clicks: give the UI a brief cursor-settle before button-down and hold the
+// button briefly before release so taskbar/button clicks register reliably and feel native.
+struct PendingInjectedClick {
+    POINT pt{};
+    bool right = false;
+};
+static std::deque<PendingInjectedClick> g_clickQueue;
+static PendingInjectedClick g_clickActive{};
+static int g_clickPhase = 0; // 0 idle, 1 settle after SetCursorPos, 2 button held down
+static uint64_t g_clickDueNs = 0;
+static constexpr uint64_t kClickSettleNs = 12000000ULL; // 12 ms cursor settle
+static constexpr uint64_t kClickHoldNs = 45000000ULL;   // 45 ms button hold
+
+static void cancelPendingClicksLocked() {
+    if (g_clickPhase == 2) {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = g_clickActive.right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+        SendInput(1, &in, sizeof(INPUT));
+    }
+    g_clickPhase = 0;
+    g_clickDueNs = 0;
+    g_clickQueue.clear();
+}
+
 static void touchSendMouseClick(POINT pt, bool rightButton) {
-    SetCursorPos(pt.x, pt.y);
-    INPUT in[2]{};
-    in[0].type = INPUT_MOUSE;
-    in[0].mi.dwFlags = rightButton ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
-    in[1].type = INPUT_MOUSE;
-    in[1].mi.dwFlags = rightButton ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
-    SendInput(2, in, sizeof(INPUT));
+    PendingInjectedClick c;
+    c.pt = pt;
+    c.right = rightButton;
+    while (g_clickQueue.size() >= 8) g_clickQueue.pop_front();
+    g_clickQueue.push_back(c);
+}
+
+static void touchProcessPendingClicksLocked(uint64_t now) {
+    for (;;) {
+        if (g_clickPhase == 0) {
+            if (g_clickQueue.empty()) return;
+            g_clickActive = g_clickQueue.front();
+            g_clickQueue.pop_front();
+            SetCursorPos(g_clickActive.pt.x, g_clickActive.pt.y);
+            g_clickPhase = 1;
+            g_clickDueNs = now + kClickSettleNs;
+            return;
+        }
+        if (now < g_clickDueNs) return;
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        if (g_clickPhase == 1) {
+            in.mi.dwFlags = g_clickActive.right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+            SendInput(1, &in, sizeof(INPUT));
+            g_clickPhase = 2;
+            g_clickDueNs = now + kClickHoldNs;
+            return;
+        }
+        in.mi.dwFlags = g_clickActive.right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+        SendInput(1, &in, sizeof(INPUT));
+        g_clickPhase = 0;
+        g_clickDueNs = 0;
+    }
 }
 
 static void touchSendLeftDownLocked(TouchEngineState& s, POINT pt) {
+    if (g_clickPhase != 0 || !g_clickQueue.empty()) cancelPendingClicksLocked();
     SetCursorPos(pt.x, pt.y);
     if (!s.mouseDown) {
         INPUT in{};
@@ -3776,11 +3829,13 @@ static void touchSendLeftUpLocked(TouchEngineState& s) {
 static void releaseInjectedTouchLocked() {
     auto& s = g_touchEngine;
     touchSendLeftUpLocked(s);
+    cancelPendingClicksLocked();
     if (s.synthDown) {
         injectSyntheticTouchLocked(s.synthLast, false, false);
         s.synthDown = false;
         s.synthPointerId = -1;
     }
+    s.synthMoved = false;
     for (int i = 0; i < 32; i++) s.contacts[i] = TouchContactState{};
     s.mode = TouchMode::Idle;
     s.primaryId = -1;
@@ -4123,13 +4178,20 @@ static void touchProcessLockedAwayFrameLocked(const TouchFrame& f, uint64_t now)
         }
         s.synthLast = pt;
         s.synthPointerId = f.changedId;
-        if (injectSyntheticTouchLocked(s.synthLast, true, false)) s.synthDown = true;
+        if (injectSyntheticTouchLocked(s.synthLast, true, false)) {
+            s.synthDown = true;
+            s.synthStart = pt;
+            s.synthStartNs = now;
+            s.synthMoved = false;
+            g_tbInputEpoch.fetch_add(1, std::memory_order_acq_rel);
+        }
         touchRefreshDownFlagLocked();
         return;
     }
     if (f.event == 0) {
         if (s.synthDown && findMapped(s.synthPointerId, pt)) {
             s.synthLast = pt;
+            if (std::abs(pt.x - s.synthStart.x) > 12 || std::abs(pt.y - s.synthStart.y) > 12) s.synthMoved = true;
             injectSyntheticTouchLocked(s.synthLast, false, true);
         }
         return;
@@ -4138,9 +4200,13 @@ static void touchProcessLockedAwayFrameLocked(const TouchFrame& f, uint64_t now)
         if (s.synthDown && f.changedId == s.synthPointerId) {
             if (findMapped(f.changedId, pt)) s.synthLast = pt;
             injectSyntheticTouchLocked(s.synthLast, false, false);
+            bool tap = !s.synthMoved && now >= s.synthStartNs && now - s.synthStartNs <= kTouchTapMaxNs;
+            POINT tapPt = s.synthLast;
             s.synthDown = false;
             s.synthPointerId = -1;
+            s.synthMoved = false;
             touchRefreshDownFlagLocked();
+            if (tap && pointOnTabletTaskbar(tapPt)) armTabletTaskbarFromTouch(tapPt);
         }
         return;
     }
@@ -4149,6 +4215,7 @@ static void touchProcessLockedAwayFrameLocked(const TouchFrame& f, uint64_t now)
             injectSyntheticTouchLocked(s.synthLast, false, false);
             s.synthDown = false;
             s.synthPointerId = -1;
+            s.synthMoved = false;
         }
         touchRefreshDownFlagLocked();
     }
@@ -4196,6 +4263,7 @@ static void touchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
         int id = f.changedId;
         POINT pt{};
         if (id < 0 || id >= 32 || s.contacts[id].active || !findMapped(id, pt)) return;
+        g_tbInputEpoch.fetch_add(1, std::memory_order_acq_rel);
         bool first = !touchAnyActiveLocked(s);
         TouchContactState& c = s.contacts[id];
         c = TouchContactState{};
@@ -4467,6 +4535,15 @@ static void touchThread() {
                 touchInertiaTickLocked(s, t);
                 waitMs = 8;
             }
+            touchProcessPendingClicksLocked(t);
+            if (g_clickPhase != 0) {
+                uint64_t due = g_clickDueNs;
+                int64_t diffMs = due > t ? (int64_t)((due - t + 999999ULL) / 1000000ULL) : 0;
+                DWORD cm = (DWORD)std::clamp<int64_t>(diffMs, 1, 100);
+                if (cm < waitMs) waitMs = cm;
+            } else if (!g_clickQueue.empty()) {
+                waitMs = 1;
+            }
             if (!lockedAway && s.mode == TouchMode::SinglePending) {
                 uint64_t deadline = s.longPressDeadlineNs;
                 int64_t diffMs = (int64_t)((deadline > t ? deadline - t : 0) / 1000000ULL);
@@ -4486,6 +4563,13 @@ static HHOOK g_mouseHook = nullptr;
 static std::atomic<bool> g_islandRightSwallow{false};
 static std::atomic<uint64_t> g_islandRightSwallowTick{0};
 static std::atomic<bool> g_islandLeftSwallow{false};
+static int g_islandLastSx = 0, g_islandLastSy = 0;
+#ifndef LLMHF_INJECTED
+#define LLMHF_INJECTED 0x00000001
+#endif
+#ifndef LLMHF_LOWER_IL_INJECTED
+#define LLMHF_LOWER_IL_INJECTED 0x00000002
+#endif
 static void sendControlTouch(int action, int sx, int sy) {
     uint8_t payload[22] = {};
     payload[0] = (uint8_t)action;
@@ -4504,10 +4588,16 @@ static bool screenPointInIslandPanel(POINT pt) {
 static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
         MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lParam;
+        // Never intercept Limitless's own synthetic touch clicks (or any injected input).
+        if (ms && (ms->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED))) {
+            return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+        }
         if (wParam == WM_MOUSEMOVE) {
             if (g_islandLeftSwallow.load()) {
                 int sx = 0, sy = 0;
                 screenToStream(ms->pt.x, ms->pt.y, sx, sy);
+                g_islandLastSx = sx;
+                g_islandLastSy = sy;
                 sendControlTouch(1, sx, sy);
             }
             // Defensive cleanup in case a swallowed right-button release never arrives (e.g. input blocked).
@@ -4553,14 +4643,19 @@ static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 g_islandLeftSwallow.store(true);
                 int sx = 0, sy = 0;
                 screenToStream(ms->pt.x, ms->pt.y, sx, sy);
+                g_islandLastSx = sx;
+                g_islandLastSy = sy;
                 sendControlTouch(0, sx, sy); // down
                 return 1; // swallow so the click never reaches the windows/game below
             }
         } else if (wParam == WM_LBUTTONUP) {
             bool swallow = g_islandLeftSwallow.exchange(false);
-            if (swallow || (g_app.islandExpanded.load() && screenPointInIslandPanel(ms->pt))) {
+            bool inPanel = g_app.islandExpanded.load() && screenPointInIslandPanel(ms->pt);
+            if (swallow || inPanel) {
                 int sx = 0, sy = 0;
                 screenToStream(ms->pt.x, ms->pt.y, sx, sy);
+                g_islandLastSx = sx;
+                g_islandLastSy = sy;
                 sendControlTouch(2, sx, sy); // up (even outside the panel so slider drags never stick)
                 return 1;
             }
@@ -4573,16 +4668,22 @@ static void updateIslandHookOnUi() {
     // click-swallow hook installed whenever a session is connected and the Island panel is expanded.
     // It stays just long enough after a right-click dismiss to swallow the paired right-button release.
     bool connected = g_app.connected.load();
-    if (!connected) {
-        g_islandRightSwallow.store(false);
-        g_islandLeftSwallow.store(false);
-    }
     bool want = connected && (g_app.islandExpanded.load() || g_islandRightSwallow.load());
-    if (want && !g_mouseHook) {
+    if (!want) {
+        bool leftWasDown = g_islandLeftSwallow.exchange(false);
+        g_islandRightSwallow.store(false);
+        g_islandRightSwallowTick.store(0);
+        if (leftWasDown && connected) sendControlTouch(2, g_islandLastSx, g_islandLastSy);
+        if (g_mouseHook) {
+            UnhookWindowsHookEx(g_mouseHook);
+            g_mouseHook = nullptr;
+        }
+        return;
+    }
+    if (!g_mouseHook) {
+        g_islandLeftSwallow.store(false);
+        g_islandRightSwallowTick.store(GetTickCount64());
         g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, g_inst, 0);
-    } else if (!want && g_mouseHook) {
-        UnhookWindowsHookEx(g_mouseHook);
-        g_mouseHook = nullptr;
     }
 }
 
@@ -4837,19 +4938,6 @@ static bool immersiveEnableLocked(std::string& msg) {
     return true;
 }
 
-static bool toggleImmersive(std::string& msg) {
-    std::lock_guard<std::mutex> lk(g_immersiveMu);
-    if (g_immersive.load()) {
-        immersiveRestoreLocked("toggle");
-        msg = "immersive mode off (taskbar and work area restored)";
-        sendImmersiveState();
-        return true;
-    }
-    bool ok = immersiveEnableLocked(msg);
-    if (ok) sendImmersiveState();
-    return ok;
-}
-
 // Periodic safety net while immersive is on: Explorer can re-show/re-register the taskbar or reset
 // the monitor work area (display change, Explorer restart, resume). Re-applies full work area and
 // re-hides secondary taskbars; also handles monitor size changes (resolution/orientation).
@@ -4912,6 +5000,193 @@ static void restoreStaleImmersiveOnStartup() {
     immersiveBackupClear();
     llog("immersive: startup recovery restored taskbar/work area " + immersiveRectStr(work) +
          (ok ? "" : " (work restore failed err=" + std::to_string(GetLastError()) + ")"));
+}
+
+// ============================================================================ Tablet taskbar app activation
+// Vanilla Windows activates an app's existing window on whichever display owns it, so clicking a
+// running app's tablet-taskbar button while the window sits on the laptop looks like nothing opened
+// on the tablet. Detect clicks on the tablet's secondary taskbar (physical mouse or forwarded touch)
+// and, if the shell activates/launches an app window on another display, bring that window over to
+// the tablet display. No hooks, no UIA, no shell injection; only documented Win32 window APIs.
+static bool pointOnTabletTaskbar(POINT pt) {
+    DisplayTarget td;
+    if (!resolveTabletDisplay(td)) return false;
+    if (pt.x < td.rect.left || pt.x >= td.rect.right || pt.y < td.rect.top || pt.y >= td.rect.bottom) return false;
+    HWND h = nullptr;
+    while ((h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        if (!IsWindowVisible(h)) continue;
+        RECT r{};
+        if (!GetWindowRect(h, &r)) continue;
+        if (pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom) return true;
+    }
+    return false;
+}
+
+static std::string windowProcessBaseLower(HWND h) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    std::string appLower;
+    std::wstring fullPathW;
+    if (!processInfoForPid(pid, appLower, fullPathW)) return "";
+    return appLower;
+}
+
+static bool isShellUiProcessName(const std::string& p) {
+    return p == "searchhost.exe" || p == "searchapp.exe" || p == "startmenuexperiencehost.exe" ||
+           p == "shellexperiencehost.exe" || p == "shellhost.exe" || p == "textinputhost.exe" ||
+           p == "lockapp.exe" || p == "sihost.exe" || p == "taskhostw.exe" || p == "dwm.exe";
+}
+
+static bool isTaskbarAppCandidate(HWND h) {
+    if (!h || h == g_hwnd || !IsWindow(h) || !IsWindowVisible(h)) return false;
+    if (GetAncestor(h, GA_ROOT) != h) return false;
+    if (GetWindow(h, GW_OWNER) != nullptr) return false;
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return false;
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+    if (isShellSystemWindow(h)) return false;
+    wchar_t title[256] = {};
+    int tn = GetWindowTextW(h, title, 255);
+    bool hasText = false;
+    for (int i = 0; i < tn; i++) if (title[i] > L' ') { hasText = true; break; }
+    if (!hasText && !(ex & WS_EX_APPWINDOW)) return false;
+    RECT r{};
+    if (!GetWindowRect(h, &r)) return false;
+    return (r.right - r.left) >= 100 && (r.bottom - r.top) >= 60;
+}
+
+static bool moveWindowToTabletTaskbar(HWND h, std::string& msg, RECT* finalRectOut = nullptr, bool* zoomedOut = nullptr) {
+    DisplayTarget td;
+    if (!resolveTabletDisplay(td)) { msg = "tablet display unavailable"; return false; }
+    HMONITOR dstHm = MonitorFromPoint(POINT{(td.rect.left + td.rect.right) / 2, (td.rect.top + td.rect.bottom) / 2},
+                                      MONITOR_DEFAULTTONEAREST);
+    HMONITOR srcHm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    if (!dstHm || !srcHm || srcHm == dstHm) return false;
+    MONITORINFO srcMi{}, dstMi{};
+    srcMi.cbSize = sizeof(srcMi);
+    dstMi.cbSize = sizeof(dstMi);
+    if (!GetMonitorInfoW(srcHm, &srcMi) || !GetMonitorInfoW(dstHm, &dstMi)) return false;
+    RECT srcWork = srcMi.rcWork, dstWork = dstMi.rcWork;
+    int sw = srcWork.right - srcWork.left, sh = srcWork.bottom - srcWork.top;
+    int dw = dstWork.right - dstWork.left, dh = dstWork.bottom - dstWork.top;
+    if (sw < 100 || sh < 100 || dw < 100 || dh < 100) return false;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(h, &wp)) return false;
+    bool zoomed = IsZoomed(h) != FALSE || wp.showCmd == SW_SHOWMAXIMIZED;
+    RECT wr{};
+    if (!GetWindowRect(h, &wr)) return false;
+    RECT ref = (zoomed && wp.rcNormalPosition.right > wp.rcNormalPosition.left &&
+                wp.rcNormalPosition.bottom > wp.rcNormalPosition.top)
+                   ? wp.rcNormalPosition : wr;
+    int refW = ref.right - ref.left, refH = ref.bottom - ref.top;
+    if (refW < 120 || refH < 80) {
+        refW = std::min(1100, dw);
+        refH = std::min(720, dh);
+        ref.left = srcWork.left + (sw - refW) / 2;
+        ref.top = srcWork.top + (sh - refH) / 2;
+    }
+    double cxFrac = ((ref.left + ref.right) * 0.5 - srcWork.left) / (double)sw;
+    double cyFrac = ((ref.top + ref.bottom) * 0.5 - srcWork.top) / (double)sh;
+    cxFrac = std::clamp(cxFrac, 0.08, 0.92);
+    cyFrac = std::clamp(cyFrac, 0.08, 0.92);
+    // Keep the source physical size; per-monitor DPI-aware apps scale themselves when they receive
+    // WM_DPICHANGED, and apps that do not keep the same screen proportion on the 1920-wide panel.
+    int nw = std::min(std::max(1, refW), dw);
+    int nh = std::min(std::max(1, refH), dh);
+    if (zoomed) {
+        double wFrac = std::clamp(refW / (double)sw, 0.25, 1.0);
+        double hFrac = std::clamp(refH / (double)sh, 0.25, 1.0);
+        nw = std::max(320, std::min(dw, (int)std::lround(dw * wFrac)));
+        nh = std::max(200, std::min(dh, (int)std::lround(dh * hFrac)));
+    }
+    int nx = (int)std::lround(dstWork.left + cxFrac * dw - nw * 0.5);
+    int ny = (int)std::lround(dstWork.top + cyFrac * dh - nh * 0.5);
+    nx = std::clamp(nx, (int)dstWork.left, (int)std::max((LONG)dstWork.left, (LONG)dstWork.right - nw));
+    ny = std::clamp(ny, (int)dstWork.top, (int)std::max((LONG)dstWork.top, (LONG)dstWork.bottom - nh));
+    bool ok = false;
+    if (zoomed) {
+        // Unmaximize first so the cross-monitor move lands the normal frame on the Tablet work
+        // area, then maximize there; SetWindowPlacement(SW_SHOWMAXIMIZED) leaves Explorer in a
+        // broken zoomed-but-small state after a cross-DPI taskbar activation.
+        ShowWindow(h, SW_RESTORE);
+        ok = SetWindowPos(h, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE) != FALSE;
+        if (ok) ShowWindow(h, SW_MAXIMIZE);
+    } else {
+        ok = SetWindowPos(h, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE) != FALSE;
+    }
+    if (!ok) { msg = "move failed"; return false; }
+    SetForegroundWindow(h);
+    if (finalRectOut) *finalRectOut = RECT{nx, ny, nx + nw, ny + nh};
+    if (zoomedOut) *zoomedOut = zoomed;
+    wchar_t title[160] = {};
+    GetWindowTextW(h, title, 159);
+    std::string t = wideToUtf8Small(title);
+    if (t.empty()) t = "window";
+    msg = "'" + t + "' -> Tablet [" + std::to_string(nx) + "," + std::to_string(ny) + "," +
+          std::to_string(nx + nw) + "," + std::to_string(ny + nh) + "] (" + (zoomed ? "maximized" : "windowed") + ")";
+    return true;
+}
+
+// A DPI-aware app can rescale itself on WM_DPICHANGED after the first cross-monitor move; apply the
+// final rect once more after the DPI transition settles so the window always fits and fills the
+// Tablet work area when maximized. Runs off the cursor thread so cursor streaming never stalls.
+static void finalizeTaskbarMove(HWND h, RECT target, bool zoomed) {
+    if (!h || !IsWindow(h) || !IsWindowVisible(h)) return;
+    int tw = target.right - target.left, th = target.bottom - target.top;
+    if (tw < 1 || th < 1) return;
+    if (zoomed) {
+        DisplayTarget td;
+        HMONITOR tabHm = nullptr;
+        RECT tabWork{};
+        if (resolveTabletDisplay(td)) {
+            tabHm = MonitorFromPoint(POINT{(td.rect.left + td.rect.right) / 2, (td.rect.top + td.rect.bottom) / 2}, MONITOR_DEFAULTTONEAREST);
+            if (tabHm) {
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(tabHm, &mi)) tabWork = mi.rcWork;
+            }
+        }
+        HMONITOR curHm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        RECT cur{};
+        bool haveCur = GetWindowRect(h, &cur) != FALSE;
+        int workW = tabWork.right - tabWork.left, workH = tabWork.bottom - tabWork.top;
+        bool fills = haveCur && workW > 0 && workH > 0 &&
+                     (cur.right - cur.left) >= (int)(workW * 0.8) && (cur.bottom - cur.top) >= (int)(workH * 0.8);
+        if (!tabHm || curHm != tabHm || !IsZoomed(h) || !fills) {
+            if (IsZoomed(h)) ShowWindow(h, SW_RESTORE);
+            SetWindowPos(h, nullptr, target.left, target.top, tw, th, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+            ShowWindow(h, SW_MAXIMIZE);
+            SetForegroundWindow(h);
+            llog("taskbar open: finalized maximized window on Tablet");
+        }
+    } else {
+        RECT cur{};
+        if (GetWindowRect(h, &cur) &&
+            (labs(cur.left - target.left) > 1 || labs(cur.top - target.top) > 1 ||
+             labs((cur.right - cur.left) - tw) > 1 || labs((cur.bottom - cur.top) - th) > 1)) {
+            SetWindowPos(h, nullptr, target.left, target.top, tw, th, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+            SetForegroundWindow(h);
+            llog("taskbar open: fitted window rect after DPI change");
+        }
+    }
+}
+
+static void moveTaskbarWindowAsync(HWND h) {
+    std::thread([h]() {
+        std::string msg;
+        RECT target{};
+        bool zoomed = false;
+        if (!moveWindowToTabletTaskbar(h, msg, &target, &zoomed)) {
+            llog("taskbar open: move failed (" + msg + ")");
+            return;
+        }
+        llog("taskbar open: " + msg);
+        Sleep(120);
+        if (!g_app.running.load()) return;
+        finalizeTaskbarMove(h, target, zoomed);
+    }).detach();
 }
 
 // ============================================================================ Control Deck ops
@@ -6243,10 +6518,10 @@ static uint8_t cursorShapeCode(HCURSOR h, const StdCursors& s) {
     return 0; // arrow / unknown custom cursor / wait & app-starting (stay arrow)
 }
 static void cursorSenderThread() {
-
-    setCurrentThreadName(L"Cursor");    // Stream cursor coordinates at up to ~250 Hz (polled every 4 ms) while connected, so the tablet
-    // can draw the pointer at the freshest position on every 120 Hz vsync (the old 16 ms loop capped
-    // pointer motion at ~60 Hz and felt jittery). Only changed coordinates are transmitted.
+    setCurrentThreadName(L"Cursor");
+    // Stream cursor coordinates at 125 Hz (8 ms waitable timer, matching the 120 Hz panel) while
+    // connected so the tablet draws the pointer at the freshest position on every vsync. Only
+    // changed coordinates/shape are transmitted.
     // Cursor visibility also follows the real Windows cursor state: apps/games that hide the system
     // cursor (ShowCursor(FALSE), SetCursor(NULL), GLFW cursor-disabled/raw-mouse FPS style, fullscreen
     // video, etc.) make GetCursorInfo report no CURSOR_SHOWING / null hCursor, so the tablet overlay
@@ -6254,6 +6529,13 @@ static void cursorSenderThread() {
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     const StdCursors stdCursors = loadStdCursors();
     bool prevLButton = false;
+    bool prevRButton = false;
+    bool lDownOnTaskbar = false;
+    bool tbPending = false;
+    uint64_t tbArmMs = 0, tbDeadlineMs = 0, tbEpoch = 0;
+    HWND tbFgBefore = nullptr;
+    bool tbFgBeforeIconic = false;
+    HWND lastSeenFg = GetForegroundWindow();
     bool prevCursorShown = true;
     bool prevBracketChord = false;
     bool nativeMouseDown = false;
@@ -6321,7 +6603,77 @@ static void cursorSenderThread() {
             ty = (int)std::clamp<LONG>(y - tabletRect.top, 0, rh - 1);
         };
         bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        bool rdown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
         const bool islandOpenNow = g_app.islandExpanded.load();
+        if ((ldown && !prevLButton) || (rdown && !prevRButton)) {
+            g_tbInputEpoch.fetch_add(1, std::memory_order_acq_rel);
+            tbPending = false;
+            lDownOnTaskbar = (ldown && !prevLButton) && connectedNow && uiMode == 0 && g_app.streaming.load() &&
+                             havePt && pointOnTabletTaskbar(pt);
+            if (lDownOnTaskbar) {
+                tbFgBefore = lastSeenFg;
+                tbFgBeforeIconic = tbFgBefore && IsWindow(tbFgBefore) && IsIconic(tbFgBefore) != FALSE;
+            }
+        }
+        if (!ldown && prevLButton) {
+            if (lDownOnTaskbar && connectedNow && uiMode == 0 && g_app.streaming.load() && havePt &&
+                pointOnTabletTaskbar(pt)) {
+                tbPending = true;
+                tbArmMs = tickNow;
+                tbDeadlineMs = tickNow + 2500ULL;
+                tbEpoch = g_tbInputEpoch.load(std::memory_order_acquire);
+            }
+            lDownOnTaskbar = false;
+        }
+        prevRButton = rdown;
+        // Pick up a display-locked touch taskbar tap armed by the touch thread.
+        uint64_t touchArmMs = g_tbTouchArmMs.exchange(0, std::memory_order_acq_rel);
+        if (touchArmMs) {
+            tbPending = true;
+            tbArmMs = touchArmMs;
+            tbDeadlineMs = touchArmMs + 2500ULL;
+            tbEpoch = g_tbTouchArmEpoch.load(std::memory_order_acquire);
+            tbFgBefore = (HWND)g_tbTouchArmFg.load(std::memory_order_relaxed);
+            tbFgBeforeIconic = tbFgBefore && IsWindow(tbFgBefore) && IsIconic(tbFgBefore) != FALSE;
+        }
+        if (tbPending) {
+            if (!connectedNow || uiMode != 0 || tickNow >= tbDeadlineMs ||
+                g_tbInputEpoch.load(std::memory_order_acquire) != tbEpoch) {
+                tbPending = false;
+            } else if (tbFgBefore && !tbFgBeforeIconic && IsWindow(tbFgBefore) && IsIconic(tbFgBefore)) {
+                // The click minimized the previously foreground app (taskbar toggle); any new
+                // foreground window is just the fallback app, not something to move.
+                tbPending = false;
+            } else if (tickNow >= tbArmMs + 140ULL) {
+                HWND fg = GetForegroundWindow();
+                // A minimized window can remain the foreground handle while iconic; its own
+                // taskbar click restores it, so treat that restoration as an activation too.
+                if (fg && (fg != tbFgBefore || (tbFgBeforeIconic && !IsIconic(fg)))) {
+                    wchar_t cls[80] = {};
+                    GetClassNameW(fg, cls, 79);
+                    bool taskbarClass = wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+                    if (!taskbarClass) {
+                        std::string proc = windowProcessBaseLower(fg);
+                        if (isShellSystemWindow(fg) || isShellUiProcessName(proc)) {
+                            tbPending = false; // Start/Search/flyout/desktop, not an app activation
+                        } else if (fg == g_hwnd) {
+                            tbPending = false;
+                        } else if (IsIconic(fg)) {
+                            // Shell is restoring/launching the app; keep waiting for its window.
+                        } else if (isTaskbarAppCandidate(fg)) {
+                            DisplayTarget td;
+                            HMONITOR tabHm = nullptr;
+                            if (resolveTabletDisplay(td)) {
+                                tabHm = MonitorFromPoint(POINT{(td.rect.left + td.rect.right) / 2, (td.rect.top + td.rect.bottom) / 2}, MONITOR_DEFAULTTONEAREST);
+                            }
+                            HMONITOR fgHm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                            if (tabHm && fgHm && fgHm != tabHm) moveTaskbarWindowAsync(fg);
+                            tbPending = false;
+                        }
+                    }
+                }
+            }
+        }
         if (ldown && !prevLButton && havePt) {
             bool forwardNative = connectedNow && uiMode != 0 && !islandOpenNow && onTabletPt && !g_islandLeftSwallow.load();
             if (forwardNative) {
@@ -6370,6 +6722,7 @@ static void cursorSenderThread() {
                 g_lastCursorShape.store((int)cursorShape);
             }
         }
+        lastSeenFg = GetForegroundWindow();
         if (hTimer) {
             LARGE_INTEGER due;
             // Waitable-timer units are 100 ns: -80000 = 8 ms (125 Hz, matching the 120 Hz panel;
@@ -7641,55 +7994,6 @@ static void streamWorkerThreadLite() {
 }
 
 // ============================================================================ telemetry
-typedef int(__cdecl* nvmlInit_t)();
-typedef int(__cdecl* nvmlGetHandle_t)(unsigned int, void**);
-typedef int(__cdecl* nvmlGetUtil_t)(void*, void*);
-typedef int(__cdecl* nvmlGetTemp_t)(void*, int, unsigned int*);
-typedef int(__cdecl* nvmlGetClock_t)(void*, int, unsigned int*);
-typedef int(__cdecl* nvmlGetPower_t)(void*, unsigned int*);
-typedef int(__cdecl* nvmlGetMem_t)(void*, void*);
-typedef int(__cdecl* nvmlGetFan_t)(void*, unsigned int*);
-typedef int(__cdecl* nvmlGetName_t)(void*, char*, unsigned int);
-struct Nvml {
-    HMODULE mod = nullptr;
-    bool tried = false, ok = false;
-    void* dev = nullptr;
-    nvmlInit_t init = nullptr;
-    nvmlGetHandle_t getHandle = nullptr;
-    nvmlGetUtil_t getUtil = nullptr;
-    nvmlGetTemp_t getTemp = nullptr;
-    nvmlGetClock_t getClock = nullptr;
-    nvmlGetPower_t getPower = nullptr;
-    nvmlGetMem_t getMem = nullptr;
-    nvmlGetFan_t getFan = nullptr;
-    nvmlGetName_t getName = nullptr;
-    struct Util { unsigned int gpu, memory; };
-    struct Mem { unsigned long long total, free, used; };
-    void load() {
-        if (tried) return;
-        tried = true;
-        mod = LoadLibraryA("nvml.dll");
-        if (!mod) {
-            char path[MAX_PATH] = "C:\\Windows\\System32\\nvml.dll";
-            mod = LoadLibraryA(path);
-        }
-        if (!mod) return;
-        init = (decltype(init))GetProcAddress(mod, "nvmlInit_v2");
-        getHandle = (decltype(getHandle))GetProcAddress(mod, "nvmlDeviceGetHandleByIndex_v2");
-        getUtil = (decltype(getUtil))GetProcAddress(mod, "nvmlDeviceGetUtilizationRates");
-        getTemp = (decltype(getTemp))GetProcAddress(mod, "nvmlDeviceGetTemperature");
-        getClock = (decltype(getClock))GetProcAddress(mod, "nvmlDeviceGetClockInfo");
-        getPower = (decltype(getPower))GetProcAddress(mod, "nvmlDeviceGetPowerUsage");
-        getMem = (decltype(getMem))GetProcAddress(mod, "nvmlDeviceGetMemoryInfo");
-        getFan = (decltype(getFan))GetProcAddress(mod, "nvmlDeviceGetFanSpeed");
-        getName = (decltype(getName))GetProcAddress(mod, "nvmlDeviceGetName");
-        if (!init || !getHandle || !getUtil || !getTemp || !getClock || !getPower || !getMem) return;
-        if (init() != 0) return;
-        if (getHandle(0, &dev) != 0) return;
-        ok = true;
-    }
-} g_nvml;
-
 static std::string jsonEscape(const std::string& s) {
     std::string o;
     for (char c : s) {
@@ -7722,85 +8026,18 @@ static std::string foregroundProcessName() {
 }
 
 static void telemetryThread() {
-
-    setCurrentThreadName(L"Telemetry");    g_nvml.load();
-    ULARGE_INTEGER prevIdle{}, prevKernel{}, prevUser{};
-    GetSystemTimes((FILETIME*)&prevIdle, (FILETIME*)&prevKernel, (FILETIME*)&prevUser);
+    setCurrentThreadName(L"Telemetry");
     while (g_app.running.load() && !g_telStop.load()) {
         uint64_t cycleStart = nowUs();
         if (g_telSock.load() == INVALID_SOCKET) {
             Sleep(100);
             continue;
         }
-        // CPU
-        ULARGE_INTEGER idle{}, kernel{}, user{};
-        GetSystemTimes((FILETIME*)&idle, (FILETIME*)&kernel, (FILETIME*)&user);
-        double cpu = NAN;
-        uint64_t dIdle = idle.QuadPart - prevIdle.QuadPart;
-        uint64_t dKernel = kernel.QuadPart - prevKernel.QuadPart;
-        uint64_t dUser = user.QuadPart - prevUser.QuadPart;
-        if (dKernel + dUser > 0) cpu = (1.0 - (double)dIdle / (double)(dKernel + dUser)) * 100.0;
-        prevIdle = idle; prevKernel = kernel; prevUser = user;
-        // Memory
-        MEMORYSTATUSEX ms{};
-        ms.dwLength = sizeof(ms);
-        GlobalMemoryStatusEx(&ms);
-        int ramUsedMb = (int)((ms.ullTotalPhys - ms.ullAvailPhys) / (1024 * 1024));
-        int ramTotalMb = (int)(ms.ullTotalPhys / (1024 * 1024));
-        // Battery
-        SYSTEM_POWER_STATUS sps{};
-        GetSystemPowerStatus(&sps);
-        int battPct = (sps.BatteryLifePercent <= 100) ? sps.BatteryLifePercent : -1;
-        bool ac = sps.ACLineStatus == 1;
-        // Ping
-        double pingMs = NAN;
-        HANDLE icmp = IcmpCreateFile();
-        if (icmp != INVALID_HANDLE_VALUE) {
-            IPAddr addr = inet_addr("1.1.1.1");
-            char reply[256];
-            DWORD r = IcmpSendEcho(icmp, addr, nullptr, 0, nullptr, reply, sizeof(reply), 400);
-            if (r > 0) pingMs = (double)((ICMP_ECHO_REPLY*)reply)->RoundTripTime;
-            IcmpCloseHandle(icmp);
-        }
-        // GPU (NVML)
-        std::string gpuJson = "[]";
-        if (g_nvml.ok) {
-            Nvml::Util util{};
-            unsigned int tempC = 0, clockMhz = 0, powerMw = 0, fan = 0;
-            Nvml::Mem mem{};
-            bool hasU = g_nvml.getUtil(g_nvml.dev, &util) == 0;
-            bool hasT = g_nvml.getTemp(g_nvml.dev, 0, &tempC) == 0;
-            bool hasC = g_nvml.getClock(g_nvml.dev, 0, &clockMhz) == 0;
-            bool hasP = g_nvml.getPower(g_nvml.dev, &powerMw) == 0;
-            bool hasM = g_nvml.getMem(g_nvml.dev, &mem) == 0;
-            bool hasF = g_nvml.getFan && g_nvml.getFan(g_nvml.dev, &fan) == 0;
-
-            char gname[96] = {};
-            bool hasN = g_nvml.getName && g_nvml.getName(g_nvml.dev, gname, sizeof(gname)) == 0 && gname[0] != 0;
-            std::string gj = "[{";
-            gj += "\"name\":\"" + jsonEscape(hasN ? std::string(gname) : std::string("NVIDIA GPU")) + "\"";
-            if (hasU) gj += ",\"util\":" + std::to_string(util.gpu);
-            if (hasT) gj += ",\"tempC\":" + std::to_string(tempC);
-            if (hasC) gj += ",\"clockMhz\":" + std::to_string(clockMhz);
-            if (hasP) { char b[48]; snprintf(b, sizeof(b), ",\"powerW\":%.1f", powerMw / 1000.0); gj += b; }
-            if (hasM) gj += ",\"memUsedMb\":" + std::to_string(mem.used / (1024 * 1024)) + ",\"memTotalMb\":" + std::to_string(mem.total / (1024 * 1024));
-            if (hasF) gj += ",\"fanRpm\":" + std::to_string(fan);
-            gj += "}]";
-            gpuJson = gj;
-        }
         std::string app = foregroundProcessName();
         bool live = g_app.streaming.load();
-        double sMbps = live ? g_app.mbpsX100.load() / 100.0 : 0.0;
-        double sCap = live ? g_app.captureFpsX100.load() / 100.0 : 0.0;
-        double sEnc = live ? g_app.encodeFpsX100.load() / 100.0 : 0.0;
         double sSend = live ? g_app.sendFpsX100.load() / 100.0 : 0.0;
-        uint32_t sDrop = live ? g_app.devDropped.load() : 0;
         double sLat = live ? g_app.devE2eAvgUs.load() / 1000.0 : 0.0;
-        uint32_t sInFlight = live ? g_app.inFlight.load() : 0;
-        char cpuBuf[32], pingBuf[32], battBuf[32], numBuf[128];
-        if (std::isnan(cpu)) strcpy(cpuBuf, "null"); else snprintf(cpuBuf, sizeof(cpuBuf), "%.1f", cpu);
-        if (std::isnan(pingMs)) strcpy(pingBuf, "null"); else snprintf(pingBuf, sizeof(pingBuf), "%.0f", pingMs);
-        if (battPct < 0) strcpy(battBuf, "null"); else snprintf(battBuf, sizeof(battBuf), "%d", battPct);
+        char numBuf[64];
         int masterPct = 0;
         bool masterMuted = false;
         bool masterOk = audioMasterGet(masterPct, masterMuted);
@@ -7828,49 +8065,16 @@ static void telemetryThread() {
         displayLockSnapshot(dlActive, dlKind, dlLabel);
         std::string lockTarget = dlActive ? (dlKind == 1 ? "Laptop" : (dlKind == 2 ? "Tablet" : "Display")) : "";
         std::string json;
-        json.reserve(4096 + audioJson.size());
+        json.reserve(512 + audioJson.size());
         json += "{\"ts\":" + std::to_string((unsigned long long)nowUs());
-        json += ",\"fps\":{\"game\":null,\"avg\":null,\"low1\":null}";
-        json += ",\"cpu\":{\"util\":" + std::string(cpuBuf) + "}";
-        json += ",\"gpu\":" + gpuJson;
-        json += ",\"ram\":{\"usedMb\":" + std::to_string(ramUsedMb) + ",\"totalMb\":" + std::to_string(ramTotalMb) + "}";
-        json += ",\"battery\":{\"percent\":" + std::string(battBuf) + ",\"ac\":" + (ac ? "true" : "false") + "}";
-        json += ",\"ping\":{\"host\":\"1.1.1.1\",\"ms\":" + std::string(pingBuf) + "}";
-        snprintf(numBuf, sizeof(numBuf), "%.2f", sMbps);
-        json += ",\"stream\":{\"live\":" + std::string(live ? "true" : "false") + ",\"bitrateMbps\":" + numBuf;
-        json += ",\"targetMbps\":" + std::to_string(g_app.effectiveBitrateMbps.load()) +
-                ",\"presetMbps\":" + std::to_string(g_app.bitrateMbps.load());
-        snprintf(numBuf, sizeof(numBuf), "%.2f", sCap); json += ",\"captureFps\":" + std::string(numBuf);
-        snprintf(numBuf, sizeof(numBuf), "%.2f", sEnc); json += ",\"encodeFps\":" + std::string(numBuf);
+        json += ",\"stream\":{\"live\":" + std::string(live ? "true" : "false");
         snprintf(numBuf, sizeof(numBuf), "%.2f", sSend); json += ",\"sendFps\":" + std::string(numBuf);
-        json += ",\"dropped\":" + std::to_string(sDrop);
         snprintf(numBuf, sizeof(numBuf), "%.2f", sLat); json += ",\"latencyMs\":" + std::string(numBuf);
-        json += ",\"inFlight\":" + std::to_string(sInFlight);
-        std::string encLabel = "idle";
-        if (live) {
-            if (g_liteActive.load()) {
-                int lk = g_liteEncoderKind.load();
-                encLabel = lk == 1 ? "INTEL QSV H264 (LITE 1080p60)" : (lk == 2 ? "SOFTWARE H264 FALLBACK (LITE 1080p60)" : "H264 LITE 1080p60");
-            } else {
-                encLabel = "NVENC HEVC";
-            }
-        }
-        json += ",\"encoder\":\"" + jsonEscape(encLabel) + "\"";
-        json += ",\"width\":" + std::to_string(g_geo.streamW.load()) + ",\"height\":" + std::to_string(g_geo.streamH.load()) + "}";
-        bool liteNow = g_liteActive.load() != 0;
-        int liteMask = g_liteReason.load() & 3;
-        if (g_liteTestMask) liteMask = g_liteTestMask & 3;
-        json += ",\"power\":{\"syncMode\":\"" + std::string(g_app.syncMode.load() == 0 ? "auto" : (g_app.syncMode.load() == 1 ? "performance" : "saver")) +
-                "\",\"ac\":" + (g_app.acOnline.load() ? "true" : "false") + ",\"targetFps\":" + std::to_string(g_app.targetFps.load()) +
-                ",\"dgpu\":" + (g_dgpuActive.load() ? "true" : "false") +
-                ",\"autoLite\":" + (g_autoLiteEnabled.load() ? "true" : "false") +
-                ",\"liteActive\":" + (liteNow ? "true" : "false") +
-                ",\"liteReason\":\"" + jsonEscape(liteNow ? liteReasonText(liteMask) : std::string("")) + "\"}";
+        json += "}";
         json += ",\"activeApp\":\"" + jsonEscape(app) + "\"";
         json += ",\"audio\":" + audioJson;
         json += ",\"immersive\":" + std::string(g_immersive.load() ? "true" : "false");
         json += ",\"displayLock\":{\"active\":" + std::string(dlActive ? "true" : "false") + ",\"target\":\"" + jsonEscape(lockTarget) + "\"}";
-
         json += "}";
         sendTelemetry(json);
         int pollTick = 0;

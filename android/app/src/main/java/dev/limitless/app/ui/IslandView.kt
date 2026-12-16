@@ -150,6 +150,25 @@ class IslandView(context: Context) : View(context) {
 
     private fun u(): Float = if (width > 0) width / DESIGN_W else 1f
 
+    private fun inZoneAt(x: Float, y: Float): Boolean {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f) return false
+        val zw = w * zoneWidthPermille / 1000f
+        val cx = w * zoneCenterPermille / 1000f
+        val zh = zoneHeightPx * (h / 1200f)
+        return x >= cx - zw / 2f && x <= cx + zw / 2f && y >= 0f && y <= zh
+    }
+
+    private fun inPanelAt(x: Float, y: Float): Boolean {
+        val uu = u()
+        val pw = PANEL_W * uu
+        val ph = (BASE_H + if (mixerTarget) MIXER_H else 0f) * uu
+        val left = (width.toFloat() - pw) / 2f
+        val top = TOP * uu
+        return x >= left && x <= left + pw && y >= top && y <= top + ph
+    }
+
     private fun finalRect(): RectF {
         val uu = u()
         val w = width.toFloat()
@@ -319,7 +338,6 @@ class IslandView(context: Context) : View(context) {
         suppressHoverUntilExit = false
         if (state == St.EXPANDED && expandTarget >= 1f && !animating &&
             abs(mixer - (if (mixerTarget) 1f else 0f)) < 0.01f) return
-        val wasExpanded = state == St.EXPANDED
         state = St.EXPANDED
         hoverHit = null
         mixerAnimating = false
@@ -533,8 +551,8 @@ class IslandView(context: Context) : View(context) {
         lastCursorX = x
         lastCursorY = y
         if (width == 0) return
-        val inZone = visible && zoneRect().contains(x, y)
-        val inPanel = visible && finalRect().contains(x, y)
+        val inZone = visible && inZoneAt(x, y)
+        val inPanel = visible && inPanelAt(x, y)
         if (suppressHoverUntilExit && !inZone && !inPanel) suppressHoverUntilExit = false
         when (state) {
             St.HIDDEN -> {
@@ -1013,6 +1031,7 @@ class IslandView(context: Context) : View(context) {
         if (ep <= 0.001f) { drawnRect.setEmpty(); return }
         val uu = u()
         val cur = currentRect()
+        val g = Geo()
         drawnRect.set(cur.left - 8f * uu, cur.top - 8f * uu, cur.right + 8f * uu, cur.bottom + 30f * uu)
         val p = ep.coerceIn(0f, 1f)
         val rad = PILL_H * uu / 2f + (30f * uu - PILL_H * uu / 2f) * smoothstep(0.04f, 0.94f, p)
@@ -1032,7 +1051,7 @@ class IslandView(context: Context) : View(context) {
         }
 
         if (animating && snapValid) {
-            drawTransitionContent(c, cur, rad, uu, p)
+            drawTransitionContent(c, cur, rad, uu, p, g)
         } else if (p > 0.02f) {
             val includeMixer = mixerTarget && mixer > 0.5f
             val sig = contentSignature(includeMixer)
@@ -1040,7 +1059,6 @@ class IslandView(context: Context) : View(context) {
                 captureAnimSnapshot(includeMixer)
             }
             drawSnapshotAtOneToOne(c, cur, rad, uu)
-            val g = Geo()
             drawHeaderStatus(c, g, uu)
             if (hoverHit != null || downHit != null) {
                 c.save()
@@ -1055,7 +1073,7 @@ class IslandView(context: Context) : View(context) {
     }
 
     /** Draw the cached panel content during open/close/mixer transitions without slicing text. */
-    private fun drawTransitionContent(c: Canvas, cur: RectF, rad: Float, uu: Float, p: Float) {
+    private fun drawTransitionContent(c: Canvas, cur: RectF, rad: Float, uu: Float, p: Float, g: Geo) {
         val bmp = snapBmp ?: return
         val sw = snapW.toFloat()
         val sh = snapH.toFloat()
@@ -1067,7 +1085,7 @@ class IslandView(context: Context) : View(context) {
             drawSnapshotAtOneToOne(c, cur, rad, uu)
             c.save()
             c.clipPath(panelClip)
-            drawHeaderStatus(c, Geo(), uu)
+            drawHeaderStatus(c, g, uu)
             c.restore()
             return
         }
@@ -1092,7 +1110,7 @@ class IslandView(context: Context) : View(context) {
         c.translate(left, top)
         c.scale(s, s)
         c.translate(-contentLeft, -contentTop)
-        drawHeaderStatus(c, Geo(), uu, alpha)
+        drawHeaderStatus(c, g, uu, alpha)
         c.restore()
         c.restore()
         contentPaint.alpha = 255

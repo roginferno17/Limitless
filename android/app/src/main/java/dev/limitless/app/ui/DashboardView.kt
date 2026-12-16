@@ -121,8 +121,6 @@ class DashboardView(context: Context) : View(context) {
         for (k in pressGoal.keys) pressGoal[k] = 0f
     }
 
-    private var lastBatteryReadMs = 0L
-
     var lastResult: String = ""
         private set
     private var lastResultOk: Boolean = true
@@ -173,23 +171,6 @@ class DashboardView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         handler.removeCallbacks(ticker)
         super.onDetachedFromWindow()
-    }
-
-    private fun refreshLocalBattery() {
-        val now = System.currentTimeMillis()
-        if (now - lastBatteryReadMs < 1000) return
-        lastBatteryReadMs = now
-        try {
-            val intent = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
-            if (intent != null) {
-                val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
-                val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
-                val status = intent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
-                if (level >= 0 && scale > 0) AppState.tabletBatteryPct = level * 100 / scale
-                AppState.tabletCharging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING || status == android.os.BatteryManager.BATTERY_STATUS_FULL
-            }
-        } catch (_: Throwable) {
-        }
     }
 
     private fun drawFooter(c: Canvas, u: Float) {
@@ -906,7 +887,6 @@ class DashboardView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width == 0) return
-        refreshLocalBattery()
         hits.clear()
         val u = width / 2560f
         Art.background(canvas, width.toFloat(), height.toFloat())

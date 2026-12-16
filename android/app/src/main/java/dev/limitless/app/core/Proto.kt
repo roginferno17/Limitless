@@ -54,10 +54,7 @@ object Proto {
 
     // telemetry envelope types
     const val T_PC_TELEMETRY = 1
-    const val T_TABLET_TELEMETRY = 2
 
     const val MODE_SECONDARY = 0
     const val MODE_DECK = 2
-
-    const val VERSION_NAME = "0.4.6"
 }
