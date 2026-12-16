@@ -2153,3 +2153,18 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 
 ### Notes
 - No wire-format changes: VStats remains 44 bytes (event-driven cadence/direct write), Cursor remains 8 bytes (atomic GL snapshot in Display mode, native overlay in Deck/expanded Island), audio remains 16-byte AUDL config + PCM16 stereo (process loopback produces 48 kHz PCM16 directly); host z-order handling is documented Win32 polling/SetWindowPos only (no new hooks/UIA/game interference).
+
+## 2026-12-17 - Session 66 (Remove Xiaomi HyperOS Video toolbox overlay)
+
+### Request
+- "@image.png please get rid of this" (screenshot of a dark-purple floating Xiaomi tool panel with a large white gear button and tool icons appearing over Limitless on the tablet).
+
+### Implementation
+- Identified the overlay as Xiaomi HyperOS **Video toolbox** (the edge shortcut/side panel for video playback apps, opened via Settings > Additional settings > Video toolbox; backed by `com.miui.securitycenter/VideoToolBoxService` and `Settings.Secure pref_videobox_switch_status`). It is not drawn by Limitless.
+- Opened the tablet's Video toolbox settings page and turned the **Video toolbox** master switch OFF (shortcut toggle dimmed automatically). `settings get secure pref_videobox_switch_status` now returns `0` (was `1`); no package removal/disabling, no root, no other system settings changed. Video toolbox is simply off for the tablet (reversible from the same Settings page).
+- Relaunched `dev.limitless.app/.MainActivity` to Display mode after Settings; host stream resumed automatically.
+
+### Verified
+- Settings screenshot (`s67_vb2`) shows `Video toolbox` switch OFF and `Video toolbox shortcut` dimmed/disabled; `pref_videobox_switch_status=0`.
+- Tablet focus `dev.limitless.app/.MainActivity`, Display streaming ~120 fps / **0 drops** / `sentFps 120.0`, `devFps 119.7-120.1`, E2E ~34.7 ms, OpenCode live; no test files left on `/sdcard`.
+- No code/APK/host changes were required; packaged host/APK remain `0.4.8`/20 as verified in Session 65.
