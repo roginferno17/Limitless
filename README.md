@@ -20,7 +20,7 @@ Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `
 `dist\Limitless.exe` (~14.4 MB, Windows x64, static CRT, no installer/dependencies) is the complete Limitless host, and a **`Limitless`** shortcut is placed on the Desktop. Double-click it (no arguments) and it does the rest automatically:
 
 1. Extracts its embedded payload (Geist fonts, Android platform-tools `adb.exe` + DLLs, tablet APK, camera helper/DLL, licenses) to `%LOCALAPPDATA%\Limitless\runtime` on first launch (stamp-checked, reused afterwards).
-2. Verifies the guarded tablet `dd5697a0` (serial + `nabu` / `21051182G`), auto-installs or updates the bundled `dev.limitless.app` APK if missing/older (current versionCode 3 / 0.3.1), sets ADB forwards, launches the tablet app with a session token, connects control/telemetry and starts streaming using the saved resolution / Power Sync settings.
+2. Verifies the guarded tablet `dd5697a0` (serial + `nabu` / `21051182G`), auto-installs or updates the bundled `dev.limitless.app` APK if missing/older (current versionCode 4 / 0.3.2), sets ADB forwards, launches the tablet app with a session token, connects control/telemetry and starts streaming using the saved resolution / Power Sync settings.
 3. Keeps retrying every ~4 s while the tablet is unplugged/unauthorized, and automatically reconnects/relaunches if the tablet app dies or USB drops.
 4. Pressing **STOP STREAM** stops auto-retry until **LAUNCH** is clicked again. `--no-autolaunch` disables automatic launch for debugging.
 

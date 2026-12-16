@@ -479,3 +479,13 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Stream**: `dist\Limitless.exe` standalone -> DISPLAY9 2560x1600 / 120 target -> `sentFps 112-118`, `devFps 112-117`, `drops=0`, e2e ~39-45 ms, inflight 4-5.
 - **UI regression**: Performance + Control Deck (icons/fonts/theme after cleanup) and host console screenshots verified; DISPLAY switch resumed first frame +439 ms.
 - **Reconnect**: force-stop tablet app -> auto relaunch ~4.2 s later -> `sentFps 112`, `drops=0`, e2e 45 ms.
+
+### Session 43 Control Deck rebuild + interactivity verification (2026-12-16)
+- **Build/package**: host `/W4` clean (only /EHsc test-config notice); Android APK clean; `windows/package.ps1` -> `dist\Limitless.exe` `15,073,280` bytes (14.38 MB).
+- **Auto-update**: versionCode 3 -> log `tablet app outdated (versionCode 3); installing bundled APK versionCode=4` -> installed; tablet `versionCode=4 versionName=0.3.2`.
+- **Runtime refresh fix**: forced payload refresh with persistent adb daemon holding adb files -> `runtime: prepared 12 embedded file(s)` (0 failed).
+- **Stream**: packaged launch -> DISPLAY9 2560x1600 @120 target -> `sentFps 100-114`, `devFps 99-113`, `drops=0`, e2e ~43-52 ms, inflight 5.
+- **Deck visual**: screenshot comparison against reference mockup - casing/spark/rail capsule/hero notch/teleport pill/inset 3x3 mixer/stacked cards/light tablet card/fanned media panel all match; outlined empty mixer pills present.
+- **Touch RPCs verified**: lock (`display_lock` ok=1), master mute (`set_mute`), mixer tap (`set_app_mute`), mixer drag (`set_app_volume` 57->65->100), SPKR (`audio_to_tablet`), media (`media playpause`), screenshot (`screenshot` saved PNG), brightness slider local 50->73->50%.
+- **PC mouse forwarding**: Click-Cursor on VDD (2385,1251) toggled SPKR via host polling `Touch`; PC drag on brightness slider moved tablet brightness to 73% (screenshot verified); Island hook move forwarding + touch pass-through implemented.
+- **Final**: `dist\Limitless.exe` running connected in Deck mode; master muted 0%, Wallpaper64 100% unmuted, display lock released, no active audio route, brightness 50%.

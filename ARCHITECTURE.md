@@ -285,22 +285,26 @@ battery/temp/current/brightness/refresh+stream/presented). Hybrid has been remov
   **`immersive`**, media keys, screenshot (`screenshot` cursor display, `screenshot_combined` virtual desktop; WIC
   PNG), Task Manager, display lock, legacy `move_window`, power profile, sleep/restart/shutdown (confirmed).
   Nothing is passed to a shell.
-- Deck (mode 2, redesigned Session 39 following the local reference layout): obsidian outer frame with modular
-  zones — left rail (white spark brand circle, 7 tool buttons SHOT/BOTH/LOCK/MOVE/FULL/SPKR/CAM with active-state
-  gradients, bottom DISPLAY mode button), centre burgundy hero (active PC window, primary white `WINDOW TELEPORT`
-  pill + global hotkey hint, bottom media transport bar with play/pause/prev/next and real stream health bar), centre
-  bottom **App Audio Mixer** (2x3 grid, icons, ACTIVE/IDLE session label, per-app slider + mute, +N MORE), right column
-  (link pill, **Master Audio** with big percent, mute, slider and Speaker Override switch, **Display** card with
-  Display Lock + Immersive switches, **Tablet** card with brightness slider, battery/charging and temp/current/panel/
-  stream rows). Action results echo in the footer. Tablet brightness is device-local via fullscreen
-  `LayoutParams.screenBrightness` (5-100%, persisted in SharedPreferences, initialized from system brightness, no
-  WRITE_SETTINGS); master/app volume are optimistic locally and reconciled by telemetry/control messages.
+- Deck (mode 2, rebuilt Session 43 directly from the reference wireframe `64b7d277f909aa5b5084805d0926f82f.jpg`):
+  outer rounded obsidian casing; top-left light spark disc; vertical rail capsule with 5 tool tiles
+  (SHOT / BOTH / LOCK / MOVE / FULL, active gradients + press labels), lower SPKR tile and circular DISPLAY mode
+  button; large burgundy hero with centered picture glyph + active window name, top status row (linked/live
+  FPS/latency), circular camera-override notch button on its left edge and the white `WINDOW TELEPORT` capsule
+  (spark disc + configured hotkey) at bottom-left; inset bottom-right **APP AUDIO MIXER** cutout (white header pill,
+  3x3 pill grid: active/volume fill, app name + %; horizontal drag adjusts volume, tap toggles mute, empty slots are
+  outlined pills, up to 9 sessions + N MORE); right column with link pill, three overlapping stacked cards
+  (MASTER AUDIO with volume %, mute disc and slider / DISPLAY with LOCK + IMMERSIVE toggle buttons / light TABLET
+  card with brightness slider, battery/charging and temp/current/refresh/stream rows), and the bottom-right MEDIA
+  fan panel (white header pill, circular screenshot shutter, three fanned media cards = NEXT / PREV / PLAY-PAUSE).
+  Action results echo in the footer. Tablet brightness is device-local via fullscreen `LayoutParams.screenBrightness`
+  (5-100%, persisted in SharedPreferences, initialized from system brightness, no WRITE_SETTINGS); master/app volume
+  are optimistic locally and reconciled by telemetry/control messages.
 - Macros/recording/OBS remain future work; sleep/restart/shutdown RPCs still require explicit `{"confirm":true}` on the host side.
 
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 3 / 0.3.1), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 4 / 0.3.2), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -309,22 +313,32 @@ battery/temp/current/brightness/refresh+stream/presented). Hybrid has been remov
 - **Runtime extraction**: `prepareRuntimePayload()` runs before anything else on startup, compares the embedded
   stamp resource with `%LOCALAPPDATA%\Limitless\runtime\.stamp` (or checks file sizes), and writes the payload to
   `runtime\` (`fonts\*`, `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `limitless.apk`, `limitless_camtool.exe`,
-  `limitless_vcam_source.dll`, `adb-NOTICE.txt`). `findAdb()` prefers exe-dir / runtime-payload `adb.exe` then
+  `limitless_vcam_source.dll`, `adb-NOTICE.txt`). If a forced refresh cannot replace an existing file with the
+  same expected size because a child process holds it open (the persistent `adb.exe` server), that existing file is
+  kept and the extraction still succeeds. `findAdb()` prefers exe-dir / runtime-payload `adb.exe` then
   existing SDK/PATH installs; `loadUiFonts()` and `camExeDir()` use the extracted runtime files (dev builds fall
   back to files next to the exe).
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 3, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 4, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.3.1 / versionCode 3; handshake appVersion string updated to 0.3.1.
+  app version is 0.3.2 / versionCode 4; handshake appVersion string updated to 0.3.2.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
   re-forwards ports, relaunches activity if killed, restarts encoder session, requests IDR, restores mode.
+- **Native-mode PC mouse forwarding (Session 43)**: while the tablet displays a native mode (Performance / Deck),
+  `cursorSenderThread` polls `GetCursorPos` + `GetAsyncKeyState(VK_LBUTTON)` (documented APIs, no extra hook) and,
+  when the cursor is over the confirmed Tablet/VDD display rect and Island is collapsed, sends host `Touch` (type 4)
+  down/move/up packets so PC mouse clicks and drags drive the same `DashboardView` controls as finger touch
+  (`MainActivity.onHostTouch` -> `DashboardView.remoteTouch`). Clicks started on the VDD display in native modes
+  are not recorded as desktop launch clicks; mode change/disconnect releases any in-progress drag. The existing
+  Island mouse hook also forwards `WM_MOUSEMOVE` while a left-button Island drag is captured, so sliders track the
+  cursor continuously; tablet taps outside an open Island panel collapse it and pass the same tap through.
 - Device guard: every ADB invocation is built from `DeviceGuard::tablet()` = `-s dd5697a0` only after verifying
   `ro.product.model=21051182G` & `ro.product.device=nabu`.
 

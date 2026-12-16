@@ -287,16 +287,20 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onHostTouch(action: Int, x: Int, y: Int) {
         runOnUiThread {
-            if (!island.isOpen()) return@runOnUiThread
             val vw = root.width.coerceAtLeast(1).toFloat()
             val vh = root.height.coerceAtLeast(1).toFloat()
             val (sw, sh) = streamSize()
             val vx = x * vw / sw
             val vy = y * vh / sh
-            when (action) {
-                0 -> island.pointerDown(vx, vy)
-                1 -> island.pointerMove(vx, vy)
-                2 -> island.pointerUp(vx, vy)
+            if (island.isOpen()) {
+                when (action) {
+                    0 -> island.pointerDown(vx, vy)
+                    1 -> island.pointerMove(vx, vy)
+                    2 -> island.pointerUp(vx, vy)
+                }
+            } else if (AppState.mode != Proto.MODE_SECONDARY) {
+                // PC mouse over the tablet display drives the native Performance / Deck UI too.
+                dashboard.remoteTouch(action, vx, vy)
             }
         }
     }

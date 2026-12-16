@@ -1486,3 +1486,37 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 
 ### Notes
 - Session 41 history mentions 13 embedded files (Geist Bold included); current payload is 12 files and exe size 14.37 MB.
+
+## 2026-12-16 - Session 43 (Control Deck rebuilt from reference mockup + full touch/mouse interactivity)
+
+### Request
+- Control Deck layout looked nothing like the reference image `64b7d277f909aa5b5084805d0926f82f.jpg`, and controls inside the Deck were not interactable.
+
+### Implementation
+- **Deck layout rebuild (`DashboardView.kt`, Session 43)**: replaced the previous rail/hero/sidebar arrangement with a normalized `DeckGeo` mapping of the reference wireframe coordinates onto the 2560x1600 design canvas:
+  - outer rounded obsidian casing spanning the content area (below shared header, above footer);
+  - top-left cream spark disc; vertical rail capsule with 5 tool tiles (SHOT / BOTH / LOCK / MOVE / FULL, active gradients, press feedback, labels), lower SPKR tile, and circular DISPLAY mode button with label;
+  - large burgundy hero with centered picture glyph + active window name/subtitle, top status row (LINKED / LIVE FPS+latency), circular camera-override notch button carved into left edge, and bottom-left white `WINDOW TELEPORT` pill (dark spark disc + configured hotkey);
+  - inset bottom-right **APP AUDIO MIXER** cutout (dark moat/concave corner matching mockup): white header label pill + 3x3 pill grid (active/volume gradient fill, app name + %, outlined empty pills for unused slots, up to 9 sessions + N MORE, marker dashes); tap toggles mute, horizontal drag adjusts app volume;
+  - right column: top link pill; overlapping stacked cards card1 **MASTER AUDIO** (knob capsule, % value, mute disc, slider), card2 **DISPLAY** (knob capsule, LOCK and IMMERSIVE compact toggle buttons with icons+switches), light cream card3 **TABLET** (knob outline, big brightness %, battery/charging, brightness slider, temp/current/refresh/stream rows); bottom-right **MEDIA** fan panel (white header pill, circular screenshot shutter ring, three fanned rotated cards with unrotated NEXT / PREV / PLAY-PAUSE faces).
+  - All visible controls register `Hit` rectangles each draw: rail 5 tools + SPKR + DISPLAY, notch CAM, teleport pill, 9 mixer cells, master slider/mute, lock/imm buttons, brightness slider, media screenshot/next/prev/playpause, plus existing header tabs.
+- **Interactivity fixes**:
+  - `DashboardView.remoteTouch(action, x, y)` synthesizes `MotionEvent`s into the same touch handler so host-forwarded PC mouse click/drag works anywhere finger touch works; mixer cell supports tap (mute) vs horizontal drag (volume) via `pendingAppPid` threshold; removed unused `K_APP_MUTE` path.
+  - Host `cursorSenderThread` now polls `GetCursorPos`/`GetAsyncKeyState(VK_LBUTTON)` (no new hook) while the tablet is in a native mode (Performance=1 / Deck=2): when Island is collapsed and the cursor is inside the confirmed Tablet/VDD display rect, it forwards `Touch` type 4 down/move/up at clamped display coordinates; clicks are not recorded as desktop launch clicks; mode changes/disconnect release active drag. `MainActivity.onHostTouch` routes non-Island touches in native modes to `dashboard.remoteTouch`; existing Island routing preserved.
+  - Island `MouseHookProc` now forwards `WM_MOUSEMOVE` while a left-button Island drag is captured (`T_TOUCH` action 1), so PC-mouse slider drags in the expanded Island update continuously; added `sendControlTouch` helper.
+  - `IslandView.onTouchEvent`: tapping outside an open Island panel collapses it and returns false so the same tap passes through to the underlying Deck/Performance control on the first try.
+- **Runtime payload refresh fix**: `prepareRuntimePayload()` now treats a failed forced write as success when the existing target file already matches the embedded resource size (locked by the persistent `adb.exe` daemon); previously a package stamp change caused `failed to extract embedded resource id 207-209` and retried every launch.
+- **Version/docs**: bumped Android app to `versionCode 4` / `0.3.2` (`android/app/build.gradle`, `Proto.VERSION_NAME`), host `kTabletAppVersionCode = 4`, handshake `0.3.2`, `protocol.md` version + Host->device Touch note; updated `ARCHITECTURE.md` Deck section/input forwarding/runtime extraction, `PIPELINE.md` Phase 7 bullet, `README.md` current version, `SECURITY.md` item 14, `PROGRESS.md`, `BENCHMARKS.md`.
+
+### Verified
+- **Builds**: `windows/build/warn` host `/W4` build clean of app warnings; Android `assembleDebug` clean; full `windows/package.ps1` succeeds -> `dist\Limitless.exe` = **15,073,280 bytes (14.38 MB)** + refreshed Desktop shortcut; final APK installed on tablet (`versionCode=4 versionName=0.3.2`).
+- **Runtime extraction**: launched packaged exe after package stamp change while persistent adb daemon held runtime adb files -> log `runtime: prepared 12 embedded file(s)` with no failures; auto-updated tablet versionCode 3 -> 4 on earlier package run (`tablet app outdated (versionCode 3); installing bundled APK versionCode=4` -> installed -> connected).
+- **Streaming**: standalone packaged host connected and streamed DISPLAY9 2560x1600 @120 target ~100-114 sent fps / ~99-113 dev fps, 0 drops, E2E ~43-52 ms, inflight 5.
+- **Deck layout**: tablet screenshot after switching host to DECK matches the reference mockup composition (outer casing, spark + rail capsule, large hero with notch + white teleport pill, inset 3x3 mixer cutout, stacked right cards with light tablet card, fanned media panel); 3x3 outlined slots visible; cursor overlay absent after moving PC cursor back to laptop.
+- **Tablet touch interactions (adb input taps/swipes + host log)**: Display Lock toggle -> `deck exec: display_lock` locked Tablet (second tap correctly returned ok=0 with unlock hotkey hint per protocol); master mute -> `set_mute` ok=1; mixer cell tap -> `set_app_mute` muted; mixer cell swipe -> `set_app_volume` 57/65 (later restored 100, unmuted); SPKR tile -> `audio_to_tablet` ok=1 then tapped via PC mouse to restore PC output; media play/pause -> `media` ok=1; screenshot shutter -> `screenshot` ok=1 saved `Limitless_20261216_115845.png`; brightness slider tap/drag changed 50% -> 73% -> 50%.
+- **PC mouse interactions**: Windows cursor moved/clicked on VDD display and forwarded by host polling: Click-Cursor at screen (2385,1251) toggled SPKR tile -> log `deck exec: audio_to_tablet` + route stopped; mouse drag on brightness track moved knob to 73% (tablet screenshot showed 73% + cursor on knob). Display lock released via host WM_HOTKEY; final PC master restored to muted 0%, Wallpaper64 restored to 100% unmuted.
+- **Final state**: packaged `dist\Limitless.exe` (PID 5896) running, connected to tablet in Control Deck mode showing rebuilt layout; no display lock, no active audio route, tablet brightness 50%, app version 0.3.2 / versionCode 4.
+
+### Notes
+- Display Lock RPC remains lock-only by protocol (`ok=0` with unlock-hotkey hint when already locked); unlock is via the configured host hotkey (Ctrl+Alt+L) or host console. The Deck toggle reflects active state.
+- PC mouse forwarding needs the cursor over the Tablet/VDD display rectangle while host is in Performance/Deck native mode and Island collapsed; the cursor arrow overlay remains visible as the pointer.

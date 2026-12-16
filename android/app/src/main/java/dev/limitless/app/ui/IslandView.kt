@@ -440,6 +440,11 @@ class IslandView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val x = event.x
         val y = event.y
+        if (state == St.EXPANDED && event.actionMasked == MotionEvent.ACTION_DOWN && !finalRect().contains(x, y)) {
+            // Tapping outside the open panel collapses it and lets the same tap reach the UI underneath.
+            collapseNow()
+            return false
+        }
         if (state == St.HIDDEN || state == St.COLLAPSING) {
             if (event.actionMasked == MotionEvent.ACTION_DOWN && zoneRect().contains(x, y)) {
                 if (state == St.COLLAPSING) {

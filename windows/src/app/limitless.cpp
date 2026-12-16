@@ -136,7 +136,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 3; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 4; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -267,7 +267,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.3.1", 5);
+            memcpy(hs + 12, "0.3.2", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -2933,9 +2933,14 @@ static void prepareRuntimePayload() {
         const uint8_t* p = lockResourceBytes(f.resId, sz);
         if (!p) continue;
         std::wstring target = dir + L"\\" + f.rel;
-        if (!force && fileSizeEquals(target, sz)) continue;
+        bool sameSize = fileSizeEquals(target, sz);
+        if (!force && sameSize) continue;
         if (writeBytesFile(target, p, sz)) extracted++;
-        else {
+        else if (sameSize) {
+            // Existing file matches the embedded resource size but is locked by a running child
+            // (e.g. the persistent adb server): keep using it instead of failing the payload update.
+            extracted++;
+        } else {
             failed++;
             llog("runtime: failed to extract embedded resource id " + std::to_string(f.resId));
         }
@@ -4603,6 +4608,14 @@ static HHOOK g_mouseHook = nullptr;
 static std::atomic<bool> g_islandRightSwallow{false};
 static std::atomic<uint64_t> g_islandRightSwallowTick{0};
 static std::atomic<bool> g_islandLeftSwallow{false};
+static void sendControlTouch(int action, int sx, int sy) {
+    uint8_t payload[22] = {};
+    payload[0] = (uint8_t)action;
+    putU16(payload + 4, (uint16_t)(int16_t)sx);
+    putU16(payload + 6, (uint16_t)(int16_t)sy);
+    putU16(payload + 8, 512);
+    sendCtrl(4, payload, 22);
+}
 static bool screenPointInIslandPanel(POINT pt) {
     int sx = 0, sy = 0;
     screenToStream(pt.x, pt.y, sx, sy);
@@ -4614,6 +4627,11 @@ static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
         MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lParam;
         if (wParam == WM_MOUSEMOVE) {
+            if (g_islandLeftSwallow.load()) {
+                int sx = 0, sy = 0;
+                screenToStream(ms->pt.x, ms->pt.y, sx, sy);
+                sendControlTouch(1, sx, sy);
+            }
             // Defensive cleanup in case a swallowed right-button release never arrives (e.g. input blocked).
             if (g_islandRightSwallow.load() && GetTickCount64() - g_islandRightSwallowTick.load() > 5000 &&
                 !(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) {
@@ -4657,12 +4675,7 @@ static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 g_islandLeftSwallow.store(true);
                 int sx = 0, sy = 0;
                 screenToStream(ms->pt.x, ms->pt.y, sx, sy);
-                uint8_t payload[22] = {};
-                payload[0] = 0; // down
-                putU16(payload + 4, (uint16_t)sx);
-                putU16(payload + 6, (uint16_t)sy);
-                putU16(payload + 8, 512);
-                sendCtrl(4, payload, 22);
+                sendControlTouch(0, sx, sy); // down
                 return 1; // swallow so the click never reaches the windows/game below
             }
         } else if (wParam == WM_LBUTTONUP) {
@@ -4670,12 +4683,7 @@ static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (swallow || (g_app.islandExpanded.load() && screenPointInIslandPanel(ms->pt))) {
                 int sx = 0, sy = 0;
                 screenToStream(ms->pt.x, ms->pt.y, sx, sy);
-                uint8_t payload[22] = {};
-                payload[0] = 2; // up (even outside the panel so slider drags never stick)
-                putU16(payload + 4, (uint16_t)sx);
-                putU16(payload + 6, (uint16_t)sy);
-                putU16(payload + 8, 512);
-                sendCtrl(4, payload, 22);
+                sendControlTouch(2, sx, sy); // up (even outside the panel so slider drags never stick)
                 return 1;
             }
         }
@@ -6111,6 +6119,12 @@ static void cursorSenderThread() {
     bool prevCursorShown = true;
     bool prevBracketChord = false;
     bool prevEscape = false;
+    bool nativeMouseDown = false;
+    int nativeLastX = -1, nativeLastY = -1;
+    int lastUiMode = -1;
+    bool haveTabletRect = false;
+    RECT tabletRect{};
+    uint64_t lastTabletRectMs = 0;
     while (g_app.running.load()) {
         displayLockEnforce();
         {
@@ -6150,13 +6164,65 @@ static void cursorSenderThread() {
             llog(cursorShown ? "cursor: system cursor visible (tablet overlay enabled)"
                              : "cursor: system cursor hidden by foreground app (tablet overlay suppressed)");
         }
+        const int uiMode = g_app.mode.load();
+        const bool connectedNow = g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET;
+        uint64_t tickNow = GetTickCount64();
+        if (uiMode != lastUiMode || (uiMode != 0 && connectedNow && tickNow - lastTabletRectMs > 1500)) {
+            lastUiMode = uiMode;
+            lastTabletRectMs = tickNow;
+            DisplayTarget td;
+            haveTabletRect = resolveTabletDisplay(td) && td.rect.right > td.rect.left && td.rect.bottom > td.rect.top;
+            if (haveTabletRect) tabletRect = td.rect;
+        }
+        bool onTabletPt = false;
+        if (havePt && haveTabletRect) {
+            onTabletPt = pt.x >= tabletRect.left && pt.x < tabletRect.right && pt.y >= tabletRect.top && pt.y < tabletRect.bottom;
+        }
+        auto nativeTouchCoords = [&](LONG x, LONG y, int& tx, int& ty) {
+            LONG rw = tabletRect.right - tabletRect.left;
+            LONG rh = tabletRect.bottom - tabletRect.top;
+            if (rw < 1) rw = 1;
+            if (rh < 1) rh = 1;
+            tx = (int)std::clamp<LONG>(x - tabletRect.left, 0, rw - 1);
+            ty = (int)std::clamp<LONG>(y - tabletRect.top, 0, rh - 1);
+        };
         bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        const bool islandOpenNow = g_app.islandExpanded.load();
         if (ldown && !prevLButton && havePt) {
-            uint64_t clickNow = nowNs();
-            if (clickNow >= g_clickInjectGuardNs.load()) recordLaunchClick(pt);
+            bool forwardNative = connectedNow && uiMode != 0 && !islandOpenNow && onTabletPt && !g_islandLeftSwallow.load();
+            if (forwardNative) {
+                int tx, ty;
+                nativeTouchCoords(pt.x, pt.y, tx, ty);
+                sendControlTouch(0, tx, ty);
+                nativeMouseDown = true;
+                nativeLastX = tx;
+                nativeLastY = ty;
+            } else {
+                uint64_t clickNow = nowNs();
+                if (clickNow >= g_clickInjectGuardNs.load()) recordLaunchClick(pt);
+            }
         }
         prevLButton = ldown;
-        if (havePt && g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET) {
+        if (nativeMouseDown) {
+            if (!connectedNow || uiMode == 0 || islandOpenNow) {
+                if (connectedNow && uiMode != 0) sendControlTouch(2, nativeLastX, nativeLastY);
+                nativeMouseDown = false;
+            } else if (ldown) {
+                int tx = nativeLastX, ty = nativeLastY;
+                if (havePt) nativeTouchCoords(pt.x, pt.y, tx, ty);
+                if (tx != nativeLastX || ty != nativeLastY) {
+                    sendControlTouch(1, tx, ty);
+                    nativeLastX = tx;
+                    nativeLastY = ty;
+                }
+            } else {
+                int tx = nativeLastX, ty = nativeLastY;
+                if (havePt) nativeTouchCoords(pt.x, pt.y, tx, ty);
+                sendControlTouch(2, tx, ty);
+                nativeMouseDown = false;
+            }
+        }
+        if (havePt && connectedNow) {
             int sx, sy;
             screenToStream(pt.x, pt.y, sx, sy);
             bool visible = cursorShown && pt.x >= g_geo.capL.load() && pt.x < g_geo.capR.load() && pt.y >= g_geo.capT.load() && pt.y < g_geo.capB.load() && !g_touchDown.load();

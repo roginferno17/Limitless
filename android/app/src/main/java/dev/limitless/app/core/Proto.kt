@@ -58,5 +58,5 @@ object Proto {
     const val MODE_PERFORMANCE = 1
     const val MODE_DECK = 2
 
-    const val VERSION_NAME = "0.3.1"
+    const val VERSION_NAME = "0.3.2"
 }
