@@ -283,13 +283,31 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         runOnUiThread { applyMode(mode) }
     }
 
+    private val cursorLock = Any()
+    private var pendCursorX = 0
+    private var pendCursorY = 0
+    private var pendCursorVisible = false
+    private var pendCursorShape = 0
+    private val cursorPosted = java.util.concurrent.atomic.AtomicBoolean(false)
+
     override fun onCursor(x: Int, y: Int, visible: Boolean, shape: Int) {
+        synchronized(cursorLock) {
+            pendCursorX = x; pendCursorY = y; pendCursorVisible = visible; pendCursorShape = shape
+        }
+        // Coalesce bursts of host cursor packets into at most one pending UI update; the UI thread
+        // always applies the freshest position/visibility/shape instead of queueing every packet.
+        if (!cursorPosted.compareAndSet(false, true)) return
         runOnUiThread {
+            cursorPosted.set(false)
+            val cx: Int; val cy: Int; val cv: Boolean; val cs: Int
+            synchronized(cursorLock) {
+                cx = pendCursorX; cy = pendCursorY; cv = pendCursorVisible; cs = pendCursorShape
+            }
             if (root.width <= 1 || root.height <= 1) {
-                root.postOnAnimation { if (root.width > 1 && root.height > 1) applyCursor(x, y, visible, shape) }
+                root.postOnAnimation { if (root.width > 1 && root.height > 1) applyCursor(cx, cy, cv, cs) }
                 return@runOnUiThread
             }
-            applyCursor(x, y, visible, shape)
+            applyCursor(cx, cy, cv, cs)
         }
     }
 

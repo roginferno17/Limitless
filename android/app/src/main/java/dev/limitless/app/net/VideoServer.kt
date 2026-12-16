@@ -104,10 +104,12 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
         try {
             val input = BufferedInputStream(sock.getInputStream(), 1 shl 16)
             val hdrBytes = ByteArray(Proto.VFRAME_HEADER_SIZE)
+            val hdrBB = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
             val recycler: (ByteArray) -> Unit = { b -> releaseBuffer(b) }
             while (!stopped) {
                 if (!Net.readFully(input, hdrBytes)) break
-                val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+                hdrBB.position(0)
+                val bb = hdrBB
                 val magic = bb.int
                 if (magic != Proto.MAGIC_VFRAME) {
                     Log.w(TAG, "bad frame magic 0x${Integer.toHexString(magic)}")

@@ -69,7 +69,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
    HEVC Main, ULTRA_LOW_LATENCY tuning, P1–P3, CBR, no B-frames, lookahead off, VBV = 1 frame,
    repeatSPSPPS, intra-refresh (no periodic IDR except start/recovery), AUD off.
 4. **Packetize**: `[VFrameHeader | Annex-B AU]`; config (VPS/SPS/PPS) packet before start and before every IDR.
-5. **Pace/backpressure**: bounded frame ring; device sends `VStats` every 5 ms (~200 Hz) with consumed seq / renderedSeq
+5. **Pace/backpressure**: bounded frame ring; device sends `VStats` periodically (~16 ms / 62 Hz streaming; 200 ms in native modes since Session 49) with consumed seq / renderedSeq
    / decode-present queue; before the first rendered frame the host primes at most 6 frames, then caps outstanding at 12
    and skips *new capture* non-blockingly when full (never compressed refs). Decoder overflow ⇒ `REQUEST_IDR`.
 6. **Low VRAM footprint**: the capture jitter ring has exactly 2 BGRA slots (the pacing loop only ever queues 2;
@@ -154,8 +154,25 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.3.4 (versionCode 6) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.3.5 (versionCode 7; letterboxing added in 0.3.4/6) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
+- **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
+  behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms),
+  foreground tracking every 4th tick and `GetCursorInfo` only when connected; Win+D watcher short-circuits on
+  the Win key, polls at 4 ms and tracks foreground every other tick; placement thread sleeps 20 ms while a click/
+  pending/WinD is active and 60 ms idle, refreshes the Win+D window snapshot cache every 300 ms or on new windows;
+  telemetry caches friendly exe names (icons already cached); host console repaints 1 Hz only while visible;
+  GPU/Auto-Lite probe every 5 s only while Auto Lite is enabled (plus immediate probe on toggle); stream pacing
+  uses 1 ms capture-pump slices and a 0.15 ms final spin margin. Android: VStats loop writes a reused 52-byte
+  packet at ~16 ms (62 Hz) during streaming and 200 ms in Deck/native mode (was 5 ms/200 Hz + per-tick allocations);
+  `VideoGlView` requests RGB888 without depth/stencil, sets static GL state once, caches the SurfaceTexture
+  transform, clears/sets viewport only when letterboxing or geometry changes, and only calls updateTexImage/draw/swap
+  when the decoder released a frame at the previous vsync (still releasing one decoded buffer per vsync; identical
+  displayed-frame timing, skips empty vsyncs at <120 fps); `VideoDecoder` reuses its pump runnable; `VideoServer`
+  reuses its header ByteBuffer; `DashboardView` ticks at 1 Hz (matching 1 Hz telemetry/media/battery), stops when
+  GONE/detached and caches Art background gradient shaders; MainActivity coalesces host cursor packets into one
+  pending UI update (freshest sample wins). Sync/Desktop Host threads are named via `SetThreadDescription` for
+  Task Manager/ETW diagnostics. Measured impact and methodology are in `BENCHMARKS.md` Session 49.
 - **Tablet orientation sync**: `Orientation` message 109 drives `applyTabletOrientation()` -> `applyDisplayTransition()`
   on the host UI thread: stops the video worker, switches the VDD between landscape and portrait at the selected
   resolution (balanced `1920x1200 <-> 1200x1920`, max `2560x1600 <-> 1600x2560` at `1920,0`) via `ChangeDisplaySettingsEx`
@@ -364,12 +381,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 6 / 0.3.4), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 7 / 0.3.5), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
   (Release, static MSVC CRT via `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`, only Windows system DLL imports).
-  Output: `dist\Limitless.exe` (~14.5 MB; links `windowsapp.lib` for C++/WinRT SMTC media metadata) + Desktop shortcut `Limitless.lnk`.
+  Output: `dist\Limitless.exe` (~14.6 MB; links `windowsapp.lib` for C++/WinRT SMTC media metadata) + Desktop shortcut `Limitless.lnk`.
 - **Runtime extraction**: `prepareRuntimePayload()` runs before anything else on startup, compares the embedded
   stamp resource with `%LOCALAPPDATA%\Limitless\runtime\.stamp` (or checks file sizes), and writes the payload to
   `runtime\` (`fonts\*`, `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `limitless.apk`, `limitless_camtool.exe`,
@@ -381,12 +398,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 6, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 7, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.3.4 / versionCode 6; handshake appVersion string updated to 0.3.4.
+  app version is 0.3.5 / versionCode 7; handshake appVersion string updated to 0.3.5.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),

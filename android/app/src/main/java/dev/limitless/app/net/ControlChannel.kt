@@ -44,14 +44,17 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     private val writeLock = Any()
     private val sendQueue = LinkedBlockingQueue<ByteArray>()
     @Volatile private var writerStarted = false
+    // Reused 52-byte VStats packet (8-byte envelope + 44-byte payload); written under writeLock.
+    private val vstatsPacket = ByteArray(8 + 44)
+    private val vstatsBuf = ByteBuffer.wrap(vstatsPacket).order(ByteOrder.LITTLE_ENDIAN)
 
     @Volatile var listener: ControlListener? = null
 
     fun start() {
-        thread(name = "LimitlessControl", isDaemon = true) { acceptLoop() }
+        thread(name = "LimitlessCtl", isDaemon = true) { acceptLoop() }
         if (!writerStarted) {
             writerStarted = true
-            thread(name = "LimitlessControlTx", isDaemon = true) { writerLoop() }
+            thread(name = "LimitlessCtlTx", isDaemon = true) { writerLoop() }
         }
     }
 
@@ -102,7 +105,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         return@Thread
                     }
                     handle(sock)
-                }, "LimitlessControlConn").apply {
+                }, "LimitlessCtlConn").apply {
                     isDaemon = true
                     start()
                 }
@@ -124,7 +127,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         }
         AppState.controlConnected = true
         val input = BufferedInputStream(s.getInputStream(), 4096)
-        thread(name = "LimitlessControlStats", isDaemon = true) { statsLoop(s) }
+        thread(name = "LimitlessCtlStat", isDaemon = true) { statsLoop(s) }
         sendAdvertised()
         sendCurrentMode()
         try {
@@ -250,7 +253,12 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         var winIdx = 0
         var winN = 0
         while (current === s) {
-            Thread.sleep(5)
+            // Streaming (Display mode): 16 ms (~62 Hz) gives fresh renderedSeq credit feedback for the
+            // 120 fps pipeline (host credit cap absorbs ~2 frames) while halving VStats USB/tunnel
+            // traffic and wakeups vs the old 5 ms (200 Hz) loop. Deck / native mode has no video
+            // stream, so VStats is throttled to 200 ms (~5 Hz) and spends almost no CPU.
+            val streaming = AppState.mode == Proto.MODE_SECONDARY
+            Thread.sleep(if (streaming) 16 else 200)
             if (current !== s) break
             val st = AppState.stats
             val now = AppState.nowUs()
@@ -303,23 +311,27 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
 
     fun sendVStats() {
         val st = AppState.stats
-        val bb = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-        bb.putInt(st.decoded.toInt())
-        bb.putInt(st.presented.toInt())
-        bb.putInt(st.dropped.toInt())
-        bb.putInt(st.lastSeq.toInt())
-        bb.putInt(st.queueDepth)
-        bb.putInt(st.decodeAvgUs.toInt())
-        bb.putInt(st.e2eAvgUs.toInt())
-        bb.putInt((st.fpsPresented * 100f).toInt())
-        bb.putLong(AppState.nowUs())
-        bb.putInt(st.renderedSeq.toInt()) // v1.1: -1 (0xFFFFFFFF) = unknown until first render
-        // Called from the stats thread only: write directly so feedback is not delayed by the send queue.
         val o = out ?: return
-        val packet = Net.encodeMsg(Proto.T_VSTATS, bb.array())
+        // Called from the stats thread (and occasionally T_REQUEST_STATS): write directly so credit
+        // feedback is not delayed by the send queue, reusing one packet buffer (no per-tick garbage).
         synchronized(writeLock) {
             try {
-                o.write(packet)
+                val bb = vstatsBuf
+                bb.clear()
+                bb.putShort(Proto.T_VSTATS.toShort())
+                bb.putShort(0)
+                bb.putInt(44)
+                bb.putInt(st.decoded.toInt())
+                bb.putInt(st.presented.toInt())
+                bb.putInt(st.dropped.toInt())
+                bb.putInt(st.lastSeq.toInt())
+                bb.putInt(st.queueDepth)
+                bb.putInt(st.decodeAvgUs.toInt())
+                bb.putInt(st.e2eAvgUs.toInt())
+                bb.putInt((st.fpsPresented * 100f).toInt())
+                bb.putLong(AppState.nowUs())
+                bb.putInt(st.renderedSeq.toInt()) // v1.1: -1 (0xFFFFFFFF) = unknown until first render
+                o.write(vstatsPacket, 0, vstatsPacket.size)
                 o.flush()
             } catch (t: Throwable) {
                 Log.d(TAG, "send failed: $t")

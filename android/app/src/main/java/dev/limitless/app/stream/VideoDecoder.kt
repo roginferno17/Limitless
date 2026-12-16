@@ -53,6 +53,7 @@ class VideoDecoder(
     private val queuedMap = HashMap<Long, Long>() // seq -> queue time (device us)
     @Volatile private var stopped = false
     private var pendingReset = false // set from codec callbacks; applied on the video thread to avoid callback-thread deadlocks
+    private val pumpRunnable = Runnable { synchronized(lock) { pumpLocked() } }
 
     private fun releaseFrame(f: Frame) {
         try {
@@ -346,10 +347,10 @@ class VideoDecoder(
             mc.releaseOutputBuffer(ob.index, true)
         } catch (t: Throwable) {
             Log.w(TAG, "releaseOutputBuffer: $t")
-            if (needPump) handler.post { synchronized(lock) { pumpLocked() } }
+            if (needPump) handler.post(pumpRunnable)
             return false
         }
-        if (needPump) handler.post { synchronized(lock) { pumpLocked() } }
+        if (needPump) handler.post(pumpRunnable)
         synchronized(lock) {
             val nowDev = AppState.nowUs()
             stats.presented = stats.presented + 1

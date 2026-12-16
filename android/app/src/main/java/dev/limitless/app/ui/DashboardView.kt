@@ -124,11 +124,16 @@ class DashboardView(context: Context) : View(context) {
     private var lastResultOk: Boolean = true
     private var lastResultAt: Long = 0L
 
+    // Android renderer/RenderThread optimizations: cached shaders, 1 Hz ticker, etc. (Session 49)
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            if (visibility == VISIBLE) invalidate()
-            handler.postDelayed(this, 250)
+            if (visibility == VISIBLE && isAttachedToWindow) {
+                invalidate()
+                // Telemetry/media/battery arrive at 1 Hz; repainting at 4 Hz was wasted UI + RenderThread
+                // work. Press animations and drags still invalidate immediately through Choreographer/input.
+                handler.postDelayed(this, 1000)
+            }
         }
     }
 
@@ -145,7 +150,20 @@ class DashboardView(context: Context) : View(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        handler.post(ticker)
+        handler.removeCallbacks(ticker)
+        if (visibility == VISIBLE) {
+            invalidate()
+            handler.postDelayed(ticker, 1000)
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        handler.removeCallbacks(ticker)
+        if (visibility == VISIBLE && isAttachedToWindow) {
+            invalidate()
+            handler.postDelayed(ticker, 1000)
+        }
     }
 
     override fun onDetachedFromWindow() {

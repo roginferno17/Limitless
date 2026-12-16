@@ -27,6 +27,7 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
     private val renderer = VideoRenderer()
 
     init {
+        setEGLConfigChooser(false) // RGB888, no depth/stencil buffer needed for the fullscreen video quad
         setEGLContextClientVersion(2)
         preserveEGLContextOnPause = true
         setRenderer(renderer)
@@ -58,6 +59,11 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
         private var viewportY = 0f
         private var viewportW = 0f
         private var viewportH = 0f
+        private var viewportDirty = true
+        private var letterboxed = false
+        private var transformDirty = true
+        private var transformUpload = true
+        private var frameReleasedPrev = false
 
         /** Fit the stream inside the panel preserving aspect ratio (letterbox 16:9 1080p on the 16:10
          *  tablet; 16:10 streams fill the panel exactly as before). */
@@ -65,6 +71,8 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             if (viewW <= 0 || viewH <= 0 || bufferWidth <= 0 || bufferHeight <= 0) {
                 viewportX = 0f; viewportY = 0f
                 viewportW = viewW.toFloat(); viewportH = viewH.toFloat()
+                letterboxed = false
+                viewportDirty = true
                 return
             }
             val viewAR = viewW.toFloat() / viewH.toFloat()
@@ -80,6 +88,8 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                 viewportX = (viewW.toFloat() - viewportW) / 2f
                 viewportY = 0f
             }
+            letterboxed = viewportW < viewW - 0.5f || viewportH < viewH - 0.5f
+            viewportDirty = true
         }
 
         fun setBufferSize(w: Int, h: Int) {
@@ -91,6 +101,7 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                 surfaceTexture?.setDefaultBufferSize(w, h)
             } catch (_: Throwable) {
             }
+            transformDirty = true
             updateViewport()
         }
 
@@ -107,6 +118,38 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                 position(0)
             }
 
+        private fun applyViewport() {
+            val vx = viewportX.roundToInt()
+            val vwPx = viewportW.roundToInt().coerceAtLeast(1)
+            val vhPx = viewportH.roundToInt().coerceAtLeast(1)
+            val vy = (viewH.toFloat() - viewportY - viewportH).roundToInt()
+            GLES20.glViewport(vx, vy, vwPx, vhPx)
+            viewportDirty = false
+        }
+
+        /** One-time GL state: program bound, texture unit bound, static vertex pointers enabled.
+         *  Subsequent frames only need updateTexImage + (rare) matrix upload + draw. */
+        private fun setupGlState() {
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
+            GLES20.glDisable(GLES20.GL_DITHER)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glUseProgram(program)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+            GLES20.glUniform1i(uTexture, 0)
+            quad.position(0)
+            GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 16, quad)
+            GLES20.glEnableVertexAttribArray(aPosition)
+            quad.position(2)
+            GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, 16, quad)
+            GLES20.glEnableVertexAttribArray(aTexCoord)
+            transformDirty = true
+            transformUpload = true
+            viewportDirty = true
+        }
+
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
@@ -114,7 +157,6 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             }
             bufferWidth = AppState.streamWidth.coerceAtLeast(100)
             bufferHeight = AppState.streamHeight.coerceAtLeast(100)
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
             textureId = createExternalTexture()
             val st = SurfaceTexture(textureId)
             st.setDefaultBufferSize(bufferWidth, bufferHeight)
@@ -125,6 +167,7 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             aTexCoord = GLES20.glGetAttribLocation(program, "aTexCoord")
             uSTMatrix = GLES20.glGetUniformLocation(program, "uSTMatrix")
             uTexture = GLES20.glGetUniformLocation(program, "sTexture")
+            setupGlState()
             AppState.surface = outputSurface
         }
 
@@ -132,7 +175,7 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             viewW = width
             viewH = height
             updateViewport()
-            GLES20.glViewport(0, 0, width, height)
+            viewportDirty = true
         }
 
         override fun onDrawFrame(gl: GL10?) {
@@ -146,39 +189,43 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                     st.setDefaultBufferSize(wantW, wantH)
                 } catch (_: Throwable) {
                 }
+                transformDirty = true
                 updateViewport()
+            }
+            // If the decoder released a frame at the previous vsync, consume + draw it now. If no
+            // frame was available then (host fps below panel refresh, e.g. 60 Hz modes or a static/
+            // slow scene), skip updateTexImage + draw + buffer swap entirely and still release the
+            // next decoded buffer for the following vsync. This preserves identical displayed-frame
+            // timing while cutting GL work in low-fps modes and on empty vsyncs.
+            if (!frameReleasedPrev) {
+                frameReleasedPrev = AppState.releaseNextDecoded?.invoke() ?: false
+                return
             }
             try {
                 st.updateTexImage()
-                st.getTransformMatrix(stMatrix)
+                if (transformDirty) {
+                    st.getTransformMatrix(stMatrix)
+                    transformDirty = false
+                    transformUpload = true
+                }
                 hasFrame = true
             } catch (_: Throwable) {
             }
-            // Queue exactly one decoded frame for the next vsync as early as possible (ordered,
-            // no SurfaceTexture drops), keeping the current frame intact for this draw.
-            AppState.releaseNextDecoded?.invoke()
-            GLES20.glViewport(0, 0, viewW, viewH)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            // Queue the next decoded frame for the following vsync (ordered, no SurfaceTexture drops).
+            frameReleasedPrev = AppState.releaseNextDecoded?.invoke() ?: false
             if (!hasFrame) return
-            val vx = viewportX.roundToInt()
-            val vwPx = viewportW.roundToInt().coerceAtLeast(1)
-            val vhPx = viewportH.roundToInt().coerceAtLeast(1)
-            val vy = (viewH.toFloat() - viewportY - viewportH).roundToInt()
-            GLES20.glViewport(vx, vy, vwPx, vhPx)
-            GLES20.glUseProgram(program)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
-            GLES20.glUniform1i(uTexture, 0)
-            GLES20.glUniformMatrix4fv(uSTMatrix, 1, false, stMatrix, 0)
-            quad.position(0)
-            GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 16, quad)
-            GLES20.glEnableVertexAttribArray(aPosition)
-            quad.position(2)
-            GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, 16, quad)
-            GLES20.glEnableVertexAttribArray(aTexCoord)
+            if (viewportDirty || letterboxed) {
+                // Clear only when needed (letterbox bars) or after a viewport change; full-screen 16:10
+                // streams skip both the clear and viewport calls every frame.
+                GLES20.glViewport(0, 0, viewW, viewH)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                applyViewport()
+            }
+            if (transformUpload) {
+                GLES20.glUniformMatrix4fv(uSTMatrix, 1, false, stMatrix, 0)
+                transformUpload = false
+            }
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-            GLES20.glDisableVertexAttribArray(aPosition)
-            GLES20.glDisableVertexAttribArray(aTexCoord)
         }
 
         fun currentSurface(): Surface? = outputSurface

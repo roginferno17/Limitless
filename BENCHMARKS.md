@@ -527,3 +527,25 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Live toggle off/on with condition present**: DISABLED -> VDD 2560x1600@120 + NVENC HEVC (~110-113 fps / 0 drops); ENABLED -> VDD 1920x1080@60 + Intel QSV H264 (~59-60 fps / 0 drops); registry autoLiteMode 0/1 updated.
 - **Software fallback override** (`LIMITLESS_FORCE_LITE=2 LIMITLESS_LITE_SOFTWARE=1`): `SOFTWARE H264 FALLBACK` surfaced in log/status; 60 fps, 0 drops, E2E ~329-333 ms (17-frame software MFT buffering) - documented, never silent.
 - **Final state**: host running normal/armed mode, autoLiteMode=1, resolutionMode=1, tablet 0.3.4/versionCode 6, all test env vars unset.
+
+### Session 49 resource optimization verification (2026-12-16)
+Method: same machine/tablet/desktop scene; host CPU = sum of `ProcessThread.TotalProcessorTime` deltas over the sample window (`perf.ps1`); tablet CPU = sum of `/proc/<pid>/task/*/stat` utime+stime deltas over the window (one-core %, `USER_HZ=100`) with Android `top`/`dumpsys` cross-check; streaming resolution 2560x1600@120 NVENC HEVC (adaptive bitrate 25-40 Mbps), Display mode = streaming, Deck mode = native UI stream stopped.
+
+| Metric (one-core %) | Before | After |
+|---|---|---|
+| Host Display streaming | 32.4-40% | **20.9%** (8 s sample; Stream 11.1, driver 7.4, UI ~1.2) |
+| Host Deck (stream stopped) | 10.3% | **3.3%** |
+| Host Cursor thread (Display) | 4.1% | **0.4-0.8%** |
+| Host Telemetry thread | 1.6-2.1% | **0.4-0.8%** |
+| Host WinDKey thread | 1.2% | **~0.5%** |
+| Tablet Display streaming | 82.6% (top 82.1%) | **75.9%** (top 71.4%) |
+| Tablet Deck (native) | 30.8% (top 31.0%) | **7.8%** (top 7.1%) |
+| Tablet ControlStats (Display) | 7.0% | **2.8%** |
+| Tablet GLThread (Display) | 26.6% | **24.2%** |
+| Tablet main thread (Deck) | 15.6% | **4.6%** |
+| Tablet RenderThread (Deck) | 5.4% | **1.5%** |
+
+- **Streaming quality preserved**: host stats 112-117 fps sent/presented, **0 drops**, E2E ~29-40 ms at 25-40 Mbps; tablet decoder `OMX.qcom.video.decoder.hevc` 2560x1600@120Hz. Lite mode sanity: 59-60 fps, 0 drops, E2E ~28 ms, tablet 57% one core, host 72.5% one core (QSV/CPU path; hardware IGPU QSV + CPU NV12 conversion, no dGPU; logged as fallback path).
+- **Functionality checks**: cursor overlay rendered on tablet and cursor shape/visibility still updates; tablet touch injection mapped correctly ((1280,800) -> host cursor (3200,800)); Deck native UI screenshot identical layout; host Settings screen opens/renders/returns; host auto-reconnect after APK install and auto-update tablet 6 -> 7 verified; no codec errors/GC logs beyond normal.
+- **Package**: APK 3,548,079 bytes (versionCode 7 / 0.3.5); `dist\Limitless.exe` 15,315,456 bytes (14.61 MB).
+- **Memory**: host ~177 MB WS / ~269 MB private streaming (~80 MB private Deck); tablet ~150 MB RSS including 2560x1600 EGL/SurfaceTexture buffers; unchanged range (not a regression target in this pass).

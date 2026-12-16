@@ -153,7 +153,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 6; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 7; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -237,6 +237,22 @@ static void llog(const std::string& s) {
     if (f) { fprintf(f, "[%llu] %s\n", (unsigned long long)GetTickCount64(), s.c_str()); fclose(f); }
 }
 
+
+// Friendly thread names for Task Manager / ETW profiling (no functional effect).
+static void setCurrentThreadName(const wchar_t* name) {
+    using Fn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    static Fn fn = []() -> Fn {
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        return k ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(k, "SetThreadDescription"))) : nullptr;
+    }();
+    if (!fn) return;
+    HANDLE h = OpenThread(0x0400 /* THREAD_SET_LIMITED_INFORMATION */, FALSE, GetCurrentThreadId());
+    if (h) {
+        fn(h, name);
+        CloseHandle(h);
+    }
+}
+
 // ============================================================================ socket helpers
 static bool sendAll(SOCKET s, const void* data, size_t len) {
     const char* p = (const char*)data;
@@ -284,7 +300,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.3.4", 5);
+            memcpy(hs + 12, "0.3.5", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -2522,11 +2538,15 @@ static void updateWinDCache(const std::vector<HWND>& handles) {
 }
 
 static bool readWinDCombo() {
+    // Short-circuit: Win is not held almost all of the time, so avoid 4 extra GetAsyncKeyState
+    // calls per poll when just checking idle keyboard state.
     bool winDown = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+    if (!winDown) return false;
     bool dDown = (GetAsyncKeyState('D') & 0x8000) != 0;
+    if (!dDown) return false;
     bool mods = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
                 ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
-    return winDown && dDown && !mods;
+    return !mods;
 }
 
 static bool hasPendingWinDPressAfter(uint32_t seq) {
@@ -2947,15 +2967,17 @@ static bool handleWinDShortcut(const WinDPress& press) {
     return retrigger;
 }
 
-// Dedicated 2 ms key watcher so Win+D presses (and the exact active display/cursor at the press edge)
+// Dedicated 4 ms key watcher so Win+D presses (and the exact active display/cursor at the press edge)
 // are never missed while the handler is restoring a window.
 static void winDKeyThread() {
+    setCurrentThreadName(L"WinDKey");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     bool prevCombo = false;
     // Track foreground while Win+D is not held so a press records the foreground window that
     // existed immediately BEFORE Explorer's global Show Desktop wave could change focus.
     HWND lastSeenFg = GetForegroundWindow();
+    int fgTick = 0;
     while (g_app.running.load()) {
         bool combo = readWinDCombo();
         if (combo && !prevCombo) {
@@ -2976,24 +2998,25 @@ static void winDKeyThread() {
             if (g_winDKeyEvent) SetEvent(g_winDKeyEvent);
         }
         prevCombo = combo;
-        if (!combo) {
+        if (!combo && ((++fgTick & 1) == 0)) {
             HWND fg = GetForegroundWindow();
             if (fg) lastSeenFg = fg;
         }
         if (timer) {
             LARGE_INTEGER due;
-            due.QuadPart = -20000; // 2 ms
+            due.QuadPart = -40000; // 4 ms (250 Hz; Win+D edge detection stays well under one frame)
             if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, 10);
-            else Sleep(2);
+            else Sleep(4);
         } else {
-            Sleep(2);
+            Sleep(4);
         }
     }
     if (timer) CloseHandle(timer);
 }
 
 static void winDThread() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    setCurrentThreadName(L"WinD");    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     while (g_app.running.load()) {
         if (g_winDKeyEvent) WaitForSingleObject(g_winDKeyEvent, 100);
         else Sleep(25);
@@ -3027,7 +3050,8 @@ static void winDThread() {
 }
 
 static void windowPlacementThread() {
-    // Everything already open when Limitless starts is left untouched; only windows appearing after
+
+    setCurrentThreadName(L"Placement");    // Everything already open when Limitless starts is left untouched; only windows appearing after
     // startup are routed, and existing windows are moved only when a classified taskbar/overlay app
     // click activates them on another display.
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -3044,6 +3068,7 @@ static void windowPlacementThread() {
     bool overlayFromTaskbarApp = false;
     HWND overlayOriginFg = nullptr;
     uint64_t lastProcessedClickNs = 0;
+    uint64_t lastWinDCacheNs = 0;
     while (g_app.running.load()) {
         std::vector<HWND> handles;
         handles.reserve(256);
@@ -3051,7 +3076,6 @@ static void windowPlacementThread() {
             reinterpret_cast<std::vector<HWND>*>(lp)->push_back(h);
             return TRUE;
         }, (LPARAM)&handles);
-        updateWinDCache(handles);
 
         uint64_t now = nowNs();
         uint64_t clickNs = g_lastClick.ns.load();
@@ -3076,6 +3100,12 @@ static void windowPlacementThread() {
             seen.insert(h);
             newThisPoll.insert(h);
             routeNewAppWindow(h, pending, usedClick);
+        }
+        // Win+D pre-press snapshot cache: refresh every ~300 ms (or immediately when a new
+        // window appears) instead of snapshotting every window on every 35 ms tick.
+        if (!newThisPoll.empty() || now - lastWinDCacheNs >= 300000000ULL) {
+            updateWinDCache(handles);
+            lastWinDCacheNs = now;
         }
         if (usedClick) {
             g_clickCtx.newConsumed = true;
@@ -3181,7 +3211,11 @@ static void windowPlacementThread() {
             else ++it;
         }
         processPendingPlacements(pending, nowNs());
-        Sleep(35);
+        uint64_t nowTail = nowNs();
+        bool hot = !pending.empty() || g_winDBusy.load() ||
+                   (clickNs && nowTail - clickNs < 1500000000ULL) ||
+                   (ctx.ns && nowTail - ctx.ns < 1500000000ULL);
+        Sleep(hot ? 20 : 60);
     }
     if (uia) uia->Release();
     CoUninitialize();
@@ -3734,6 +3768,13 @@ static std::string iconBase64ForExe(const std::wstring& fullPath) {
 }
 
 static std::string exeFriendlyName(const std::wstring& fullPath, const std::wstring& baseLower) {
+    {
+        static std::mutex cacheMu;
+        static std::unordered_map<std::wstring, std::string> cache;
+        std::lock_guard<std::mutex> lk(cacheMu);
+        auto it = cache.find(fullPath);
+        if (it != cache.end()) return it->second;
+    }
     std::wstring desc;
     DWORD dummy = 0;
     DWORD sz = GetFileVersionInfoSizeW(fullPath.c_str(), &dummy);
@@ -3765,7 +3806,15 @@ static std::string exeFriendlyName(const std::wstring& fullPath, const std::wstr
         if (desc.size() > 4 && desc.compare(desc.size() - 4, 4, L".exe") == 0) desc.resize(desc.size() - 4);
         if (!desc.empty()) desc[0] = (wchar_t)towupper(desc[0]);
     }
-    return utf8FromWide(desc);
+    std::string out = utf8FromWide(desc);
+    {
+        static std::mutex cacheMu;
+        static std::unordered_map<std::wstring, std::string> cache;
+        std::lock_guard<std::mutex> lk(cacheMu);
+        if (cache.size() > 96) cache.clear();
+        cache[fullPath] = out;
+    }
+    return out;
 }
 
 struct MixerSessionInfo {
@@ -4239,7 +4288,8 @@ static void audioSetInit(bool ok, const std::string& err) {
 }
 
 static void audioThreadProc() {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    setCurrentThreadName(L"Audio");    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     IMMDeviceEnumerator* en = nullptr;
     AudioCap cap;
@@ -5671,7 +5721,8 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
 
 // ============================================================================ control channel reader
 static void controlReaderThread() {
-    std::vector<uint8_t> payload;
+
+    setCurrentThreadName(L"Control");    std::vector<uint8_t> payload;
     uint8_t hdr[8];
     const SOCKET cs = g_ctrlSock.load();
     while (cs != INVALID_SOCKET && !g_ctrlStop.load()) {
@@ -6538,7 +6589,8 @@ static uint8_t cursorShapeCode(HCURSOR h, const StdCursors& s) {
     return 0; // arrow / unknown custom cursor
 }
 static void cursorSenderThread() {
-    // Stream cursor coordinates at up to ~250 Hz (polled every 4 ms) while connected, so the tablet
+
+    setCurrentThreadName(L"Cursor");    // Stream cursor coordinates at up to ~250 Hz (polled every 4 ms) while connected, so the tablet
     // can draw the pointer at the freshest position on every 120 Hz vsync (the old 16 ms loop capped
     // pointer motion at ~60 Hz and felt jittery). Only changed coordinates are transmitted.
     // Cursor visibility also follows the real Windows cursor state: apps/games that hide the system
@@ -6552,6 +6604,7 @@ static void cursorSenderThread() {
     bool prevBracketChord = false;
     bool prevEscape = false;
     HWND lastFgTracked = nullptr;
+    uint32_t fgProbeTick = 0;
     bool nativeMouseDown = false;
     int nativeLastX = -1, nativeLastY = -1;
     int lastUiMode = -1;
@@ -6560,7 +6613,9 @@ static void cursorSenderThread() {
     uint64_t lastTabletRectMs = 0;
     while (g_app.running.load()) {
         displayLockEnforce();
-        {
+        const int uiMode = g_app.mode.load();
+        const bool connectedNow = g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET;
+        if ((++fgProbeTick & 3) == 0) {
             HWND fgNow = GetForegroundWindow();
             if (fgNow != lastFgTracked) {
                 lastFgTracked = fgNow;
@@ -6577,7 +6632,7 @@ static void cursorSenderThread() {
         }
         // Compact [ + ] chord (default Lock Display Under Cursor): both bracket keys held together
         // without Ctrl/Alt/Shift/Win locks the display under the cursor. Polled with documented
-        // GetAsyncKeyState (same 4 ms thread, no hook). Disabled when a custom shortcut is bound.
+        // GetAsyncKeyState (same thread, no hook). Disabled when a custom shortcut is bound.
         if (g_kbChordMode.load()) {
             bool lb = (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
             bool rb = (GetAsyncKeyState(VK_OEM_6) & 0x8000) != 0;
@@ -6596,19 +6651,19 @@ static void cursorSenderThread() {
         bool havePt = GetCursorPos(&pt) != FALSE;
         bool cursorShown = true;
         uint8_t cursorShape = 0;
-        CURSORINFO ci{};
-        ci.cbSize = sizeof(ci);
-        if (GetCursorInfo(&ci)) {
-            cursorShown = (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr;
-            if (cursorShown) cursorShape = cursorShapeCode(ci.hCursor, stdCursors);
+        if (connectedNow) {
+            CURSORINFO ci{};
+            ci.cbSize = sizeof(ci);
+            if (GetCursorInfo(&ci)) {
+                cursorShown = (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr;
+                if (cursorShown) cursorShape = cursorShapeCode(ci.hCursor, stdCursors);
+            }
         }
         if (cursorShown != prevCursorShown) {
             prevCursorShown = cursorShown;
             llog(cursorShown ? "cursor: system cursor visible (tablet overlay enabled)"
                              : "cursor: system cursor hidden by foreground app (tablet overlay suppressed)");
         }
-        const int uiMode = g_app.mode.load();
-        const bool connectedNow = g_app.connected.load() && g_ctrlSock.load() != INVALID_SOCKET;
         uint64_t tickNow = GetTickCount64();
         if (uiMode != lastUiMode || (uiMode != 0 && connectedNow && tickNow - lastTabletRectMs > 1500)) {
             lastUiMode = uiMode;
@@ -6684,11 +6739,13 @@ static void cursorSenderThread() {
         }
         if (hTimer) {
             LARGE_INTEGER due;
-            due.QuadPart = -4000; // 4 ms
+            // Waitable-timer units are 100 ns: -80000 = 8 ms (125 Hz, matching the 120 Hz panel;
+            // the old -4000 value was 0.4 ms and woke this thread ~2500 times/s needlessly).
+            due.QuadPart = -80000;
             if (SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(hTimer, 20);
-            else Sleep(4);
+            else Sleep(8);
         } else {
-            Sleep(4);
+            Sleep(8);
         }
     }
     if (hTimer) CloseHandle(hTimer);
@@ -7091,7 +7148,8 @@ static int bitrateStepUp(int eff, int preset) {
 static void resetStreamStats();
 
 static void streamWorkerThread() {
-    g_app.workerRunning.store(true);
+
+    setCurrentThreadName(L"Stream");    g_app.workerRunning.store(true);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); // steady 120 Hz pacing: minimize scheduler preemption
     setStatus("Streaming capture -> NVENC HEVC -> tablet");
     int streamW = g_geo.streamW.load(), streamH = g_geo.streamH.load();
@@ -7223,7 +7281,7 @@ static void streamWorkerThread() {
                     if (rem > 1300000) {
                         if (hPace) {
                             LARGE_INTEGER due;
-                            due.QuadPart = -5000; // 0.5 ms slices, then poll capture again
+                            due.QuadPart = -10000; // 1 ms slices, then poll capture again
                             if (SetWaitableTimer(hPace, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(hPace, 20);
                             else SwitchToThread();
                         } else {
@@ -7233,7 +7291,7 @@ static void streamWorkerThread() {
                     }
                 }
                 if (hPace) {
-                    int64_t waitNs = rem - 300000;
+                    int64_t waitNs = rem - 150000; // sleep to 0.15 ms before the slot, then briefly spin
                     if (waitNs > 0) {
                         LARGE_INTEGER due;
                         LONGLONG ticks = (LONGLONG)((waitNs + 99) / 100);
@@ -7617,7 +7675,8 @@ static void streamWorkerThread() {
 // light on battery / well inside the USB 2.0 link budget). The normal NVENC HEVC worker above is
 // used whenever Auto Lite is off/armed (AC + dGPU).
 static void streamWorkerThreadLite() {
-    g_app.workerRunning.store(true);
+
+    setCurrentThreadName(L"LiteStream");    g_app.workerRunning.store(true);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool coInited = SUCCEEDED(coHr);
@@ -8132,7 +8191,8 @@ static std::string foregroundProcessName() {
 }
 
 static void telemetryThread() {
-    g_nvml.load();
+
+    setCurrentThreadName(L"Telemetry");    g_nvml.load();
     bool winrtInited = false;
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -9822,6 +9882,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_autoLiteEnabled.store(next ? 1 : 0);
                         saveAutoLiteMode(next ? 1 : 0);
                         g_captureKb = -1;
+                        if (next) probeCaptureGpuState("auto lite setting");
                         applyPowerSync("auto lite setting", false);
                         g_settingsMsg = next ? "AUTO LITE MODE ENABLED - SAVED AND APPLIED" : "AUTO LITE MODE DISABLED - SAVED AND APPLIED";
                         g_settingsMsgOk = true;
@@ -10024,15 +10085,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         beginLaunchAsync();
                     }
                 }
-                // GPU state probe every ~3 s (4 x 500 ms ticks): detects the dGPU being disabled/enabled
-                // or the VDD output moving off the discrete adapter so Auto Lite can switch immediately.
+                // GPU state probe every ~5 s (10 x 500 ms ticks) only while Auto Lite is enabled;
+                // detects the dGPU being disabled/enabled or the VDD moving off the discrete adapter.
                 static int gpuPollTick = 0;
-                if ((++gpuPollTick % 6) == 0) {
+                if (((++gpuPollTick) % 10) == 0 && g_autoLiteEnabled.load()) {
                     bool oldGpu2 = g_dgpuActive.load();
                     probeCaptureGpuState("poll");
                     if (oldGpu2 != g_dgpuActive.load()) applyPowerSync("gpu state changed", false);
                 }
-                if (!IsIconic(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+                // Repaint the Direct2D console at 1 Hz (stream stats/telemetry update at 1 Hz) and only
+                // while visible (hidden-to-tray console does no paint work).
+                static int uiPaintTick = 0;
+                if (((++uiPaintTick) & 1) == 0 && IsWindowVisible(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
             }
             (void)once;
             return 0;
@@ -10053,6 +10117,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_inst = inst;
+    setCurrentThreadName(L"UI");
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HANDLE singleInst = CreateMutexW(nullptr, TRUE, L"Local\\LimitlessHostSingleInstance");

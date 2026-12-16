@@ -69,6 +69,38 @@ object Art {
     }
 
     private var noiseShader: BitmapShader? = null
+    private var bgW = -1f
+    private var bgH = -1f
+    private var bgBase: LinearGradient? = null
+    private var bgGlowTopLeft: RadialGradient? = null
+    private var bgGlowRight: RadialGradient? = null
+    private var bgVignette: RadialGradient? = null
+
+    private fun ensureBackground(w: Float, h: Float) {
+        if (bgW == w && bgH == h && bgBase != null) return
+        bgW = w
+        bgH = h
+        bgBase = LinearGradient(
+            0f, 0f, 0f, h,
+            intArrayOf(Palette.BG, 0xFF0E090C.toInt(), Palette.BG_BOTTOM),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        bgGlowTopLeft = RadialGradient(
+            w * 0.16f, -h * 0.08f, w * 0.72f,
+            intArrayOf(0x6654091B.toInt(), 0x2254091B, 0x0054091B),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        bgGlowRight = RadialGradient(
+            w * 0.88f, h * 0.42f, w * 0.55f,
+            intArrayOf(0x2EEE0039, 0x10B3002B, 0x00000000),
+            floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP
+        )
+        bgVignette = RadialGradient(
+            w * 0.5f, h * 0.55f, w * 0.72f,
+            intArrayOf(0x00000000, 0x00000000, 0x66000000),
+            floatArrayOf(0f, 0.62f, 1f), Shader.TileMode.CLAMP
+        )
+    }
 
     private fun ensureNoise() {
         if (noiseShader != null) return
@@ -90,34 +122,16 @@ object Art {
      * upper-left/right, soft vignette and subtle analog grain.
      */
     fun background(c: Canvas, w: Float, h: Float) {
+        ensureBackground(w, h)
         c.drawColor(Palette.BG)
-        fill.shader = LinearGradient(
-            0f, 0f, 0f, h,
-            intArrayOf(Palette.BG, 0xFF0E090C.toInt(), Palette.BG_BOTTOM),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
-        )
         fill.alpha = 255
+        fill.shader = bgBase
         c.drawRect(0f, 0f, w, h, fill)
-        fill.shader = RadialGradient(
-            w * 0.16f, -h * 0.08f, w * 0.72f,
-            intArrayOf(0x6654091B.toInt(), 0x2254091B, 0x0054091B),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
-        )
-        fill.alpha = 255
+        fill.shader = bgGlowTopLeft
         c.drawRect(0f, 0f, w, h * 0.75f, fill)
-        fill.shader = RadialGradient(
-            w * 0.88f, h * 0.42f, w * 0.55f,
-            intArrayOf(0x2EEE0039, 0x10B3002B, 0x00000000),
-            floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP
-        )
-        fill.alpha = 255
+        fill.shader = bgGlowRight
         c.drawRect(0f, 0f, w, h, fill)
-        fill.shader = RadialGradient(
-            w * 0.5f, h * 0.55f, w * 0.72f,
-            intArrayOf(0x00000000, 0x00000000, 0x66000000),
-            floatArrayOf(0f, 0.62f, 1f), Shader.TileMode.CLAMP
-        )
-        fill.alpha = 255
+        fill.shader = bgVignette
         c.drawRect(0f, 0f, w, h, fill)
         fill.shader = null
         ensureNoise()
