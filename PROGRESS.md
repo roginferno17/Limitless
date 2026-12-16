@@ -2107,3 +2107,14 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 ### Notes
 - Taskbar activation is a narrow host-side handoff using documented win32 APIs and existing polling (no new hooks, no UIA, no shell injection); Windows still owns normal placement/Start/Show Desktop and all other features stay intact.
 - Host telemetry no longer includes CPU/GPU/RAM/battery/ping/encoder/power fields or sends outbound ICMP; device no longer sends TabletTelemetry (Android battery receiver supplies local UI values). `protocol/protocol.md`, `ARCHITECTURE.md`, `README.md`, `PIPELINE.md`, `BENCHMARKS.md` updated accordingly.
+
+## 2026-12-17 - Session 64 (Integrity audit + repair)
+
+### Request
+- "whatever has been curropted, please see to it that its fixed"
+
+### Implementation / Verified
+- **Source/docs encoding**: scanned every tracked text file for non-UTF-8 bytes, U+FFFD, control characters and mojibake; fixed the only two corrupt sequences in `protocol/protocol.md` (`Â±5` -> `±5`, `â€”` -> `—`); re-scan reports 0 issue files.
+- **Repo/build integrity**: `git fsck --full` clean (only expected dangling history objects), zero conflict markers, clean builds, zip integrity check of APK ok (36 entries, no bad entry), PNG/ICO asset signatures valid, `dist\Limitless.exe` / built APK / runtime APK / device `base.apk` hashes still match `FDB6D905...ACC4F9E9` / `F3B8A51D...EB661EE7`, host running and responding.
+- **Runtime/UI state**: registry `HKCU\Software\Limitless` values valid (no `islandTheme`, no corrupt/stale backups), tablet `limitless.xml` valid (`tabletBrightness=100`), final startup log has zero fail/error/exception lines, Android logcat shows no Limitless crashes/exceptions; removed stale ignored probe `*.obj` artifacts from the repo root; restored the minimized OpenCode window on the Tablet via its taskbar icon (no window movement; Display streaming ~120 fps / 0 drops, cursor `3200,900`, clip full desktop).
+- **Notes**: no application/runtime corruption found; app functionality, assets, protocol, settings and binaries are intact. Only `protocol/protocol.md` needed repair and was committed with this audit note.
