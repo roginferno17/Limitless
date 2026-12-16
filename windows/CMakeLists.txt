@@ -7,6 +7,40 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
+# Static MSVC runtime so the packaged exe is self-contained (no VC++ redistributable needed).
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+option(LIMITLESS_EMBED_RUNTIME "Embed fonts, adb, APK and camera helpers into Limitless.exe (single-file package)" OFF)
+set(LIMITLESS_RUNTIME_DIR "" CACHE PATH "Staging directory containing the embedded runtime payload")
+if(LIMITLESS_EMBED_RUNTIME)
+    if(NOT EXISTS "${LIMITLESS_RUNTIME_DIR}/adb.exe")
+        message(FATAL_ERROR "LIMITLESS_EMBED_RUNTIME=ON requires staged payload in LIMITLESS_RUNTIME_DIR (run windows/package.ps1)")
+    endif()
+    string(TIMESTAMP _limitless_stamp "%Y%m%d%H%M%S" UTC)
+    set(_stamp_file "${CMAKE_CURRENT_BINARY_DIR}/runtime_stamp.txt")
+    file(WRITE "${_stamp_file}" "limitless-runtime-${_limitless_stamp}-${LIMITLESS_RUNTIME_DIR}\n")
+    set(_rt_rc "${CMAKE_CURRENT_BINARY_DIR}/runtime_payload.rc")
+    file(TO_CMAKE_PATH "${LIMITLESS_RUNTIME_DIR}" _rt_dir)
+    file(TO_CMAKE_PATH "${_stamp_file}" _stamp_cm)
+    file(WRITE "${_rt_rc}"
+        "199 RCDATA \"${_stamp_cm}\"\r\n"
+        "201 RCDATA \"${_rt_dir}/fonts/Geist-Regular.ttf\"\r\n"
+        "202 RCDATA \"${_rt_dir}/fonts/Geist-Medium.ttf\"\r\n"
+        "203 RCDATA \"${_rt_dir}/fonts/Geist-SemiBold.ttf\"\r\n"
+        "204 RCDATA \"${_rt_dir}/fonts/Geist-Bold.ttf\"\r\n"
+        "205 RCDATA \"${_rt_dir}/fonts/GeistMono-Regular.ttf\"\r\n"
+        "206 RCDATA \"${_rt_dir}/fonts/GeistMono-Medium.ttf\"\r\n"
+        "207 RCDATA \"${_rt_dir}/adb.exe\"\r\n"
+        "208 RCDATA \"${_rt_dir}/AdbWinApi.dll\"\r\n"
+        "209 RCDATA \"${_rt_dir}/AdbWinUsbApi.dll\"\r\n"
+        "210 RCDATA \"${_rt_dir}/limitless.apk\"\r\n"
+        "211 RCDATA \"${_rt_dir}/limitless_camtool.exe\"\r\n"
+        "212 RCDATA \"${_rt_dir}/limitless_vcam_source.dll\"\r\n"
+        "213 RCDATA \"${_rt_dir}/adb-NOTICE.txt\"\r\n"
+    )
+    message(STATUS "Limitless runtime payload will be embedded from ${_rt_dir}")
+endif()
+
 set(LIMITLESS_COMMON_DEFS
     NOMINMAX
     WIN32_LEAN_AND_MEAN
@@ -29,6 +63,9 @@ add_executable(Limitless WIN32
     src/app/nv12conv.cpp
     limitless.rc
 )
+if(LIMITLESS_EMBED_RUNTIME)
+    target_sources(Limitless PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/runtime_payload.rc")
+endif()
 set_source_files_properties(src/app/nv12conv.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 target_include_directories(Limitless PRIVATE
     third_party/nv-codec-headers/include

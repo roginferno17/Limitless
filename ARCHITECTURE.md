@@ -299,6 +299,27 @@ battery/temp/current/brightness/refresh+stream/presented). Hybrid has been remov
 
 ## 10. Startup & resilience
 
+- **Single-file packaged exe (Session 41)**: `windows/package.ps1` builds the Android APK (versionCode 2 /
+  0.3.0), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled platform-tools
+  `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
+  `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload) into
+  `Limitless.exe` (Release, static MSVC CRT via `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`, only Windows system
+  DLL imports). Output: `dist\Limitless.exe` (~14.6 MB) + Desktop shortcut `Limitless.lnk`.
+- **Runtime extraction**: `prepareRuntimePayload()` runs before anything else on startup, compares the embedded
+  stamp resource with `%LOCALAPPDATA%\Limitless\runtime\.stamp` (or checks file sizes), and writes the payload to
+  `runtime\` (`fonts\*`, `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `limitless.apk`, `limitless_camtool.exe`,
+  `limitless_vcam_source.dll`, `adb-NOTICE.txt`). `findAdb()` prefers exe-dir / runtime-payload `adb.exe` then
+  existing SDK/PATH installs; `loadUiFonts()` and `camExeDir()` use the extracted runtime files (dev builds fall
+  back to files next to the exe).
+- **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
+  `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
+  `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
+  versionCode < 2, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
+  disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
+  keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
+  disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
+  app version is 0.3.0 / versionCode 2; handshake appVersion string updated to 0.3.0.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),

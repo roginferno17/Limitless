@@ -1418,3 +1418,39 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 ### Notes / limits
 - Tablet hardware decoder sustains ~107-118 fps at 2560x1600 (120 Hz slot grid) vs exact 120.0 at 1920x1200; this is reported honestly in host stats (no silent 60 fps switch). Selecting the explicit `60 FPS` Power Sync option gives exact 60.0 fps, 0 drops, lower latency for max resolution.
 - Adaptive bitrate still steps down toward 25 Mbps on sustained credit pressure at 120 target/max resolution; user can pick a higher preset; at explicit 60 FPS no credit pressure occurs.
+
+## 2026-12-16 - Session 41 (Proper single-file Limitless.exe that does everything on launch)
+
+### Request
+- Need a proper executable for Limitless that, when launched (double-click), does all the work automatically instead of requiring the build tree and `--autolaunch` workflow.
+
+### Implementation
+- **Single-file Release packaging (`windows/package.ps1`, `windows/CMakeLists.txt`)**:
+  - Bumps Android app to `versionCode 2` / `versionName 0.3.0` (`android/app/build.gradle`, `Proto.VERSION_NAME`), host handshake appVersion `0.3.0`.
+  - `windows/package.ps1` builds the debug APK (unless `-SkipAndroid`), builds Release `limitless_camtool.exe` and `limitless_vcam_source.dll`, stages runtime payload (`fonts/*.ttf`, platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK as `limitless.apk`, camera helper/DLL, adb Apache-2.0 `NOTICE.txt`), configures CMake with `-DLIMITLESS_EMBED_RUNTIME=ON`, builds Release `Limitless.exe` with embedded RCDATA resources (stamp 199, payload 201-213), copies to `dist\Limitless.exe` + `dist\THIRD_PARTY_NOTICES.md` + `dist\adb-NOTICE.txt`, and creates Desktop shortcut `Limitless.lnk`.
+  - CMake statically links MSVC CRT (`CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>`) so the exe depends only on Windows system DLLs (verified `dumpbin /dependents`).
+- **Embedded runtime extraction (`windows/src/app/limitless.cpp`)**:
+  - `prepareRuntimePayload()` runs at startup before COM/ADB/fonts: reads RCDATA resources, compares embedded stamp with `%LOCALAPPDATA%\Limitless\runtime\.stamp`, extracts/refreshes 13 files (fonts, adb+DLLs, APK, camtool, vcam DLL, adb-NOTICE) into `%LOCALAPPDATA%\Limitless\runtime` (missing/size-mismatch files repaired; atomic temp+MoveFileEx writes).
+  - `findAdb()` prefers `exeDir\adb.exe`, then runtime payload `adb.exe`, then existing user SDK/PATH installs; `loadUiFonts()` loads extracted runtime fonts first then exe-dir fonts; `camExeDir()` prefers runtime dir containing extracted camtool, falling back to exe dir. Dev builds without embedded resources still work from build tree.
+- **Auto-launch / auto-install / auto-reconnect**:
+  - Normal launch (no arguments) sets `g_autoLaunchDesired=true` and posts `WM_APP+20`; `--no-autolaunch` disables (debugging). `--autolaunch` remains accepted.
+  - Inside `doLaunch()` after device guard: `ensureTabletAppInstalled()` queries `cmd package list packages --show-versioncode dev.limitless.app`; if missing or versionCode < 2 and bundled APK exists, runs `adb -s dd5697a0 install -r "<runtime\limitless.apk>"` (status `Installing Limitless tablet app...`) before forwards/am start/connect/stream.
+  - Auto-connect supervisor in the 500 ms `WM_TIMER`: while desired, not connected and not launching, retries `beginLaunchAsync()` every ~4 s (tablet plugged in later, ADB auth prompt accepted, tablet app killed). Unexpected control disconnect (`WM_APP+11`) keeps desired true, reports `Tablet disconnected - reconnecting...` and retries. Successful launch clears `g_lastLaunchFailed`.
+  - Host UI **STOP STREAM** clears `g_autoLaunchDesired` (no auto-relaunch until **LAUNCH** clicked, which re-enables desired); system resume also re-enables desired and reconnects.
+  - Protocol/app telemetry version bumped to 0.3.0 (`protocol.md` example, host handshake, `Proto.VERSION_NAME`, Android gradle).
+- **Docs**: README run section, ARCHITECTURE §10 startup/packaging, SECURITY item 13 payload, THIRD_PARTY_NOTICES (adb embedded / fonts embedded), PIPELINE Phase 4 bullet, PROGRESS, BENCHMARKS.
+
+### Verified
+- **Packaging script**: `powershell -ExecutionPolicy Bypass -File windows/package.ps1` completes end-to-end; output `dist\Limitless.exe` = **15,293,440 bytes (~14.58 MB)**, Desktop shortcut `C:\Users\Vishu\Desktop\Limitless.lnk` created.
+- **Dependencies**: `dumpbin /dependents dist\Limitless.exe` lists only Windows system DLLs (ws2_32, winmm, d3d11, dxgi, d2d1, dwrite, dwmapi, ole32, oleaut32, shell32, powrprof, iphlpapi, advapi32, gdi32, user32, mfplat, mfsensorgroup, kernel32, version, ws2_32) — no VC runtime / no missing DLLs.
+- **Clean standalone launch (simulated double-click, no arguments)**: deleted `%LOCALAPPDATA%\Limitless\runtime`, launched `D:\coding\projects\Limitless\dist\Limitless.exe`; log `runtime: prepared 13 embedded file(s)`; runtime contains fonts, adb.exe + DLLs, limitless.apk, camtool, vcam DLL, adb-NOTICE.txt, stamp; `doLaunch begin` -> `control connected` -> `capture: selected DISPLAY9 2560x1600` -> GPU NV12 path -> streaming max resolution (`sentFps ~95-115`, `devFps ~94-118`, `drops=0`, e2e ~39-60 ms at 120 target, `inflight 5-6`); host process path `dist\Limitless.exe`.
+- **Auto APK install/update**: first packaged launch on tablet with versionCode 1 logged `tablet app outdated (versionCode 1); installing bundled APK versionCode=2` -> `tablet app installed from bundled APK` -> connected/streamed; device now `package:dev.limitless.app versionCode:2`; subsequent launches skip reinstall.
+- **Auto-reconnect after tablet app loss**: `adb -s dd5697a0 shell am force-stop dev.limitless.app` -> host log `control: reader exit (intentional=0)`, `doLaunch begin` ~4.3 s later, `control connected`, `startVideoStream=true`, streaming resumed 0 drops automatically (no click).
+- **Manual stop control**: host UI `STOP STREAM` click -> `control: reader exit (intentional=1)`, no relaunch during 6 s wait; `LAUNCH` click -> `doLaunch begin` -> connected -> streaming resumed (`first frame sent +1539ms`, 0 drops).
+- **Host UI/visual**: packaged exe PrintWindow screenshot shows Obsidian/Burgundy console with Geist fonts (extracted runtime fonts), RESOLUTION row `2560x1600 MAX` active, live stats, all rows fit 940x956 client.
+- **Final state**: final `dist\Limitless.exe` (with adb NOTICE embedded) running from Desktop-shortcut target, streaming max resolution 2560x1600 @120 target ~95-115 fps / 0 drops, tablet app versionCode 2 / 0.3.0, clean runtime extraction.
+
+### Notes
+- `windows/package.ps1` requires platform-tools (`adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `NOTICE.txt`) via `-AdbDir` or default `C:\Users\Vishu\platform-tools`; the resulting exe is standalone.
+- Close running Limitless before rebuilding package (dist exe copy would be locked).
+- Desktop shortcut points to `D:\coding\projects\Limitless\dist\Limitless.exe`; move exe + recreate shortcut if relocating.

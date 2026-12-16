@@ -101,6 +101,12 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
     (Sunshine/Moonlight) are architectural references only — no code copied.
 12. **Logging**: logs stay local in `%APPDATA%\Limitless\logs`; no secrets are written; session tokens are
     ephemeral and never logged in full.
+13. **Single-file exe payload**: Release `Limitless.exe` embeds fonts, Android platform-tools `adb.exe` +
+    `AdbWinApi.dll` + `AdbWinUsbApi.dll`, our APK, our camera helper/DLL and adb's Apache-2.0 NOTICE as RCDATA
+    resources; startup extracts them to `%LOCALAPPDATA%\Limitless\runtime` (stamp-checked). Auto-launch only runs the
+    existing guarded `-s dd5697a0` device checks, and auto-install/update uses `adb -s dd5697a0 install -r` solely for
+    our own `dev.limitless.app` package (versionCode compared) from the embedded APK; no other package is touched and
+    no shell command is constructed from tablet input. `--no-autolaunch` disables auto-connect for debugging.
 
 ## Threat notes
 

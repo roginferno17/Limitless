@@ -1,5 +1,6 @@
 # build outputs
 windows/build/
+dist/
 windows/out/
 android/.gradle/
 android/build/

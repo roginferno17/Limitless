@@ -461,3 +461,12 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Max 2560x1600 + explicit 60 FPS Power Sync**: `sentFps 60.0`, `devFps 59.3-60.4`, `drops=0`, `e2e 34.7-35.1 ms`, `inflight=2`, `skip=0`.
 - **Portrait max 1600x2560**: VDD `-> portrait 1600x2560@120Hz rc=0`, stream restarted, 0 drops, full-fill 1600x2560 screenshot; landscape back `rc=0`; orientation restored `wm user-rotation free`.
 - **Live switches**: streaming 1920<->2560 and native-mode resolution change + return to Display verified, rc=0, stream restarts, clean taskbar.
+
+### Session 41 single-file executable verification (2026-12-16)
+- **Package**: `windows/package.ps1` -> `dist\Limitless.exe` `15,293,440` bytes (14.58 MB), Desktop shortcut `Limitless.lnk`; Release static CRT; only Windows system DLL imports (no VCRUNTIME/MSVC runtime).
+- **Embedded payload extraction**: fresh `%LOCALAPPDATA%\Limitless\runtime` -> log `runtime: prepared 13 embedded file(s)`; files: `.stamp`, `adb.exe` 8.49 MB, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `limitless.apk` 3.52 MB, `limitless_camtool.exe`, `limitless_vcam_source.dll`, `adb-NOTICE.txt`, `fonts\*` 6 TTF.
+- **Auto install/update**: device versionCode 1 -> log `tablet app outdated (versionCode 1); installing bundled APK versionCode=2` -> `tablet app installed from bundled APK` -> connected/streamed; device versionCode now 2 (`versionName 0.3.0`); later launches skip install.
+- **Standalone launch**: `dist\Limitless.exe` with no args -> auto `doLaunch begin` -> `am start ok` -> `control connected` -> `capture: selected DISPLAY9 2560x1600` (GPU NV12 path) -> streaming `~95-115 fps sent / ~94-118 fps device`, `drops=0`, e2e ~39-60 ms, `inflight 5-6` at 120 target max resolution; first frame ~1.5-2.1 s (install run ~2.9 s).
+- **Auto-reconnect**: force-stop tablet app -> host logs `control: reader exit (intentional=0)`, auto `doLaunch begin` ~4.3 s later, control connected, streaming resumed, 0 drops.
+- **Manual STOP/LAUNCH**: STOP -> `reader exit (intentional=1)`, no auto relaunch over 6 s; LAUNCH -> connected + stream `first frame sent +1539ms`.
+- **Final**: packaged `dist\Limitless.exe` running (Desktop shortcut target), streaming max resolution 0 drops, app 0.3.0 / versionCode 2.
