@@ -150,7 +150,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 16; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 17; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -301,7 +301,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.4.4", 5);
+            memcpy(hs + 12, "0.4.5", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -6207,15 +6207,14 @@ static uint64_t g_dbgGrabUs = 0, g_dbgConvUs = 0, g_dbgEncUs = 0, g_dbgSendUs = 
 static uint32_t g_dbgFrames = 0;
 static std::atomic<int> g_lastCursorX{-1}, g_lastCursorY{-1}, g_lastCursorVis{0}, g_lastCursorShape{-1};
 struct StdCursors {
-    HCURSOR arrow = nullptr, ibeam = nullptr, wait = nullptr, cross = nullptr, up = nullptr;
+    HCURSOR arrow = nullptr, ibeam = nullptr, cross = nullptr, up = nullptr;
     HCURSOR sizenwse = nullptr, sizenesw = nullptr, sizewe = nullptr, sizens = nullptr, sizeall = nullptr;
-    HCURSOR no = nullptr, hand = nullptr, appstarting = nullptr, help = nullptr;
+    HCURSOR no = nullptr, hand = nullptr, help = nullptr;
 };
 static StdCursors loadStdCursors() {
     StdCursors s;
     s.arrow = LoadCursorA(nullptr, IDC_ARROW);
     s.ibeam = LoadCursorA(nullptr, IDC_IBEAM);
-    s.wait = LoadCursorA(nullptr, IDC_WAIT);
     s.cross = LoadCursorA(nullptr, IDC_CROSS);
     s.up = LoadCursorA(nullptr, IDC_UPARROW);
     s.sizenwse = LoadCursorA(nullptr, IDC_SIZENWSE);
@@ -6225,7 +6224,6 @@ static StdCursors loadStdCursors() {
     s.sizeall = LoadCursorA(nullptr, IDC_SIZEALL);
     s.no = LoadCursorA(nullptr, IDC_NO);
     s.hand = LoadCursorA(nullptr, IDC_HAND);
-    s.appstarting = LoadCursorA(nullptr, IDC_APPSTARTING);
     s.help = LoadCursorA(nullptr, IDC_HELP);
     return s;
 }
@@ -6239,11 +6237,10 @@ static uint8_t cursorShapeCode(HCURSOR h, const StdCursors& s) {
     if (h == s.sizenwse) return 6;
     if (h == s.sizenesw) return 7;
     if (h == s.sizeall) return 8;
-    if (h == s.wait || h == s.appstarting) return 9;
     if (h == s.help) return 10;
     if (h == s.up) return 11;
     if (h == s.no) return 12;
-    return 0; // arrow / unknown custom cursor
+    return 0; // arrow / unknown custom cursor / wait & app-starting (stay arrow)
 }
 static void cursorSenderThread() {
 
@@ -6365,7 +6362,7 @@ static void cursorSenderThread() {
                 putU16(p, (uint16_t)(int16_t)sx);
                 putU16(p + 2, (uint16_t)(int16_t)sy);
                 p[4] = visible ? 1 : 0;
-                p[5] = cursorShape; // 0 arrow, 1 I-beam/text, 2 hand/finger, 3 crosshair, 4-8 resize/move, 9 wait, 10 help, 11 up, 12 no
+                p[5] = cursorShape; // 0 arrow, 1 I-beam/text, 2 hand/finger, 3 crosshair, 4-8 resize/move, 9 unused, 10 help, 11 up, 12 no
                 sendCtrl(3, p, 8);
                 g_lastCursorX.store(sx);
                 g_lastCursorY.store(sy);

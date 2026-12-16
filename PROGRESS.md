@@ -2022,3 +2022,27 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 
 ### Notes
 - Violet Glass theme, host Settings experimental-themes panel, theme registry setting and background renderer were removed completely; Limitless Island now has one Obsidian/Burgundy liquid-glass UI (Session 52 synchronous content cache). No functional changes to audio FX, camera, touch gestures, Display Lock, Immersive Mode, vanilla window behavior or FxSound-style Sound FX.
+
+## 2026-12-16 - Session 61 (Remove busy clock cursor shape)
+
+### Request
+- "remove how the cursor becomes that weird clock thingy" - stop the tablet cursor overlay turning into the busy ring/clock cursor (Windows wait/app-starting cursor).
+
+### Plan
+1. Stop the host mapping `IDC_WAIT` / `IDC_APPSTARTING` to shape 9; make wait/app-starting cursors fall back to the normal arrow shape 0 and leave wire code 9 reserved/unused.
+2. Remove the Android `CursorView` busy ring/clock-hands drawing branch so shape 9 also falls back to the arrow; update cursor comments/protocol mapping.
+3. Bump Android 0.4.5 / versionCode 17 (`kTabletAppVersionCode=17`, host handshake `0.4.5`), build/package, auto-update tablet, test with a real Windows wait-cursor window over the Tablet/VDD display, verify screenshots/streaming and docs.
+
+### Implementation
+- **Host (`windows/src/app/limitless.cpp`)**: removed `wait` and `appstarting` members from `StdCursors`, removed their `LoadCursorA` loads (`IDC_WAIT`, `IDC_APPSTARTING`) and removed `if (h == s.wait || h == s.appstarting) return 9;` from `cursorShapeCode` (now returns 0/arrow for wait/app-starting and unknown cursors); cursor shape packet comment notes shape 9 unused; `kTabletAppVersionCode=17`, handshake `"0.4.5"`.
+- **Android (`CursorView.kt`, `build.gradle`, `Proto.kt`)**: removed the `9 ->` busy ring/clock-hands drawing branch; shape 9 falls through to `else -> arrow`; updated cursor doc comments (no busy category); versionCode 17 / versionName 0.4.5 and `VERSION_NAME="0.4.5"`.
+- **Docs**: `protocol/protocol.md` Cursor shape list marks `9 reserved/unused (drawn as arrow)` and records 0.4.5/17 mapping; `ARCHITECTURE.md`, `README.md` updated cursor behavior and versions.
+
+### Verified
+- **Source**: `git grep` found no `IDC_WAIT`/`IDC_APPSTARTING`/`return 9`/busy-ring cursor code in `android`/`windows`; other cursor shapes (I-beam, hand, crosshair, resize, move, up, no) unchanged; shape 9 now always falls to arrow in both host and `CursorView`.
+- **Build/package**: clean Android `assembleDebug` and `windows\package.ps1`; packaged `dist\Limitless.exe` **15,175,680 bytes (14.47 MB)** SHA-256 `E74A09582261208D7908955AACB4408ED0CBCEA80B83599CB92133C5CDD10EE7`; APK **3,403,214 bytes** (versionCode 17 / 0.4.5) SHA-256 `2276C94ADD69CB5CCCD1D4601893C90C4DD14686487587D2D8F8C4E794E60B0D`; runtime extracted 12 files; auto-update 16 -> 17 succeeded; device/runtime/built APK SHA-256 identical; `dumpsys` versionCode=17/versionName=0.4.5.
+- **Live wait-cursor probe**: temporary WinForms window with `Cursors.WaitCursor` (`IDC_WAIT`) placed on the Tablet/VDD display at `2300,300`; moved host cursor to `2500,420` over it; tablet screenshot (`s61_wait_cursor`) and crop (`s61_wait_cursor_crop`) show the normal crisp arrow cursor, no busy clock/circle. Probe window/process closed, cursor parked at `3200,900`, OpenCode foreground, `ptest=0`.
+- **Streaming/final state**: packaged `dist\Limitless.exe` running (PID 18900), tablet 0.4.5/versionCode 17, Display mode streaming ~119-120 fps / **0 drops** / target 40 Mbps / E2E ~30-44 ms; registry `islandTheme` absent, `audioFxEnabled=1`, `audioFxProfile=8` (BASS BOOST), `audioFxValues=30,10,25,45,90`, audio route off / `audioMuteBackup` empty, `resolutionMode=0`, `syncMode=0`, `autoLiteMode=0`, `teleportHotkey` untouched/ignored; cursor `3200,900`, clip `0,0-3840,1200`.
+
+### Notes
+- Only the busy/wait cursor presentation was removed; wait/busy and app-starting cursors keep the normal arrow overlay. No other cursor shapes, protocol message types/sizes or features changed.

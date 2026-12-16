@@ -13,7 +13,7 @@ import kotlin.math.floor
 /**
  * Native cursor overlay (drawn in every mode).
  * Vector-rendered HD cursor with Windows-style shape categories sent by the host (arrow, I-beam,
- * hand, crosshair, resize, move, busy, unavailable). Crisp thin outline, no blurry shadow.
+ * hand, crosshair, resize, move, unavailable). Crisp thin outline, no blurry shadow.
  */
 class CursorView(context: Context) : View(context) {
     @Volatile var cursorX: Float = -100f
@@ -174,24 +174,6 @@ class CursorView(context: Context) : View(context) {
             8 -> {                                      // move / four-way
                 drawRotatedDoubleArrow(c, k, 0f)
                 drawRotatedDoubleArrow(c, k, 90f)
-            }
-            9 -> {                                      // busy ring
-                c.save(); c.scale(k, k)
-                fillPaint.style = Paint.Style.FILL
-                fillPaint.color = 0xFFFFFFFF.toInt()
-                c.drawCircle(0f, 0f, 8.4f, fillPaint)
-                linePaint.style = Paint.Style.STROKE
-                linePaint.strokeWidth = 1.45f
-                linePaint.color = 0xFF15151A.toInt()
-                c.drawCircle(0f, 0f, 8.4f, linePaint)
-                val hand = Path().apply {
-                    moveTo(0f, 0f); lineTo(0f, -5.2f)
-                    moveTo(0f, 0f); lineTo(3.8f, 1.6f)
-                }
-                linePaint.strokeWidth = 1.15f
-                linePaint.strokeCap = Paint.Cap.ROUND
-                c.drawPath(hand, linePaint)
-                c.restore()
             }
             11 -> drawPathShape(c, upArrowPath, k, 1.35f)
             12 -> {                                     // unavailable / no
