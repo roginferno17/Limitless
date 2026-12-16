@@ -95,6 +95,7 @@ static const int kPortVideo = 44001, kPortControl = 44002, kPortTelemetry = 4400
 static const int kStreamFps = 120;
 static HWND g_hwnd = nullptr;
 static HINSTANCE g_inst = nullptr;
+static std::atomic<uintptr_t> g_lastAppFg{0}; // most recent non-console app window focused (teleport fallback)
 static std::mutex g_dispMu;
 static std::mutex g_dispChangeMu; // serializes ChangeDisplaySettingsEx calls (UI power sync vs capture re-init)
 static std::mutex g_adbMu;
@@ -1625,19 +1626,64 @@ static MoveResult moveWindowToTarget(HWND hwnd, POINT source) {
 // Window teleport: move the currently focused app/game window to the other display (Laptop <-> Tablet),
 // preserving maximized/normal state, approximate relative position and proportions. The window stays
 // active/foreground; cursor, display lock and other windows are untouched. Returns true on success.
+static bool isShellTeleportWindow(HWND h) {
+    wchar_t cls[64] = {};
+    if (!h || !GetClassNameW(h, cls, 63)) return true;
+    static const wchar_t* shellCls[] = {
+        L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"TaskListThumbnailWnd",
+        L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow", L"ApplicationManager_ImmersiveShellWindow",
+        L"ForegroundStaging", L"Shell_InputSwitchTopLevelWindow", L"TopLevelWindowForOverflowXamlIsland"
+    };
+    for (auto* c : shellCls) {
+        if (wcscmp(cls, c) == 0) return true;
+    }
+    return false;
+}
+
+static bool isTeleportableAppWindow(HWND h) {
+    if (!h || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) return false;
+    if (h == g_hwnd) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return false;
+    if (isShellTeleportWindow(h)) return false;
+    if (GetWindow(h, GW_OWNER) != nullptr) return false; // prefer top-level app windows over owned dialogs
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return false;
+    RECT r{};
+    if (!GetWindowRect(h, &r)) return false;
+    if (r.right - r.left < 120 || r.bottom - r.top < 80) return false;
+    return true;
+}
+
+static HWND lastTeleportableAppWindow() {
+    for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (isTeleportableAppWindow(h)) return h;
+    }
+    return nullptr;
+}
+
 static bool teleportFocusedWindow(std::string& msg) {
     HWND fg = GetForegroundWindow();
     if (!fg || !IsWindow(fg)) { msg = "no foreground window"; return false; }
-    if (fg == g_hwnd) { msg = "focused window is the Limitless console"; return false; }
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
-    if (!pid || pid == GetCurrentProcessId()) { msg = "focused window is the Limitless console"; return false; }
-    std::wstring cls = windowClassName(fg);
-    if (cls == L"Progman" || cls == L"WorkerW" || cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd") {
-        msg = "no app window focused";
-        return false;
+    if (!isTeleportableAppWindow(fg)) {
+        // If the user is in the Limitless console (or on the desktop/taskbar, or the focused window is
+        // minimized/tool/owned), fall back to the most recent real app window tracked by the cursor thread,
+        // then to the topmost visible app in Z order.
+        HWND alt = (HWND)g_lastAppFg.load();
+        if (!isTeleportableAppWindow(alt)) alt = lastTeleportableAppWindow();
+        if (!alt) {
+            if (fg == g_hwnd || pid == GetCurrentProcessId()) msg = "focused window is the Limitless console";
+            else if (isShellTeleportWindow(fg)) msg = "no app window focused";
+            else if (!IsWindowVisible(fg) || IsIconic(fg)) msg = "focused window is minimized";
+            else msg = "no app window to teleport";
+            return false;
+        }
+        fg = alt;
+        GetWindowThreadProcessId(fg, &pid);
     }
-    if (!IsWindowVisible(fg) || IsIconic(fg)) { msg = "focused window is minimized"; return false; }
     HMONITOR srcHm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
     MONITORINFOEXW srcMi{};
     srcMi.cbSize = sizeof(srcMi);
@@ -5354,7 +5400,11 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
         else ok = lockTabletFromDeck(msg);
     } else if (op == "window_teleport") {
         if (!noArgs()) msg = "window_teleport blocked: invalid args";
-        else ok = teleportFocusedWindow(msg);
+        else {
+            ok = teleportFocusedWindow(msg);
+            if (ok) setStatus("Window Teleport: " + msg);
+            else setStatus("Window Teleport failed", msg);
+        }
     } else if (op == "immersive") {
         if (!noArgs()) msg = "immersive blocked: invalid args";
         else ok = toggleImmersive(msg);
@@ -6306,6 +6356,7 @@ static void cursorSenderThread() {
     bool prevCursorShown = true;
     bool prevBracketChord = false;
     bool prevEscape = false;
+    HWND lastFgTracked = nullptr;
     bool nativeMouseDown = false;
     int nativeLastX = -1, nativeLastY = -1;
     int lastUiMode = -1;
@@ -6314,6 +6365,13 @@ static void cursorSenderThread() {
     uint64_t lastTabletRectMs = 0;
     while (g_app.running.load()) {
         displayLockEnforce();
+        {
+            HWND fgNow = GetForegroundWindow();
+            if (fgNow != lastFgTracked) {
+                lastFgTracked = fgNow;
+                if (isTeleportableAppWindow(fgNow)) g_lastAppFg.store((uintptr_t)fgNow);
+            }
+        }
         {
             SHORT es = GetAsyncKeyState(VK_ESCAPE);
             bool escDown = (es & 0x8000) != 0;
@@ -8510,6 +8568,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::string m;
                     bool ok = teleportFocusedWindow(m);
                     llog(std::string("window teleport hotkey: ") + (ok ? "ok " : "failed ") + m);
+                    if (ok) setStatus("Window Teleport: " + m);
+                    else setStatus("Window Teleport failed", m);
                     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
                 }).detach();
             }

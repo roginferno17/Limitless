@@ -1583,3 +1583,23 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Every global shortcut the host exposes is in the Settings list: display lock toggle, teleport, laptop lock, tablet lock, and lock-under-cursor (including the `[ + ]` chord default).
 - Custom cursor-lock shortcut replaces the bracket chord; Reset Defaults restores `[ + ]`.
 - Keybind capture requires clicking the row; no keyboard hooks are used (only window key messages and documented `GetAsyncKeyState`/`RegisterHotKey`).
+
+## 2026-12-16 - Session 46 (Fix Window Teleport not working)
+
+### Report
+- Window Teleport did not work for the user.
+
+### Cause
+- `teleportFocusedWindow` refused whenever the foreground window was the Limitless console (common after launching the console or interacting with it/Settings), and also refused for desktop/taskbar/minimized/non-app foreground windows. The hotkey path only wrote to the log with no visible status feedback in the console, so pressing Ctrl+Alt+T while the console was focused appeared to do nothing. (Teleport itself worked for normal windowed/maximized apps and the Deck pill in direct testing.)
+
+### Fix
+- **Last-app fallback**: cursorSenderThread now tracks foreground changes and stores the most recent real, visible, non-minimized, non-shell, non-console top-level app window (`g_lastAppFg`). `teleportFocusedWindow` checks whether the current foreground window is a teleportable app; if not (Limitless console, desktop/Progman/WorkerW/taskbar/shell overlays, minimized, owned dialog, tool window, or own process), it falls back to `g_lastAppFg` and then to `lastTeleportableAppWindow()` (topmost visible eligible app in Z order). If none exists it reports the specific reason as before.
+- **Visible feedback**: `WM_HOTKEY` teleport worker and `executeDeck` `window_teleport` branch now update the host console status line (`Window Teleport: <result>` or `Window Teleport failed` + error line) so outcomes are immediately visible.
+- Rebuilt packaged exe with `windows/package.ps1 -SkipAndroid`.
+
+### Verified
+- `windows/build/warn` host build clean; package `dist\\Limitless.exe` = **15,250,432 bytes (14.54 MB)**, startup logs all 5 keybinds, streaming ~116-118 fps / 0 drops.
+- Direct hotkey: Notepad focused -> Ctrl+Alt+T teleports Laptop -> Tablet (`window teleport: 'Untitled - Notepad' Laptop -> Tablet zoomed=0 normal=2389,344,3828,1031`); second press returns Tablet -> Laptop; maximized Notepad (`zoomed=1`) also teleports correctly both ways.
+- Tablet Deck RPC: Notepad focused on laptop, `adb input tap` on hero Window Teleport pill -> `deck exec: window_teleport` ok=1, Notepad moved Laptop -> Tablet.
+- Fallback (reported failure case): focused Notepad briefly so it was tracked, then focused the Limitless console and pressed Ctrl+Alt+T -> log `window teleport: 'Untitled - Notepad' Laptop -> Tablet ...` and `window teleport hotkey: ok ...` (no longer refuses when console is foreground).
+- Cleaned up test Notepad; host console left running main screen connected/streaming.

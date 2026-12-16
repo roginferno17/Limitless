@@ -229,8 +229,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `GetWindowPlacement`/`SetWindowPlacement` (preserving maximized vs normal state, relative center/proportion and
   foreground; fallback `ShowWindow`/`SetWindowPos`/`SW_MAXIMIZE` for frames that ignore cross-monitor placement). The
   tablet triggers it with Deck hero `WINDOW TELEPORT`, Island `TELEPORT`, or the configurable host global hotkey
-  `HKCU\Software\Limitless\teleportHotkey` (default `Ctrl+Alt+T`; editable in host Settings; `WM_HOTKEY` path runs on a worker thread). The focused app window, cursor, Display Lock and other
-  windows are untouched; the teleported window stays foreground.
+  `HKCU\Software\Limitless\teleportHotkey` (default `Ctrl+Alt+T`; editable in host Settings; `WM_HOTKEY` path runs on a worker thread). If the foreground window is the Limitless console, the
+  desktop/shell, minimized or otherwise not a normal app window, it falls back to the most recent real app window tracked by the cursor thread (`g_lastAppFg`), then to the topmost visible app window in Z order, so the hotkey/Deck button still teleports the app the user was last using; success/failure is shown in the host console status line (`Window Teleport: ...` / `Window Teleport failed`). The targeted app window, cursor, Display Lock and other windows are untouched; the teleported window stays foreground.
 - **Immersive Mode**: host `immersive {}` toggles hiding/restoring the `Shell_SecondaryTrayWnd` secondary taskbar that
   sits on the Tablet/VDD monitor (primary taskbar, windows and cursor untouched). The hidden taskbar handles + original
   visibility are tracked; restored on toggle-off, disconnect, control loss and host exit. State is pushed via

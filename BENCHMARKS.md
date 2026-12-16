@@ -503,3 +503,10 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Capture/apply/hotkey**: Window Teleport -> Ctrl+Alt+Y captured -> Save & Apply persisted `teleportHotkey=Ctrl+Alt+Y` -> actual keyboard combo triggered new hotkey (`window teleport hotkey: failed focused window is the Limitless console`).
 - **Reset**: Reset Defaults + Save restored `displayLockKey=Ctrl+Alt+L`, `teleportHotkey=Ctrl+Alt+T`, `lockLaptopKey=Ctrl+[`, `lockTabletKey=Ctrl+]`, `lockCursorKey=[ + ]`.
 - **Cancel/Back**: Esc during recording -> `RECORDING CANCELLED` with draft unchanged; Back returns main console; footer hint updated to Ctrl+Alt+T.
+
+### Session 46 Window Teleport fix verification (2026-12-16)
+- **Package**: `dist\\Limitless.exe` `15,250,432` bytes (14.54 MB); host build clean; streaming ~116-118 fps / 0 drops.
+- **Hotkey (app focused)**: Notepad Laptop -> Tablet -> Laptop; maximized (zoomed=1) Tablet -> Laptop ok.
+- **Deck pill RPC**: Notepad Laptop -> Tablet ok via `window_teleport` RPC.
+- **Console-focused fallback**: Notepad tracked -> focus Limitless console -> Ctrl+Alt+T -> teleported Notepad to Tablet ok (`window teleport hotkey: ok ...`).
+- **Feedback**: host status line updated with `Window Teleport: ...` / failure for hotkey + RPC paths.
