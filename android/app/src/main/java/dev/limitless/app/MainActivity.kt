@@ -341,6 +341,10 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (AppState.mode != Proto.MODE_SECONDARY) return super.onTouchEvent(event)
         if (!AppState.controlConnected) return super.onTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // Deliver the rest of this gesture as soon as samples arrive instead of batching to vsync.
+            try { root.requestUnbufferedDispatch(event) } catch (_: Throwable) {}
+        }
         ensureViewport()
         val swMax = (vpStreamWI - 1).coerceAtLeast(0)
         val shMax = (vpStreamHI - 1).coerceAtLeast(0)

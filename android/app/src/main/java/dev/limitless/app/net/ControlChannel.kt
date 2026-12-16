@@ -125,6 +125,10 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
 
     private fun handle(s: Socket) {
         try {
+            s.tcpNoDelay = true // control is latency-sensitive (touch/cursor/VStats); avoid Nagle+delayed-ACK stalls
+        } catch (_: Throwable) {
+        }
+        try {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
         } catch (_: Throwable) {
         }
@@ -415,10 +419,17 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         send(Proto.T_DECK_EXEC, bb.array())
     }
 
-    /** Atomic multi-pointer touch frame: header (event, changedId, count, reserved) + n * 12 byte entries. */
+    /**
+     * Atomic multi-pointer touch frame: header (event, changedId, count, reserved) + n * 12 byte entries.
+     * Builds the wire packet in one buffer for the high-priority writer thread (TCP_NODELAY).
+     */
     fun sendTouchFrame(event: Int, changedPointerId: Int, ids: IntArray, xs: IntArray, ys: IntArray, count: Int = ids.size) {
         val n = minOf(count, ids.size, xs.size, ys.size, 10).coerceAtLeast(0)
-        val bb = ByteBuffer.allocate(4 + 12 * n).order(ByteOrder.LITTLE_ENDIAN)
+        val payloadLen = 4 + 12 * n
+        val bb = ByteBuffer.allocate(8 + payloadLen).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putShort(Proto.T_TOUCH_FRAME.toShort())
+        bb.putShort(0)
+        bb.putInt(payloadLen)
         bb.put(event.toByte())
         bb.put(changedPointerId.toByte())
         bb.put(n.toByte())
@@ -431,7 +442,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
             bb.putShort(ys[i].toShort())
             bb.putInt(0)
         }
-        send(Proto.T_TOUCH_FRAME, bb.array())
+        if (out != null) sendQueue.offer(bb.array())
     }
 
     fun sendIslandState(state: Int, x: Int, y: Int, w: Int, h: Int) {

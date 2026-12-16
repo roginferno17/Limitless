@@ -171,3 +171,15 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
     focused foreground window with `SetWindowPos(HWND_TOPMOST, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER)`,
     restoring `HWND_NOTOPMOST` on focus loss, moving off the Tablet, minimize, mode disconnect or host exit (no new
     hooks, no UIA, no shell injection, no privilege changes); other apps' topmost state is never left modified.
+
+21. **Session 67 native touch + latency path**: tablet touch contacts are injected only on the confirmed Tablet/VDD
+    display via documented `CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_NONE)` +
+    `InjectSyntheticPointerInput` (no hooks/game injection); off-target/unmapped contacts fail closed, and
+    UP/CANCEL/lock/display/mode/stream/Island changes release active injected contacts. Synthetic mouse right-clicks
+    (500 ms long-press, two-finger tap) remain queued `SetCursorPos`+`SendInput` at the touch point with the existing
+    settle/hold and Island-hook `LLMHF_INJECTED` bypass; custom 3/4-finger gestures send documented key combos
+    (`Win+Tab`, `Win+D`, `Alt+Tab`, `Win+S`, `Win+Ctrl+Right/Left`, `Win+N`). The fallback legacy wheel engine is used
+    only after a logged `CreateSyntheticPointerDevice` failure. `TCP_NODELAY` is set on the tablet's loopback control
+    socket (and already on the host client) to avoid Nagle/delayed-ACK stalls; Android `requestUnbufferedDispatch`
+    changes gesture batching only. No new listeners, privileges, hooks, package changes or system settings are
+    introduced.

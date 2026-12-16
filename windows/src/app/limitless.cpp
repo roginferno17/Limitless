@@ -149,7 +149,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 20; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 21; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -300,7 +300,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.4.8", 5);
+            memcpy(hs + 12, "0.4.9", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -3690,6 +3690,73 @@ struct TouchEngineState {
     bool synthMoved = false;
 };
 
+// Native Windows touch path (Session 67): documented CreateSyntheticPointerDevice /
+// InjectSyntheticPointerInput. Pointer contacts are forwarded to Windows as real PT_TOUCH so
+// touch-aware apps get native inertial panning, native pinch zoom, native tap/long-press and
+// two-finger context tap, while the host only defers injection until finger count/motion is
+// disambiguated (taps/2-tap/3-4 finger custom gestures do not leak into native touch).
+enum class NativeTouchMode {
+    Idle,
+    SinglePending,
+    SingleNative,
+    TwoPending,
+    TwoNative,
+    MultiPending3,
+    MultiPending4,
+    MultiFired,
+    WaitUp
+};
+struct NativeTouchContact {
+    bool active = false;
+    bool ignored = false;
+    bool injected = false;
+    int winId = 0;
+    POINT start{};
+    POINT cur{};
+    POINT injLast{};
+    uint64_t downNs = 0;
+};
+struct NativeTouchState {
+    NativeTouchContact contacts[32];
+    NativeTouchMode mode = NativeTouchMode::Idle;
+    int primaryId = -1;
+    int secondaryId = -1;
+    int nextWinId = 1;
+    bool disabled = false;
+    bool injectFailLogged = false;
+    double dpiScale = 1.75;
+    POINT singleStart{};
+    POINT singleCur{};
+    uint64_t singleDownNs = 0;
+    POINT twoStartCtr{};
+    POINT twoLastCtr{};
+    double twoStartDist = 1.0;
+    double twoLastDist = 1.0;
+    double twoMaxMove = 0.0;
+    double twoMaxDev = 0.0;
+    uint64_t twoDownNs = 0;
+    uint64_t twoLastMoveNs = 0;
+    double twoVelX = 0.0;
+    double twoVelY = 0.0;
+    int multiCount = 0;
+    POINT multiStart{};
+    POINT multiLast{};
+    double multiMaxMove = 0.0;
+    uint64_t multiDownNs = 0;
+    bool pendingRightClick = false;
+    POINT pendingRightClickPt{};
+    int pendingMultiTapKind = 0; // 0 none, 3 search, 4 notifications
+};
+struct TouchFrame;
+static NativeTouchState g_nativeTouch;
+static bool nativeAnyActiveLocked() {
+    for (int i = 0; i < 32; i++) if (g_nativeTouch.contacts[i].active) return true;
+    return false;
+}
+static void nativeReleaseAllLocked();
+static bool nativeTouchProcessFrameLocked(const TouchFrame& f, uint64_t now);
+static void nativeTouchTickLocked(uint64_t now);
+
 struct TouchFramePoint {
     int id = 0;
     int x = 0;
@@ -3733,6 +3800,8 @@ static constexpr double kTouchPinchRatio = 0.08;
 static constexpr double kTouchEdgeZoneDip = 12.0;
 static constexpr double kTouchEdgeTriggerDip = 22.0;
 static constexpr double kTouchSwipeThresholdDip = 32.0;
+static constexpr double kNativePanSlopDip = 3.0;  // responsive native touch pan/pinch intent
+static constexpr double kNativePinchRatio = 0.04; // start native pinch after 4% finger span change
 
 static bool touchAnyActiveLocked(const TouchEngineState& s) {
     for (int i = 0; i < 32; i++) if (s.contacts[i].active) return true;
@@ -3750,7 +3819,7 @@ static int touchTrackedIdsLocked(const TouchEngineState& s, int* out, int maxN) 
 }
 static void touchRefreshDownFlagLocked() {
     const auto& s = g_touchEngine;
-    bool any = touchAnyActiveLocked(s) || s.mouseDown || s.synthDown;
+    bool any = touchAnyActiveLocked(s) || s.mouseDown || s.synthDown || nativeAnyActiveLocked();
     g_touchDown.store(any);
 }
 
@@ -3777,21 +3846,28 @@ static double touchDpiScaleAt(POINT pt) {
     return dpi >= 48 ? (double)dpi / 96.0 : 1.75;
 }
 
-static POINTER_TYPE_INFO makeSyntheticTouch(POINT pt, bool down, bool update) {
+static POINTER_TYPE_INFO makeSyntheticTouchEx(POINT pt, DWORD flags, UINT32 pointerId, bool primary, UINT32 pressure) {
     POINTER_TYPE_INFO ti{};
     ti.type = PT_TOUCH;
     POINTER_TOUCH_INFO& t = ti.touchInfo;
     t.pointerInfo.pointerType = PT_TOUCH;
-    t.pointerInfo.pointerId = 1;
+    t.pointerInfo.pointerId = pointerId;
     t.pointerInfo.ptPixelLocation = pt;
-    t.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY |
-                                 (down ? POINTER_FLAG_DOWN : (update ? POINTER_FLAG_UPDATE : POINTER_FLAG_UP));
+    t.pointerInfo.ptPixelLocationRaw = pt;
+    t.pointerInfo.pointerFlags = flags | (primary ? POINTER_FLAG_PRIMARY : 0);
     t.touchFlags = TOUCH_FLAG_NONE;
     t.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
     t.rcContact = RECT{pt.x - 2, pt.y - 2, pt.x + 2, pt.y + 2};
+    t.rcContactRaw = t.rcContact;
     t.orientation = 90;
-    t.pressure = (down || update) ? 32000 : 0;
+    t.pressure = pressure;
     return ti;
+}
+
+static POINTER_TYPE_INFO makeSyntheticTouch(POINT pt, bool down, bool update) {
+    DWORD flags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT |
+                  (down ? POINTER_FLAG_DOWN : (update ? POINTER_FLAG_UPDATE : POINTER_FLAG_UP));
+    return makeSyntheticTouchEx(pt, flags, 1, true, (down || update) ? 32000 : 0);
 }
 
 static bool ensureSyntheticTouchDeviceLocked() {
@@ -3799,9 +3875,10 @@ static bool ensureSyntheticTouchDeviceLocked() {
     if (s.synthDev) return true;
     if (s.synthDeviceTried) return false;
     s.synthDeviceTried = true;
-    s.synthDev = CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE);
+    s.synthDev = CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_NONE);
     if (!s.synthDev) {
-        llog("touch: CreateSyntheticPointerDevice failed (err=" + std::to_string(GetLastError()) + "); locked-display touch unavailable");
+        llog("touch: CreateSyntheticPointerDevice failed (err=" + std::to_string(GetLastError()) +
+             "); falling back to legacy mouse/wheel touch gestures");
     }
     return s.synthDev != nullptr;
 }
@@ -3973,8 +4050,643 @@ static void touchSendLeftUpLocked(TouchEngineState& s) {
     s.mouseDown = false;
 }
 
+// ---------------------------------------------------------------- native Windows touch engine (Session 67)
+static int nativeAllocWinIdLocked(const NativeTouchState& n) {
+    for (int id = 1; id <= 10; id++) {
+        bool used = false;
+        for (int i = 0; i < 32; i++) {
+            if (n.contacts[i].active && n.contacts[i].winId == id) { used = true; break; }
+        }
+        if (!used) return id;
+    }
+    return 1;
+}
+
+static bool nativeInjectInfosLocked(NativeTouchState& n, POINTER_TYPE_INFO* infos, int count) {
+    if (count <= 0) return true;
+    if (!g_touchEngine.synthDev) return false;
+    if (!InjectSyntheticPointerInput(g_touchEngine.synthDev, infos, (UINT32)count)) {
+        if (!n.injectFailLogged) {
+            n.injectFailLogged = true;
+            llog("touch: InjectSyntheticPointerInput failed (err=" + std::to_string(GetLastError()) + ")");
+        }
+        return false;
+    }
+    n.injectFailLogged = false;
+    return true;
+}
+
+static POINT nativeCentroidActiveLocked(const NativeTouchState& n, int& countOut) {
+    long sx = 0, sy = 0;
+    int cnt = 0;
+    for (int i = 0; i < 32; i++) {
+        if (!n.contacts[i].active || n.contacts[i].ignored) continue;
+        sx += n.contacts[i].cur.x;
+        sy += n.contacts[i].cur.y;
+        cnt++;
+    }
+    countOut = cnt;
+    if (cnt <= 0) return POINT{0, 0};
+    return POINT{(LONG)(sx / cnt), (LONG)(sy / cnt)};
+}
+
+static void nativeUpdateInjectedLocked(NativeTouchState& n) {
+    POINTER_TYPE_INFO arr[12];
+    int cnt = 0;
+    for (int i = 0; i < 32; i++) {
+        auto& c = n.contacts[i];
+        if (!c.active || !c.injected) continue;
+        if (c.cur.x == c.injLast.x && c.cur.y == c.injLast.y) continue;
+        if (cnt >= 12) break;
+        arr[cnt++] = makeSyntheticTouchEx(c.cur, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+                                          (UINT32)c.winId, i == n.primaryId, 32000);
+        c.injLast = c.cur;
+    }
+    if (cnt > 0) nativeInjectInfosLocked(n, arr, cnt);
+}
+
+static bool nativeStartPrimaryNativeLocked(NativeTouchState& n, int id, bool moveNow) {
+    if (id < 0 || id >= 32 || !n.contacts[id].active) return false;
+    auto& c = n.contacts[id];
+    if (!c.injected) {
+        if (c.winId == 0) c.winId = nativeAllocWinIdLocked(n);
+        POINTER_TYPE_INFO ti = makeSyntheticTouchEx(
+            c.start, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
+            (UINT32)c.winId, id == n.primaryId, 32000);
+        if (!nativeInjectInfosLocked(n, &ti, 1)) return false;
+        c.injected = true;
+        c.injLast = c.start;
+    }
+    if (moveNow && (c.cur.x != c.injLast.x || c.cur.y != c.injLast.y)) {
+        POINTER_TYPE_INFO tu = makeSyntheticTouchEx(
+            c.cur, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+            (UINT32)c.winId, id == n.primaryId, 32000);
+        if (nativeInjectInfosLocked(n, &tu, 1)) c.injLast = c.cur;
+    }
+    return true;
+}
+
+// Inject both two-finger contacts (if not already injected) and update them to their current
+// positions so Windows/Chromium enters native pinch zoom on the same frame.
+static bool nativeStartPinchLocked(NativeTouchState& n) {
+    int aId = n.primaryId, bId = n.secondaryId;
+    if (aId < 0 || aId >= 32 || bId < 0 || bId >= 32) return false;
+    auto& a = n.contacts[aId];
+    auto& b = n.contacts[bId];
+    if (!a.active || !b.active) return false;
+    POINTER_TYPE_INFO downs[2];
+    int nd = 0;
+    if (!a.injected) {
+        if (a.winId == 0) a.winId = nativeAllocWinIdLocked(n);
+        downs[nd++] = makeSyntheticTouchEx(a.start, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
+                                           (UINT32)a.winId, true, 32000);
+    }
+    if (!b.injected) {
+        if (b.winId == 0) b.winId = nativeAllocWinIdLocked(n);
+        downs[nd++] = makeSyntheticTouchEx(b.start, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
+                                           (UINT32)b.winId, false, 32000);
+    }
+    if (nd > 0 && !nativeInjectInfosLocked(n, downs, nd)) return false;
+    if (!a.injected) { a.injected = true; a.injLast = a.start; }
+    if (!b.injected) { b.injected = true; b.injLast = b.start; }
+    POINTER_TYPE_INFO ups[2];
+    int nu = 0;
+    if (a.cur.x != a.injLast.x || a.cur.y != a.injLast.y) {
+        ups[nu++] = makeSyntheticTouchEx(a.cur, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+                                         (UINT32)a.winId, true, 32000);
+        a.injLast = a.cur;
+    }
+    if (b.cur.x != b.injLast.x || b.cur.y != b.injLast.y) {
+        ups[nu++] = makeSyntheticTouchEx(b.cur, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+                                         (UINT32)b.winId, false, 32000);
+        b.injLast = b.cur;
+    }
+    if (nu > 0) nativeInjectInfosLocked(n, ups, nu);
+    n.mode = NativeTouchMode::TwoNative;
+    return true;
+}
+
+static bool nativeStartPanNativeLocked(NativeTouchState& n) {
+    if (n.primaryId < 0 || n.primaryId >= 32) return false;
+    if (!nativeStartPrimaryNativeLocked(n, n.primaryId, true)) return false;
+    n.mode = NativeTouchMode::TwoNative;
+    return true;
+}
+
+static void nativeUpdateMultiMotionLocked(uint64_t now) {
+    auto& n = g_nativeTouch;
+    if (n.mode != NativeTouchMode::MultiPending3 && n.mode != NativeTouchMode::MultiPending4) return;
+    int expected = (n.mode == NativeTouchMode::MultiPending3) ? 3 : 4;
+    int active = 0;
+    long sx = 0, sy = 0;
+    for (int i = 0; i < 32; i++) {
+        if (!n.contacts[i].active || n.contacts[i].ignored) continue;
+        sx += n.contacts[i].cur.x;
+        sy += n.contacts[i].cur.y;
+        active++;
+    }
+    if (active != expected) return;
+    POINT ctr{(LONG)(sx / active), (LONG)(sy / active)};
+    n.multiLast = ctr;
+    double dx = (double)ctr.x - n.multiStart.x;
+    double dy = (double)ctr.y - n.multiStart.y;
+    double move = std::hypot(dx, dy);
+    if (move > n.multiMaxMove) n.multiMaxMove = move;
+    double swipe = kTouchSwipeThresholdDip * n.dpiScale;
+    if (std::max(std::abs(dx), std::abs(dy)) < swipe) return;
+    bool horizontal = std::abs(dx) >= std::abs(dy) * 1.15;
+    bool vertical = std::abs(dy) >= std::abs(dx) * 1.15;
+    if (!horizontal && !vertical) return;
+    if (n.mode == NativeTouchMode::MultiPending3) {
+        if (vertical) {
+            if (dy < 0) {
+                touchSendKeyCombo({VK_LWIN, VK_TAB});
+                llog("touch gesture: three-finger swipe up -> task view");
+            } else {
+                touchSendKeyCombo({VK_LWIN, 'D'});
+                llog("touch gesture: three-finger swipe down -> show desktop");
+            }
+        } else {
+            if (dx < 0) {
+                touchSendKeyCombo({VK_MENU, VK_TAB});
+                llog("touch gesture: three-finger swipe left -> next app");
+            } else {
+                touchSendKeyCombo({VK_MENU, VK_SHIFT, VK_TAB});
+                llog("touch gesture: three-finger swipe right -> previous app");
+            }
+        }
+        n.mode = NativeTouchMode::MultiFired;
+        n.pendingRightClick = false;
+        n.pendingMultiTapKind = 0;
+        touchRefreshDownFlagLocked();
+        return;
+    }
+    if (n.mode == NativeTouchMode::MultiPending4) {
+        if (!horizontal) return;
+        if (dx < 0) {
+            touchSendKeyCombo({VK_LWIN, VK_CONTROL, VK_RIGHT});
+            llog("touch gesture: four-finger swipe left -> next desktop");
+        } else {
+            touchSendKeyCombo({VK_LWIN, VK_CONTROL, VK_LEFT});
+            llog("touch gesture: four-finger swipe right -> previous desktop");
+        }
+        n.mode = NativeTouchMode::MultiFired;
+        n.pendingRightClick = false;
+        n.pendingMultiTapKind = 0;
+        touchRefreshDownFlagLocked();
+    }
+}
+
+static void nativeUpdateMotionLocked(uint64_t now) {
+    auto& n = g_nativeTouch;
+    if (n.mode == NativeTouchMode::SinglePending) {
+        if (n.primaryId < 0 || n.primaryId >= 32) return;
+        auto& c = n.contacts[n.primaryId];
+        if (!c.active) return;
+        n.singleCur = c.cur;
+        double dx = (double)c.cur.x - c.start.x;
+        double dy = (double)c.cur.y - c.start.y;
+        double dist = std::hypot(dx, dy);
+        if (dist >= kNativePanSlopDip * n.dpiScale) {
+            if (nativeStartPrimaryNativeLocked(n, n.primaryId, true)) {
+                n.mode = NativeTouchMode::SingleNative;
+                llog("touch gesture: single-finger pan/scroll (native touch)");
+            }
+        }
+        return;
+    }
+    if (n.mode == NativeTouchMode::TwoPending) {
+        int aId = n.primaryId, bId = n.secondaryId;
+        if (aId < 0 || aId >= 32 || bId < 0 || bId >= 32) return;
+        auto& a = n.contacts[aId];
+        auto& b = n.contacts[bId];
+        if (!a.active || !b.active) return;
+        POINT ctr{(a.cur.x + b.cur.x) / 2, (a.cur.y + b.cur.y) / 2};
+        double dist = std::max(1.0, std::hypot((double)b.cur.x - a.cur.x, (double)b.cur.y - a.cur.y));
+        double move = std::hypot((double)ctr.x - n.twoStartCtr.x, (double)ctr.y - n.twoStartCtr.y);
+        double ratio = dist / n.twoStartDist;
+        double dev = std::fabs(ratio - 1.0);
+        if (move > n.twoMaxMove) n.twoMaxMove = move;
+        if (dev > n.twoMaxDev) n.twoMaxDev = dev;
+        n.twoLastCtr = ctr;
+        n.twoLastDist = dist;
+        n.twoLastMoveNs = now;
+        double deltaDist = std::fabs(dist - n.twoStartDist);
+        if (dev >= kNativePinchRatio && deltaDist >= move * 0.5) {
+            if (nativeStartPinchLocked(n)) llog("touch gesture: two-finger pinch zoom (native touch)");
+            return;
+        }
+        if (move >= kNativePanSlopDip * n.dpiScale) {
+            if (nativeStartPanNativeLocked(n)) llog("touch gesture: two-finger pan/scroll (native touch)");
+            return;
+        }
+        return;
+    }
+    if (n.mode == NativeTouchMode::SingleNative) {
+        nativeUpdateInjectedLocked(n);
+        return;
+    }
+    if (n.mode == NativeTouchMode::TwoNative) {
+        int aId = n.primaryId, bId = n.secondaryId;
+        if (aId < 0 || aId >= 32 || bId < 0 || bId >= 32) return;
+        auto& a = n.contacts[aId];
+        auto& b = n.contacts[bId];
+        if (!b.injected && a.active && b.active) {
+            double dist = std::max(1.0, std::hypot((double)b.cur.x - a.cur.x, (double)b.cur.y - a.cur.y));
+            double dev = std::fabs(dist / n.twoStartDist - 1.0);
+            if (dev >= kNativePinchRatio) {
+                if (nativeStartPinchLocked(n)) {
+                    llog("touch gesture: two-finger pinch zoom (native touch)");
+                    return;
+                }
+            }
+        }
+        nativeUpdateInjectedLocked(n);
+    }
+}
+
+static void nativeClearPendingAndResetIdleLocked(NativeTouchState& n) {
+    bool rightClick = n.pendingRightClick;
+    POINT rightPt = n.pendingRightClickPt;
+    int multiTap = n.pendingMultiTapKind;
+    for (int i = 0; i < 32; i++) n.contacts[i] = NativeTouchContact{};
+    n.mode = NativeTouchMode::Idle;
+    n.primaryId = -1;
+    n.secondaryId = -1;
+    n.pendingRightClick = false;
+    n.pendingMultiTapKind = 0;
+    n.multiCount = 0;
+    n.multiMaxMove = 0.0;
+    n.multiLast = POINT{0, 0};
+    n.twoMaxMove = 0.0;
+    n.twoMaxDev = 0.0;
+    n.twoLastMoveNs = 0;
+    touchRefreshDownFlagLocked();
+    if (rightClick) {
+        touchSendMouseClick(rightPt, true);
+        llog("touch gesture: two-finger tap -> right click");
+    }
+    if (multiTap == 3) {
+        touchSendKeyCombo({VK_LWIN, 'S'});
+        llog("touch gesture: three-finger tap -> search");
+    } else if (multiTap == 4) {
+        touchSendKeyCombo({VK_LWIN, 'N'});
+        llog("touch gesture: four-finger tap -> notifications");
+    }
+}
+
+static void nativeQueueUpLocked(NativeTouchState& n, POINTER_TYPE_INFO* arr, int& cnt, int id, bool cancel) {
+    if (id < 0 || id >= 32) return;
+    auto& c = n.contacts[id];
+    if (!c.active || !c.injected) return;
+    DWORD flags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UP;
+    if (cancel) flags |= POINTER_FLAG_CANCELED;
+    arr[cnt++] = makeSyntheticTouchEx(c.cur, flags, (UINT32)c.winId, id == n.primaryId, 0);
+    c.injected = false;
+}
+
+static void nativeReleaseAllLocked() {
+    auto& n = g_nativeTouch;
+    POINTER_TYPE_INFO ups[12];
+    int cnt = 0;
+    for (int i = 0; i < 32 && cnt < 12; i++) nativeQueueUpLocked(n, ups, cnt, i, true);
+    if (cnt > 0) nativeInjectInfosLocked(n, ups, cnt);
+    for (int i = 0; i < 32; i++) n.contacts[i] = NativeTouchContact{};
+    n.mode = NativeTouchMode::Idle;
+    n.primaryId = -1;
+    n.secondaryId = -1;
+    n.pendingRightClick = false;
+    n.pendingMultiTapKind = 0;
+    n.multiCount = 0;
+    n.multiMaxMove = 0.0;
+    n.twoMaxMove = 0.0;
+    n.twoMaxDev = 0.0;
+    n.twoLastMoveNs = 0;
+    touchRefreshDownFlagLocked();
+}
+
+static void nativeSendTapLocked(POINT pt) {
+    POINTER_TYPE_INFO down = makeSyntheticTouchEx(
+        pt, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_DOWN, 1, true, 32000);
+    POINTER_TYPE_INFO up = makeSyntheticTouchEx(
+        pt, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_UP, 1, true, 0);
+    if (!g_touchEngine.synthDev) return;
+    if (!InjectSyntheticPointerInput(g_touchEngine.synthDev, &down, 1)) return;
+    InjectSyntheticPointerInput(g_touchEngine.synthDev, &up, 1);
+    llog("touch gesture: tap (native touch)");
+}
+
+static void nativeTouchTickLocked(uint64_t now) {
+    auto& n = g_nativeTouch;
+    if (n.mode == NativeTouchMode::SinglePending && n.primaryId >= 0 && n.primaryId < 32) {
+        auto& c = n.contacts[n.primaryId];
+        if (c.active && now >= n.singleDownNs + kTouchLongPressNs) {
+            POINT pt = c.start;
+            n.mode = NativeTouchMode::WaitUp;
+            touchSendMouseClick(pt, true);
+            llog("touch gesture: long-press -> right click");
+            touchRefreshDownFlagLocked();
+        }
+    }
+}
+
+static bool nativeTouchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
+    auto& n = g_nativeTouch;
+    if (n.disabled) return false;
+    if (!ensureSyntheticTouchDeviceLocked()) {
+        n.disabled = true;
+        return false;
+    }
+    if (f.event == 3) {
+        nativeReleaseAllLocked();
+        return true;
+    }
+    bool present[32] = {};
+    POINT mapped[32] = {};
+    bool mappedOk[32] = {};
+    for (int i = 0; i < f.count && i < 10; i++) {
+        int id = f.pts[i].id;
+        if (id < 0 || id >= 32) continue;
+        present[id] = true;
+        POINT pt{};
+        bool ok = touchMapPoint(f.pts[i].x, f.pts[i].y, pt);
+        if (ok && g_dl.active && g_dl.kind == 2) {
+            ok = pt.x >= g_dl.rect.left && pt.x < g_dl.rect.right &&
+                 pt.y >= g_dl.rect.top && pt.y < g_dl.rect.bottom;
+        }
+        if (ok) {
+            mapped[id] = pt;
+            mappedOk[id] = true;
+        }
+    }
+    for (int id = 0; id < 32; id++) {
+        if (n.contacts[id].active && mappedOk[id]) n.contacts[id].cur = mapped[id];
+    }
+
+    if (f.event == 1) {
+        int id = f.changedId;
+        if (id < 0 || id >= 32 || n.contacts[id].active || !mappedOk[id]) {
+            touchRefreshDownFlagLocked();
+            return true;
+        }
+        g_tbInputEpoch.fetch_add(1, std::memory_order_acq_rel);
+        NativeTouchContact& c = n.contacts[id];
+        c = NativeTouchContact{};
+        c.active = true;
+        c.start = c.cur = mapped[id];
+        c.downNs = now;
+        switch (n.mode) {
+            case NativeTouchMode::Idle:
+                n.primaryId = id;
+                n.secondaryId = -1;
+                n.singleStart = n.singleCur = c.start;
+                n.singleDownNs = now;
+                n.dpiScale = touchDpiScaleAt(c.start);
+                n.pendingRightClick = false;
+                n.pendingMultiTapKind = 0;
+                n.mode = NativeTouchMode::SinglePending;
+                break;
+            case NativeTouchMode::SinglePending: {
+                if (n.primaryId < 0 || n.primaryId >= 32 || !n.contacts[n.primaryId].active) {
+                    n.primaryId = id;
+                    n.singleStart = n.singleCur = c.start;
+                    n.singleDownNs = now;
+                    break;
+                }
+                n.secondaryId = id;
+                POINT a = n.contacts[n.primaryId].cur;
+                POINT b = c.cur;
+                n.twoStartCtr = POINT{(a.x + b.x) / 2, (a.y + b.y) / 2};
+                n.twoLastCtr = n.twoStartCtr;
+                n.twoStartDist = n.twoLastDist = std::max(1.0, std::hypot((double)b.x - a.x, (double)b.y - a.y));
+                n.twoMaxMove = 0.0;
+                n.twoMaxDev = 0.0;
+                n.twoDownNs = now;
+                n.twoLastMoveNs = now;
+                n.twoVelX = n.twoVelY = 0.0;
+                n.mode = NativeTouchMode::TwoPending;
+                break;
+            }
+            case NativeTouchMode::TwoPending: {
+                n.mode = NativeTouchMode::MultiPending3;
+                n.multiCount = 3;
+                n.multiMaxMove = 0.0;
+                n.multiDownNs = now;
+                int cnt = 0;
+                POINT ctr = nativeCentroidActiveLocked(n, cnt);
+                n.multiStart = n.multiLast = ctr;
+                break;
+            }
+            case NativeTouchMode::MultiPending3: {
+                n.mode = NativeTouchMode::MultiPending4;
+                n.multiCount = 4;
+                n.multiMaxMove = 0.0;
+                n.multiDownNs = now;
+                int cnt = 0;
+                POINT ctr = nativeCentroidActiveLocked(n, cnt);
+                n.multiStart = n.multiLast = ctr;
+                break;
+            }
+            case NativeTouchMode::SingleNative: {
+                n.secondaryId = id;
+                POINT a = n.contacts[n.primaryId].cur;
+                POINT b = c.cur;
+                n.twoStartCtr = POINT{(a.x + b.x) / 2, (a.y + b.y) / 2};
+                n.twoLastCtr = n.twoStartCtr;
+                n.twoStartDist = n.twoLastDist = std::max(1.0, std::hypot((double)b.x - a.x, (double)b.y - a.y));
+                n.twoMaxMove = 0.0;
+                n.twoMaxDev = 0.0;
+                n.twoDownNs = now;
+                n.twoLastMoveNs = now;
+                n.twoVelX = n.twoVelY = 0.0;
+                n.mode = NativeTouchMode::TwoNative;
+                break;
+            }
+            case NativeTouchMode::TwoNative:
+            case NativeTouchMode::MultiPending4:
+            case NativeTouchMode::MultiFired:
+            case NativeTouchMode::WaitUp:
+            default:
+                c.ignored = true;
+                break;
+        }
+        touchRefreshDownFlagLocked();
+        return true;
+    }
+
+    if (f.event == 0) {
+        if (n.mode == NativeTouchMode::MultiPending3 || n.mode == NativeTouchMode::MultiPending4) {
+            nativeUpdateMultiMotionLocked(now);
+        } else {
+            nativeUpdateMotionLocked(now);
+        }
+        touchRefreshDownFlagLocked();
+        return true;
+    }
+
+    // Event 2: up (apply final-sample movement before lifting).
+    if (f.event == 2) {
+        int id = f.changedId;
+        if (id < 0 || id >= 32 || !n.contacts[id].active) {
+            touchRefreshDownFlagLocked();
+            return true;
+        }
+        if (n.mode == NativeTouchMode::MultiPending3 || n.mode == NativeTouchMode::MultiPending4) {
+            nativeUpdateMultiMotionLocked(now);
+        } else {
+            nativeUpdateMotionLocked(now);
+        }
+        switch (n.mode) {
+            case NativeTouchMode::SinglePending: {
+                if (id == n.primaryId) {
+                    POINT pt = n.contacts[id].cur;
+                    POINT startPt = n.contacts[id].start;
+                    // Arm before the native tap so the taskbar activation handoff still sees the old
+                    // foreground window; the shell may switch focus before InjectSyntheticPointerInput returns.
+                    if (pointOnTabletTaskbar(startPt)) armTabletTaskbarFromTouch(startPt);
+                    nativeSendTapLocked(pt);
+                    n.contacts[id] = NativeTouchContact{};
+                    if (nativeAnyActiveLocked()) touchRefreshDownFlagLocked();
+                    else nativeClearPendingAndResetIdleLocked(n);
+                } else {
+                    n.contacts[id] = NativeTouchContact{};
+                    touchRefreshDownFlagLocked();
+                }
+                break;
+            }
+            case NativeTouchMode::SingleNative: {
+                if (id == n.primaryId) {
+                    POINTER_TYPE_INFO ups[2];
+                    int cnt = 0;
+                    nativeQueueUpLocked(n, ups, cnt, id, false);
+                    if (cnt > 0) nativeInjectInfosLocked(n, ups, cnt);
+                    n.contacts[id] = NativeTouchContact{};
+                    for (int i = 0; i < 32; i++) if (n.contacts[i].active) n.contacts[i].ignored = true;
+                    n.primaryId = -1;
+                    n.secondaryId = -1;
+                    if (nativeAnyActiveLocked()) {
+                        n.mode = NativeTouchMode::WaitUp;
+                        touchRefreshDownFlagLocked();
+                    } else {
+                        nativeClearPendingAndResetIdleLocked(n);
+                    }
+                } else {
+                    n.contacts[id] = NativeTouchContact{};
+                    if (!nativeAnyActiveLocked()) {
+                        n.primaryId = -1;
+                        n.secondaryId = -1;
+                        n.mode = NativeTouchMode::Idle;
+                    }
+                    touchRefreshDownFlagLocked();
+                }
+                break;
+            }
+            case NativeTouchMode::TwoPending: {
+                double tapSlop = kTouchTapSlopDip * n.dpiScale;
+                bool cand = (now >= n.twoDownNs && now - n.twoDownNs <= kTouchTapMaxNs &&
+                             n.twoMaxMove <= tapSlop * 1.6 && n.twoMaxDev <= kTouchPinchRatio);
+                if (cand) {
+                    n.pendingRightClick = true;
+                    n.pendingRightClickPt = n.twoLastCtr;
+                }
+                n.contacts[id] = NativeTouchContact{};
+                for (int i = 0; i < 32; i++) if (n.contacts[i].active) n.contacts[i].ignored = true;
+                n.primaryId = -1;
+                n.secondaryId = -1;
+                if (nativeAnyActiveLocked()) {
+                    n.mode = NativeTouchMode::WaitUp;
+                    touchRefreshDownFlagLocked();
+                } else {
+                    n.mode = NativeTouchMode::WaitUp;
+                    nativeClearPendingAndResetIdleLocked(n);
+                }
+                break;
+            }
+            case NativeTouchMode::TwoNative: {
+                int aId = n.primaryId, bId = n.secondaryId;
+                if (id == bId) {
+                    POINTER_TYPE_INFO ups[2];
+                    int cnt = 0;
+                    nativeQueueUpLocked(n, ups, cnt, id, false);
+                    if (cnt > 0) nativeInjectInfosLocked(n, ups, cnt);
+                    n.contacts[id] = NativeTouchContact{};
+                    n.secondaryId = -1;
+                    if (aId >= 0 && aId < 32 && n.contacts[aId].active && n.contacts[aId].injected) {
+                        n.mode = NativeTouchMode::SingleNative;
+                    } else {
+                        for (int i = 0; i < 32; i++) if (n.contacts[i].active) n.contacts[i].ignored = true;
+                        n.primaryId = -1;
+                        if (nativeAnyActiveLocked()) n.mode = NativeTouchMode::WaitUp;
+                        else nativeClearPendingAndResetIdleLocked(n);
+                    }
+                    touchRefreshDownFlagLocked();
+                } else if (id == aId) {
+                    POINTER_TYPE_INFO ups[2];
+                    int cnt = 0;
+                    nativeQueueUpLocked(n, ups, cnt, aId, false);
+                    if (bId >= 0 && bId < 32) nativeQueueUpLocked(n, ups, cnt, bId, false);
+                    if (cnt > 0) nativeInjectInfosLocked(n, ups, cnt);
+                    n.contacts[id] = NativeTouchContact{};
+                    for (int i = 0; i < 32; i++) if (n.contacts[i].active) n.contacts[i].ignored = true;
+                    n.primaryId = -1;
+                    n.secondaryId = -1;
+                    if (nativeAnyActiveLocked()) {
+                        n.mode = NativeTouchMode::WaitUp;
+                        touchRefreshDownFlagLocked();
+                    } else {
+                        nativeClearPendingAndResetIdleLocked(n);
+                    }
+                } else {
+                    n.contacts[id] = NativeTouchContact{};
+                    if (!nativeAnyActiveLocked()) {
+                        n.primaryId = -1;
+                        n.secondaryId = -1;
+                        n.mode = NativeTouchMode::Idle;
+                    }
+                    touchRefreshDownFlagLocked();
+                }
+                break;
+            }
+            case NativeTouchMode::MultiPending3:
+            case NativeTouchMode::MultiPending4: {
+                double tapSlop = kTouchTapSlopDip * n.dpiScale;
+                bool cand = (now >= n.multiDownNs && now - n.multiDownNs <= kTouchTapMaxNs &&
+                             n.multiMaxMove <= tapSlop * 1.6);
+                n.pendingMultiTapKind = cand ? n.multiCount : 0;
+                n.contacts[id] = NativeTouchContact{};
+                for (int i = 0; i < 32; i++) if (n.contacts[i].active) n.contacts[i].ignored = true;
+                n.primaryId = -1;
+                n.secondaryId = -1;
+                if (nativeAnyActiveLocked()) {
+                    n.mode = NativeTouchMode::WaitUp;
+                    touchRefreshDownFlagLocked();
+                } else {
+                    n.mode = NativeTouchMode::WaitUp;
+                    nativeClearPendingAndResetIdleLocked(n);
+                }
+                break;
+            }
+            case NativeTouchMode::MultiFired:
+            case NativeTouchMode::WaitUp: {
+                n.contacts[id] = NativeTouchContact{};
+                if (!nativeAnyActiveLocked()) nativeClearPendingAndResetIdleLocked(n);
+                else touchRefreshDownFlagLocked();
+                break;
+            }
+            default:
+                n.contacts[id] = NativeTouchContact{};
+                if (!nativeAnyActiveLocked()) nativeClearPendingAndResetIdleLocked(n);
+                else touchRefreshDownFlagLocked();
+                break;
+        }
+        return true;
+    }
+    return true;
+}
+
 static void releaseInjectedTouchLocked() {
     auto& s = g_touchEngine;
+    nativeReleaseAllLocked();
     touchSendLeftUpLocked(s);
     cancelPendingClicksLocked();
     if (s.synthDown) {
@@ -4368,7 +5080,7 @@ static void touchProcessLockedAwayFrameLocked(const TouchFrame& f, uint64_t now)
     }
 }
 
-static void touchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
+static void touchProcessLegacyFrameLocked(const TouchFrame& f, uint64_t now) {
     auto& s = g_touchEngine;
     bool lockedAway = g_dl.active && g_dl.kind != 2;
     if (lockedAway) {
@@ -4638,6 +5350,18 @@ static void touchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
     }
 }
 
+static void touchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
+    bool lockedAway = g_dl.active && g_dl.kind != 2;
+    if (lockedAway) {
+        touchProcessLockedAwayFrameLocked(f, now);
+        return;
+    }
+    if (!g_nativeTouch.disabled) {
+        if (nativeTouchProcessFrameLocked(f, now)) return;
+    }
+    touchProcessLegacyFrameLocked(f, now);
+}
+
 static void enqueueTouchFrame(TouchFrame&& frame) {
     if (!g_touchWakeEvent) return;
     frame.ns = frame.ns ? frame.ns : nowNs();
@@ -4672,6 +5396,7 @@ static void touchThread() {
             auto& s = g_touchEngine;
             uint64_t t = nowNs();
             bool lockedAway = g_dl.active && g_dl.kind != 2;
+            if (!lockedAway) nativeTouchTickLocked(t);
             if (!lockedAway && s.mode == TouchMode::SinglePending && t >= s.longPressDeadlineNs) {
                 touchSendMouseClick(s.singleCur, true);
                 s.mode = TouchMode::SingleLong;
@@ -4693,6 +5418,12 @@ static void touchThread() {
             }
             if (!lockedAway && s.mode == TouchMode::SinglePending) {
                 uint64_t deadline = s.longPressDeadlineNs;
+                int64_t diffMs = (int64_t)((deadline > t ? deadline - t : 0) / 1000000ULL);
+                DWORD dm = (DWORD)std::clamp<int64_t>(diffMs, 1, 100);
+                if (dm < waitMs) waitMs = dm;
+            }
+            if (!lockedAway && g_nativeTouch.mode == NativeTouchMode::SinglePending && g_nativeTouch.primaryId >= 0) {
+                uint64_t deadline = g_nativeTouch.singleDownNs + kTouchLongPressNs;
                 int64_t diffMs = (int64_t)((deadline > t ? deadline - t : 0) / 1000000ULL);
                 DWORD dm = (DWORD)std::clamp<int64_t>(diffMs, 1, 100);
                 if (dm < waitMs) waitMs = dm;

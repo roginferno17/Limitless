@@ -157,7 +157,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (Session 63 trimmed telemetry to fields consumed by the native UI); host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.4.8 (versionCode 20; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15; Session 60 removed the experimental Island themes/Violet Glass renderer and its IslandConfig theme byte/registry setting on 0.4.4/16; Session 61 removed the busy clock cursor shape so wait/app-starting cursors stay arrow on 0.4.5/17; Session 62 moved the Display-mode cursor into the 120 Hz GL video frame (shared CursorGlyph artwork; native CursorView only in Deck/expanded Island), redrew the existing texture on no-new-frame vsyncs instead of swapping an unrendered buffer, and removed the laptop benchmark console board on 0.4.6/18; Session 63 removed the unused host telemetry pipeline and device TabletTelemetry, added tablet-taskbar activation handoff, queued touch click injection and Island hook cleanup, and trimmed hot-path allocations on 0.4.7/19; Session 64 repaired protocol doc encoding/integrity; Session 65 added event-driven per-frame VStats credit feedback/adaptive credit window, newest-frame capture dequeue, same-vsync decoder latch + per-buffer SurfaceTexture transform refresh, 250 Hz cursor + direct control-thread GL cursor updates with atomic snapshot and single-union native cursor invalidation, Island lightweight transition shell, Deck/Theme/Icons cached geometry/shaders/paths/cached text, process-loopback BT audio capture, and focused-tablet-window z-order promotion above pinned topmost windows on 0.4.8/20) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.4.9 (versionCode 21; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15; Session 60 removed the experimental Island themes/Violet Glass renderer and its IslandConfig theme byte/registry setting on 0.4.4/16; Session 61 removed the busy clock cursor shape so wait/app-starting cursors stay arrow on 0.4.5/17; Session 62 moved the Display-mode cursor into the 120 Hz GL video frame (shared CursorGlyph artwork; native CursorView only in Deck/expanded Island), redrew the existing texture on no-new-frame vsyncs instead of swapping an unrendered buffer, and removed the laptop benchmark console board on 0.4.6/18; Session 63 removed the unused host telemetry pipeline and device TabletTelemetry, added tablet-taskbar activation handoff, queued touch click injection and Island hook cleanup, and trimmed hot-path allocations on 0.4.7/19; Session 64 repaired protocol doc encoding/integrity; Session 65 added event-driven per-frame VStats credit feedback/adaptive credit window, newest-frame capture dequeue, same-vsync decoder latch + per-buffer SurfaceTexture transform refresh, 250 Hz cursor + direct control-thread GL cursor updates with atomic snapshot and single-union native cursor invalidation, Island lightweight transition shell, Deck/Theme/Icons cached geometry/shaders/paths/cached text, process-loopback BT audio capture, and focused-tablet-window z-order promotion above pinned topmost windows on 0.4.8/20; Session 67 replaced the primary touch gesture path with native Windows synthetic touch (CreateSyntheticPointerDevice/InjectSyntheticPointerInput: native scroll/pinch/tap, two-finger pan via primary contact, late second finger pinch, long-press/two-finger tap right click, custom 3/4-finger gestures preserved, legacy wheel engine as logged fallback), added Android `TCP_NODELAY`, unbuffered touch dispatch and single-buffer TouchFrame packet builds, on 0.4.9/21) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms) and `GetCursorInfo` only when connected; telemetry caches friendly exe names (icons already cached); host console repaints 1 Hz only while visible;
@@ -228,37 +228,44 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   sized ~42 px tall at 2560x1600. The pointer is visible only while the host cursor is inside the VDD monitor bounds, no touch is active, and Windows reports the system cursor as actually shown (`CURSOR_SHOWING` with non-null `hCursor`). When a foreground app/game hides the system cursor (`ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls, fullscreen video, etc.) the tablet overlay is suppressed so no artificial arrow floats over game crosshairs; transition logging records hidden/visible. The native overlay is cursor-only; the old bottom-left stream HUD pill (FPS/latency/drops) was removed in Session 37. Island hover/click/wheel handling works in **every mode** (Secondary Display, Performance,
   Control Deck), so moving the host cursor to the top-center activation zone opens the Island over native
   dashboards too. Clicks on the rest of the native-mode UI still require touch (full pointer bridge remains future work).
-- Touch/multi-touch gesture engine (Session 55): Android `MainActivity.onTouchEvent` tracks every forwarded pointer
-  (`LinkedHashMap` pointerId -> stream-space x/y through the aspect-fit viewport) and sends one atomic **TouchFrame**
-  (`T_TOUCH_FRAME` type 120; header event/changedPointerId/count + 12-byte entries) per `MotionEvent`, so all fingers
-  in a frame update together; legacy single-pointer `Touch` type 4 is still accepted. The host dedicated `Touch` thread
-  (`g_touchWakeEvent`, lock-protected frame queue, 8 ms inertia ticks / timed long-press) owns a gesture state machine
-  and **fails closed** for points not confirmed on the Tablet/VDD monitor (never injected onto the Laptop/another
-  display). Unlocked or locked to Tablet, gestures synthesize documented Win32 input only (`SetCursorPos` + `SendInput`,
-  no hooks/game injection):
-  - 1-finger tap = left click, double-tap = double click, drag after 4-DIP slop = left-button drag (cursor moves with
-    the finger), press-and-hold 500 ms = right click context menu; extra fingers during a drag/long-press are ignored.
-  - Single-tap clicks are queued on the touch thread (`g_clickQueue`): cursor settles ~12 ms, button down, ~45 ms
-    hold, button up (same for right-click gestures), so taskbar/button clicks register reliably instead of an
-    instantaneous down+up; pending clicks are cancelled on drag start, release, disconnect/mode changes and lock
-    target changes. The Island hook ignores injected input (`LLMHF_INJECTED`) so synthetic clicks are never swallowed.
-  - 2-finger pan = fractional horizontal/vertical wheel scrolling (`MOUSEEVENTF_WHEEL`/`HWHEEL`, 1.2 wheel units per
-    screen px / DPI scale, cursor anchored to gesture centroid) with velocity-smoothed kinetic inertia (260 ms decay,
-    stops at <0.03 units/ms); 2-finger pinch/spread = `Ctrl + wheel` zoom (1200 units per log distance ratio);
-    two-finger tap (<=420 ms, within slop) = right click.
-  - 3-finger swipe up = `Win+Tab` Task View; down = standard Windows Show Desktop (`Win+D`); left/right =
-    `Alt+Tab` / `Alt+Shift+Tab` recent-app switching; 3-finger tap = `Win+S` Search.
-  - 4-finger swipe left/right = `Win+Ctrl+Right/Left` virtual desktops; 4-finger tap = `Win+N` notifications.
-  - 1-finger edge swipes from a DPI-scaled 12-DIP edge zone with 22-DIP inward trigger: right edge = `Win+N`
-    notifications, left edge = `Win+W` widgets, bottom edge up = `Win` Start/taskbar; taps inside the edge zone still
-    click normally.
-  - Gesture recognition uses 5-DIP tap slop, 6-DIP pan slop / 8% pinch ratio commitment, 32-DIP multi-finger swipe threshold and per-gesture timing.
+- Touch/multi-touch gesture engine (Session 67 native Windows touch): Android `MainActivity.onTouchEvent` tracks
+  every forwarded pointer (`LinkedHashMap` pointerId -> stream-space x/y through the aspect-fit viewport), requests
+  `root.requestUnbufferedDispatch(event)` on ACTION_DOWN so samples arrive immediately instead of vsync-batched, and
+  sends one atomic **TouchFrame** (`T_TOUCH_FRAME` type 120; header event/changedPointerId/count + 12-byte entries) per
+  `MotionEvent`; legacy single-pointer `Touch` type 4 is still accepted. `ControlChannel` sets `TCP_NODELAY` on the
+  accepted control socket and builds each TouchFrame wire packet in one buffer for the URGENT_DISPLAY writer thread
+  (the host already sets `TCP_NODELAY` on its control client), so latency-sensitive touch/VStats packets avoid
+  Nagle + delayed-ACK stalls. The host dedicated `Touch` thread (HIGHEST priority, lock-protected frame queue, wake
+  event) maps every contact to confirmed Tablet/VDD monitor pixels and **fails closed** off that display (never
+  injected onto the Laptop/another display).
+  - Shared synthetic touch device: `CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_NONE)` (documented
+    Win32, no hooks/game injection); native contacts are injected with `InjectSyntheticPointerInput` using stable
+    per-contact pointer IDs, real DOWN/UPDATE/UP flags, primary flag on the gesture's primary contact, pressure/contact
+    rect, and released on UP/CANCEL/lock target/mode/stream/Island/teardown changes.
+  - 1 finger: `SinglePending` injects a native DOWN+UPDATE once motion reaches 3-DIP pan slop and forwards native
+    UPDATEs (Windows/Chromium native pan and kinetic scrolling; no mouse left-drag so text is not selected); release
+    without pan commits a native DOWN+UP tap (tablet taskbar taps arm `armTabletTaskbarFromTouch` before the tap so the
+    activation handoff still sees the previous foreground app); 500 ms stationary hold queues a right click at the touch
+    point (`SetCursorPos` + queued `SendInput` settle/hold).
+  - 2 fingers: `TwoPending` waits for a 4% span change (native pinch: injects both contacts DOWN+UPDATE) or 3-DIP
+    centroid pan (injects only the primary contact so two-finger parallel drag scrolls smoothly through native
+    Windows/Chromium scrolling); if spreading starts later while panning, the second native contact is injected on
+    demand and native pinch takes over (4% span change from the initial two-finger distance); two-finger tap (<=420 ms,
+    within slop) queues a right click at the centroid; extra fingers are ignored once native contacts are committed.
+  - 3/4 fingers: centroid swipe recognition with 32-DIP threshold: 3-finger swipe up `Win+Tab` Task View; down standard
+    global `Win+D` Show Desktop; left/right `Alt+Tab` / `Alt+Shift+Tab`; 3-finger tap `Win+S` Search; 4-finger
+    left/right `Win+Ctrl+Right/Left` virtual desktops; 4-finger tap `Win+N` notifications. No native touch is injected
+    for these custom gestures, so they fire cleanly on release/lift.
+  - Legacy fallback: if `CreateSyntheticPointerDevice` fails, it is logged once and `touchProcessLegacyFrameLocked`
+    (Session 55 mouse/wheel engine: 4-DIP left-drag, fractional wheel/HWheel pan + 260 ms inertia, `Ctrl+wheel` pinch,
+    12-DIP edge swipes) handles frames so touch is never silently dead. When native touch is available, the old
+    wheel/Ctrl+wheel/edge-swipe shortcuts are retired because native touch owns pan/pinch/scroll and Android edge-back
+    gestures are not overridden.
   - When Display Lock targets another display (e.g., Laptop): the host never moves, unclips, or clicks the host mouse
-    cursor; it delivers the contact to the Tablet/VDD display as synthetic pointer contacts
-    (`CreateSyntheticPointerDevice(PT_TOUCH)` + `InjectSyntheticPointerInput`, real virtual-screen pixels), preserving
-    lock status. Windows touch-to-mouse promotion for legacy apps is compensated by the 4 ms lock watchdog, which
-    restores the cursor to its last in-lock position and re-applies `ClipCursor`. UP/CANCEL and any lock/display/mode/
-    stream/Island change release the active button/contact and clear queued frames so nothing sticks.
+    cursor; it delivers contacts to the Tablet/VDD display through the same synthetic touch device (single contact,
+    real virtual-screen pixels), preserving lock status. Windows touch-to-mouse promotion for legacy apps is
+    compensated by the 4 ms lock watchdog, which restores the cursor to its last in-lock position and re-applies
+    `ClipCursor`; UP/CANCEL and any lock/display/mode/stream/Island change release active contacts so nothing sticks.
 - Display Lock: keeps the cursor on one full display (Laptop/primary, Tablet/VDD, or whichever monitor is under the
   cursor) via `ClipCursor(monitorRect)`, re-asserted every 4 ms by the cursor-sender watchdog (clamps `SetCursorPos`,
   restores the clip if Windows/another app releases or narrows it, and remembers the last in-lock cursor position so a
@@ -430,7 +437,7 @@ FPS/Performance dashboard.
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 20 / 0.4.8), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 21 / 0.4.9), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -447,12 +454,12 @@ FPS/Performance dashboard.
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 20 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 21 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.4.8 / versionCode 20; handshake appVersion string updated to 0.4.8.
+  app version is 0.4.9 / versionCode 21; handshake appVersion string updated to 0.4.9.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
