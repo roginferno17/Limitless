@@ -96,6 +96,14 @@ static const int kStreamFps = 120;
 static HWND g_hwnd = nullptr;
 static HINSTANCE g_inst = nullptr;
 static std::atomic<uintptr_t> g_lastAppFg{0}; // most recent non-console app window focused (teleport fallback)
+// System tray state
+static bool g_exiting = false;
+static bool g_minimizedToTray = false;
+static bool g_trayAdded = false;
+static NOTIFYICONDATAW g_nid{};
+static UINT g_msgTaskbarCreated = 0;
+static const UINT WM_TRAYICON = WM_APP + 30;
+static const UINT kTrayIconId = 1;
 static std::mutex g_dispMu;
 static std::mutex g_dispChangeMu; // serializes ChangeDisplaySettingsEx calls (UI power sync vs capture re-init)
 static std::mutex g_adbMu;
@@ -8445,6 +8453,181 @@ static int uiHitButton(float x, float y) {
     return -1;
 }
 
+// ============================================================================ system tray / window lifecycle
+static bool addTrayIcon(HWND hwnd) {
+    if (!hwnd) return false;
+    if (g_trayAdded) return true;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = LoadIconW(g_inst, MAKEINTRESOURCEW(1));
+    if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+    wcscpy_s(nid.szTip, L"Limitless - Expand beyond the limits");
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        g_nid = nid;
+        g_trayAdded = true;
+        llog("tray: icon added");
+        return true;
+    }
+    llog("tray: failed to add icon err=" + std::to_string(GetLastError()));
+    return false;
+}
+
+static void removeTrayIcon() {
+    if (g_trayAdded) {
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        g_trayAdded = false;
+        llog("tray: icon removed");
+    }
+}
+
+static void showMainWindow(HWND hwnd) {
+    if (!hwnd) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    else ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    g_minimizedToTray = false;
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void hideToTray(HWND hwnd) {
+    if (!hwnd) return;
+    ShowWindow(hwnd, SW_HIDE);
+    g_minimizedToTray = true;
+    llog("window: closed to system tray");
+}
+
+static bool startupRegistryEnabled() {
+    wchar_t buf[1024] = {};
+    DWORD sz = sizeof(buf), type = 0;
+    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"Limitless",
+                        RRF_RT_REG_SZ, &type, buf, &sz) == ERROR_SUCCESS;
+}
+
+static bool setStartupRegistry(bool enable, std::string& err) {
+    if (!enable) {
+        LONG rc = RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"Limitless");
+        if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND) {
+            err = "failed to remove startup entry (err=" + std::to_string(rc) + ")";
+            return false;
+        }
+        llog("startup: disabled");
+        return true;
+    }
+    wchar_t exe[MAX_PATH * 2] = {};
+    DWORD n = GetModuleFileNameW(nullptr, exe, (DWORD)(sizeof(exe) / sizeof(exe[0]) - 1));
+    if (n == 0) { err = "could not resolve executable path"; return false; }
+    std::wstring cmd = L"\"" + std::wstring(exe, n) + L"\"";
+    LONG rc = RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"Limitless",
+                              REG_SZ, cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+    if (rc != ERROR_SUCCESS) {
+        err = "failed to write startup entry (err=" + std::to_string(rc) + ")";
+        return false;
+    }
+    llog("startup: enabled -> " + wideToUtf8Small(cmd.c_str()));
+    return true;
+}
+
+static void trayPrimaryAction() {
+    if (g_app.launchBusy.load()) return;
+    if (g_app.streaming.load()) {
+        g_autoLaunchDesired.store(false);
+        g_lastLaunchFailed.store(false);
+        disconnectAll();
+        setStatus("Stopped. Press Launch to reconnect.");
+    } else {
+        g_autoLaunchDesired.store(true);
+        g_lastLaunchFailed.store(false);
+        beginLaunchAsync();
+    }
+}
+
+static void traySwitchMode(HWND hwnd, int mode) {
+    if (!g_app.connected.load()) return;
+    uint8_t payload[4] = {(uint8_t)mode, 0, 0, 0};
+    sendCtrl(2, payload, 4);
+    int old = g_app.mode.exchange(mode);
+    if (old != mode) {
+        if (mode == 2) setStatus("Tablet in Control Deck mode (native UI)");
+        g_wantStreaming.store(mode == 0);
+        PostMessageW(hwnd, WM_APP + 12, 0, 0);
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+enum TrayCommand {
+    kTrayOpen = 1,
+    kTrayPrimary = 2,
+    kTrayDisplay = 3,
+    kTrayDeck = 4,
+    kTraySettings = 5,
+    kTrayStartup = 6,
+    kTrayExit = 7
+};
+
+static void handleTrayCommand(HWND hwnd, int cmd) {
+    switch (cmd) {
+        case kTrayOpen:
+            showMainWindow(hwnd);
+            break;
+        case kTrayPrimary:
+            trayPrimaryAction();
+            break;
+        case kTrayDisplay:
+            traySwitchMode(hwnd, 0);
+            break;
+        case kTrayDeck:
+            traySwitchMode(hwnd, 2);
+            break;
+        case kTraySettings:
+            showMainWindow(hwnd);
+            openSettingsScreen(hwnd);
+            break;
+        case kTrayStartup: {
+            bool enable = !startupRegistryEnabled();
+            std::string err;
+            bool ok = setStartupRegistry(enable, err);
+            if (ok) setStatus(enable ? "Start on startup: enabled" : "Start on startup: disabled");
+            else setStatus("Start on startup failed", err);
+            if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case kTrayExit:
+            g_exiting = true;
+            if (hwnd) DestroyWindow(hwnd);
+            break;
+    }
+}
+
+static void showTrayMenu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    bool conn = g_app.connected.load();
+    bool streaming = g_app.streaming.load();
+    int mode = g_app.mode.load();
+    AppendMenuW(menu, MF_STRING, kTrayOpen, L"Open Limitless");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kTrayPrimary, streaming ? L"Stop Stream" : L"Launch");
+    UINT modeBase = MF_STRING | (conn ? 0 : MF_GRAYED);
+    AppendMenuW(menu, modeBase | ((conn && mode == 0) ? MF_CHECKED : 0), kTrayDisplay, L"Display");
+    AppendMenuW(menu, modeBase | ((conn && mode == 2) ? MF_CHECKED : 0), kTrayDeck, L"Deck");
+    AppendMenuW(menu, MF_STRING, kTraySettings, L"Settings...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (startupRegistryEnabled() ? MF_CHECKED : 0), kTrayStartup, L"Start on startup");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kTrayExit, L"Exit");
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    UINT picked = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (picked) handleTrayCommand(hwnd, (int)picked);
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_showSettings && g_captureKb >= 0 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
         UINT vk = (UINT)wp;
@@ -8496,7 +8679,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (g_showSettings && g_captureKb >= 0 && (msg == WM_CHAR || msg == WM_SYSCHAR || msg == WM_DEADCHAR)) return 0;
     if (g_showSettings && msg == WM_SYSCHAR) return 0; // no system-menu beep after capturing an Alt+key shortcut
+    if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
+        // Explorer restarted: re-create the tray icon.
+        g_trayAdded = false;
+        addTrayIcon(hwnd);
+        return 0;
+    }
     switch (msg) {
+        case WM_CLOSE:
+            if (g_exiting) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            hideToTray(hwnd);
+            return 0;
+        case WM_QUERYENDSESSION:
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wp) {
+                g_exiting = true;
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_TRAYICON:
+            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+                showMainWindow(hwnd);
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                showTrayMenu(hwnd);
+            }
+            return 0;
         case WM_KILLFOCUS:
             if (g_captureKb >= 0) {
                 g_captureKb = -1;
@@ -8809,6 +9020,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
+            removeTrayIcon();
             g_app.running.store(false);
             disconnectAll();
             if (g_acNotify) { UnregisterPowerSettingNotification(g_acNotify); g_acNotify = nullptr; }
@@ -8823,11 +9035,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_inst = inst;
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HANDLE singleInst = CreateMutexW(nullptr, TRUE, L"Local\\LimitlessHostSingleInstance");
     if (singleInst && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"LimitlessWindow", nullptr);
-        if (existing) { ShowWindow(existing, SW_SHOW); SetForegroundWindow(existing); }
+        if (existing) showMainWindow(existing);
         CloseHandle(singleInst);
         return 0;
     }
@@ -8882,6 +9095,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     applyDisplayTransition(g_tabletPortrait.load(), "startup");
     applyPowerSync("startup", true);
     registerStartupKeybinds(g_hwnd);
+    addTrayIcon(g_hwnd);
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     SetTimer(g_hwnd, 1, 500, nullptr);

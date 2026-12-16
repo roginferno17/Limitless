@@ -225,6 +225,18 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   Startup (`registerStartupKeybinds`) loads these values, falls back per binding to defaults if invalid/busy, and logs
   each registration. `BACK` returns to the console; telemetry `teleportKey`, display-lock hints/messages and the
   footer hotkey notice read the dynamic labels. No keyboard hook or new privilege is involved.
+- **System tray & window lifecycle (Session 47)**: `Shell_NotifyIconW` adds a tray icon at startup (`tray: icon added`)
+  and re-adds it when Explorer restarts (registered `TaskbarCreated` message). Closing the window (`WM_CLOSE`, X / Alt+F4)
+  hides it to the tray (`window: closed to system tray`) without stopping the stream, control link, or global hotkeys;
+  left-click / double-click the tray icon or launching a second instance restores the window (`showMainWindow`; the
+  single-instance mutex path forwards to the existing hidden window). Right-click opens a Win32 popup menu
+  (`TrackPopupMenu`, `TPM_RETURNCMD`): Open Limitless; Launch / Stop Stream (dynamic, disabled while launching);
+  Display / Deck (radio-checked, disabled when disconnected); Settings... (restores the window and opens the KEYBINDS
+  screen); Start on startup (checkable, toggles the per-user
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Limitless` value pointing at the current exe); Exit
+  (sets `g_exiting`, removes the tray icon in `WM_DESTROY` and runs the normal teardown of stream/control sockets,
+  keybinds and display lock). `WM_ENDSESSION` sets `g_exiting` so Windows shutdown exits cleanly. No new privilege or
+  elevation is involved.
 - **Window Teleport**: moves the currently focused app/game window between Laptop/primary and Tablet/VDD displays via
   `GetWindowPlacement`/`SetWindowPlacement` (preserving maximized vs normal state, relative center/proportion and
   foreground; fallback `ShowWindow`/`SetWindowPos`/`SW_MAXIMIZE` for frames that ignore cross-monitor placement). The

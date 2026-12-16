@@ -510,3 +510,9 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Deck pill RPC**: Notepad Laptop -> Tablet ok via `window_teleport` RPC.
 - **Console-focused fallback**: Notepad tracked -> focus Limitless console -> Ctrl+Alt+T -> teleported Notepad to Tablet ok (`window teleport hotkey: ok ...`).
 - **Feedback**: host status line updated with `Window Teleport: ...` / failure for hotkey + RPC paths.
+
+### Session 47 system tray verification (2026-12-16)
+- **Package**: `dist\Limitless.exe` `15,259,136` bytes (14.55 MB); host build clean; startup log `tray: icon added`; streaming ~110-118 fps / 0 drops.
+- **Close to tray**: `WM_CLOSE` -> window hidden, process alive, streaming continued ~118 fps / 0 drops; log `window: closed to system tray`.
+- **Restore**: tray click callback and second-instance launch both restored the hidden window (single process).
+- **Tray menu**: Open Limitless restored hidden window; Settings... opened KEYBINDS screen; Deck -> Control Deck on tablet, Display -> streaming resumed; Start on startup toggled HKCU Run value on (`"D:\coding\projects\Limitless\dist\Limitless.exe"`) then off (removed); Stop Stream -> Launch reconnected ok; Exit removed tray icon and exited cleanly (process count 0).

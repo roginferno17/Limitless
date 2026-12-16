@@ -23,6 +23,7 @@ Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `
 2. Verifies the guarded tablet `dd5697a0` (serial + `nabu` / `21051182G`), auto-installs or updates the bundled `dev.limitless.app` APK if missing/older (current versionCode 5 / 0.3.3), sets ADB forwards, launches the tablet app with a session token, connects control/telemetry and starts streaming using the saved resolution / Power Sync settings.
 3. Keeps retrying every ~4 s while the tablet is unplugged/unauthorized, and automatically reconnects/relaunches if the tablet app dies or USB drops.
 4. Pressing **STOP STREAM** stops auto-retry until **LAUNCH** is clicked again. `--no-autolaunch` disables automatic launch for debugging.
+5. Closing the Limitless window (**X**) hides it to the **system tray** (streaming and global hotkeys keep running). Left-click the tray icon (or launch Limitless again) to reopen the console; right-click it for **Open Limitless**, **Launch / Stop Stream**, **Display**, **Deck**, **Settings...**, **Start on startup** and **Exit** (`Start on startup` toggles the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Limitless` entry; off by default).
 
 Rebuild the single-file exe after code/APK changes with:
 

@@ -134,3 +134,10 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
     (no keyboard hook; Win32 `WM_KEYDOWN`/`WM_SYSKEYDOWN` and `GetAsyncKeyState` modifier checks), validates and
     rejects duplicates/invalid unmodified keys, re-registers native `RegisterHotKey` bindings with rollback on busy
     conflicts, and persists normalized strings under `HKCU\Software\Limitless`. No new privileges or network access.
+
+17. **System tray / start on startup**: the tray icon and popup menu use the documented `Shell_NotifyIconW` /
+    `TrackPopupMenu` Win32 APIs; all menu actions run in-process (no shell commands, no elevation). "Start on startup"
+    only reads/writes/deletes the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Limitless` string
+    value containing the current exe path; it is off by default and toggling it off removes the value. Closing the window
+    only hides it to the tray; stream/control sockets and global hotkeys stay active until Exit, Windows shutdown, or an
+    explicit Stop Stream.

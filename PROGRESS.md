@@ -1603,3 +1603,20 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - Tablet Deck RPC: Notepad focused on laptop, `adb input tap` on hero Window Teleport pill -> `deck exec: window_teleport` ok=1, Notepad moved Laptop -> Tablet.
 - Fallback (reported failure case): focused Notepad briefly so it was tracked, then focused the Limitless console and pressed Ctrl+Alt+T -> log `window teleport: 'Untitled - Notepad' Laptop -> Tablet ...` and `window teleport hotkey: ok ...` (no longer refuses when console is foreground).
 - Cleaned up test Notepad; host console left running main screen connected/streaming.
+
+## 2026-12-16 - Session 47 (System tray residency + tray menu)
+
+### Request
+- Closing the PC Limitless app should reduce it to the system tray; clicking the Limitless tray icon opens it again; right-clicking it shows options like Launch, Display, Deck, Exit, Start on startup, etc.
+
+### Implementation
+- **Tray icon (`windows/src/app/limitless.cpp`)**: `addTrayIcon` / `removeTrayIcon` via `Shell_NotifyIconW` (app icon + tooltip "Limitless - Expand beyond the limits"), added at startup after keybind registration and removed in `WM_DESTROY`; registered `TaskbarCreated` message re-adds the icon when Explorer restarts.
+- **Close to tray / restore**: `WM_CLOSE` hides the window to tray (`SW_HIDE`, log `window: closed to system tray`) unless `g_exiting`; stream, control link, cursor sender and global hotkeys keep running while hidden. Left-click / double-click tray callback (`WM_TRAYICON`) restores and foregrounds the window (`showMainWindow`); single-instance startup calls `showMainWindow(existing)` so launching `Limitless.exe` again reopens a hidden window. `WM_ENDSESSION` sets `g_exiting` so Windows shutdown exits cleanly.
+- **Tray context menu**: `showTrayMenu` builds a Win32 popup (`TrackPopupMenu` + `TPM_RETURNCMD`) with Open Limitless; Launch / Stop Stream (dynamic, disabled while launch busy); Display / Deck (radio-checked, disabled while disconnected); Settings... (restores window and opens the KEYBINDS screen); Start on startup (checkable, reads/toggles `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Limitless` with the quoted current exe path); Exit (sets `g_exiting`, destroys the window -> full cleanup).
+- **Docs**: updated `ARCHITECTURE.md`, `SECURITY.md`, `README.md`, `PIPELINE.md`, `PROGRESS.md`, `BENCHMARKS.md`.
+
+### Verified
+- **Build/package**: host build clean; `windows/package.ps1 -SkipAndroid` -> `dist\Limitless.exe` **15,259,136 bytes (14.55 MB)**; startup log `tray: icon added` + 5 keybinds + `control connected`, streaming ~110-118 fps / 0 drops.
+- **Close to tray + restore**: `WM_CLOSE` -> window hidden (`IsWindowVisible=false`), process alive, log `window: closed to system tray`, host stats continued ~118 fps / 0 drops while hidden; tray left-click callback (`WM_TRAYICON` / `WM_LBUTTONUP`) restored window; hiding again then launching `dist\Limitless.exe` restored the window with a single process.
+- **Tray menu verified (screenshot + real menu picks)**: menu shows Open Limitless, Stop Stream (dynamic while streaming), ✓ Display, Deck, Settings..., Start on startup, Exit. Picked Open Limitless from hidden -> visible; picked Settings... -> HOST CONSOLE / SETTINGS KEYBINDS screen; picked Deck -> tablet switched to Control Deck (screenshot), then Display -> streaming resumed; toggled Start on startup -> Run value written (`"D:\coding\projects\Limitless\dist\Limitless.exe"`, log `startup: enabled`), toggled again -> value removed (log `startup: disabled`); picked Stop Stream -> stream stopped, then Launch -> `doLaunch` / `control connected` / `first frame sent` and stats resumed ~115 fps / 0 drops; picked Exit -> tray icon removed, sockets/stream exit, process count 0.
+- **Final state**: packaged `dist\Limitless.exe` running main console, tray icon active, Display streaming ~115 fps / 0 drops; Start on startup disabled; keybinds defaults; tablet temporary screenshot file removed.
