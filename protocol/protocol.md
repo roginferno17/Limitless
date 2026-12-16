@@ -129,7 +129,7 @@ Host -> device `type=1` **PcTelemetry** (1 Hz):
 Unavailable numeric fields (`cpu.util`, `battery.percent`, `ping.ms`, GPU subfields, `audio.master`/`muted` when no default endpoint) are sent as JSON `null` (never as 0 or -1) so the tablet displays N/A. `syncMode` is `auto` | `performance` | `saver`. `audio.mixer` lists non-expired Windows audio sessions on the default render endpoint, deduplicated by process ID, active sessions first (up to 12; `vol` 0-100, `muted`, `active` = `AudioSessionStateActive`, `icon` = cached 32x32 PNG base64 for that executable, empty if unavailable). `displayLock.target` is `Laptop` / `Tablet` / `Display` when active. `teleportKey` is the registered Window Teleport global hotkey label (empty if unavailable).
 
 Device -> host `type=2` **TabletTelemetry**:
-`{"ts":123,"battery":{"percent":46,"status":"charging","currentUa":2550000,"voltageMv":4380,"tempC":28.7,"chargeCounterUah":3942867},"stream":{"width":1920,"height":1200,"refreshHz":120,"decoder":"OMX.qcom.video.decoder.hevc","presentedFps":119.8,"e2eMs":11.2,"decodeMs":6.4,"drops":0,"resets":0},"ui":{"mode":"SecondaryDisplay"},"app":{"version":"0.3.0"}}`
+`{"ts":123,"battery":{"percent":46,"status":"charging","currentUa":2550000,"voltageMv":4380,"tempC":28.7,"chargeCounterUah":3942867},"stream":{"width":1920,"height":1200,"refreshHz":120,"decoder":"OMX.qcom.video.decoder.hevc","presentedFps":119.8,"e2eMs":11.2,"decodeMs":6.4,"drops":0,"resets":0},"ui":{"mode":"SecondaryDisplay"},"app":{"version":"0.3.1"}}`
 
 Fields that are unsupported are omitted; the UI shows `N/A`.
 

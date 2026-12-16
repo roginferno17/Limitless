@@ -24,8 +24,6 @@ import dev.limitless.app.net.ControlChannel
 import dev.limitless.app.net.ControlListener
 import dev.limitless.app.net.TelemetryChannel
 import dev.limitless.app.net.VideoServer
-import dev.limitless.app.ui.BenchOverlayView
-import dev.limitless.app.ui.ConfirmOverlay
 import dev.limitless.app.ui.CursorView
 import dev.limitless.app.ui.DashboardView
 import dev.limitless.app.ui.Fonts
@@ -39,9 +37,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private lateinit var surfaceView: VideoGlView
     private lateinit var dashboard: DashboardView
     private lateinit var cursorView: CursorView
-    private lateinit var benchOverlay: BenchOverlayView
     private lateinit var island: IslandView
-    private lateinit var confirmOverlay: ConfirmOverlay
     private var control: ControlChannel? = null
     private var telemetry: TelemetryChannel? = null
     private var video: VideoServer? = null
@@ -74,9 +70,6 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         dashboard.listener = this
         dashboard.visibility = View.GONE
         root.addView(dashboard, FrameLayout.LayoutParams(-1, -1))
-        benchOverlay = BenchOverlayView(this)
-        benchOverlay.visibility = View.GONE
-        root.addView(benchOverlay, FrameLayout.LayoutParams(-1, -1))
         cursorView = CursorView(this)
         root.addView(cursorView, FrameLayout.LayoutParams(-1, -1))
         island = IslandView(this)
@@ -85,8 +78,6 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         root.addView(island, FrameLayout.LayoutParams(-1, -1))
         // Keep the pointer above the Island panel so the user can see/aim at Island controls.
         cursorView.bringToFront()
-        confirmOverlay = ConfirmOverlay(this)
-        root.addView(confirmOverlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         hideSystemBars()
         updateOrientationState(false)
@@ -162,8 +153,6 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         // Pointer overlay is shown in every mode.
         cursorView.visibility = View.VISIBLE
         cursorView.invalidate()
-        benchOverlay.visibility = if (secondary && AppState.benchVisible) View.VISIBLE else View.GONE
-        if (benchOverlay.visibility == View.VISIBLE) benchOverlay.invalidate()
         if (secondary) applyRefresh(AppState.hostRefreshHz)
         updateGlRunning()
     }
@@ -201,11 +190,6 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         } catch (t: Throwable) {
             Log.w(TAG, "applyRefresh: $t")
         }
-    }
-
-    private fun toggleBench() {
-        AppState.benchVisible = !AppState.benchVisible
-        applyMode(AppState.mode)
     }
 
     private fun setMode(mode: Int, notifyHost: Boolean) {
@@ -433,8 +417,6 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onIslandAction(label: String, op: String, argsJson: String) {
         if (op == "camera_override") requestCameraToggle()
-        else if (op == "bench_toggle") toggleBench()
-        else if (op == "disconnect") sendDeck(label, "stream_stop", "{}")
         else sendDeck(label, op, argsJson)
     }
 
@@ -485,17 +467,9 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         setMode(mode, true)
     }
 
-    override fun onDeck(label: String, op: String, argsJson: String, destructive: Boolean) {
-        if (op == "camera_override") {
-            requestCameraToggle()
-        } else if (destructive) {
-            confirmOverlay.ask(
-                "$label the PC?",
-                "Sent to the host over the ADB control channel."
-            ) { ok -> if (ok) sendDeck(label, op, "{\"confirm\":true}") }
-        } else {
-            sendDeck(label, op, argsJson)
-        }
+    override fun onDeck(label: String, op: String, argsJson: String) {
+        if (op == "camera_override") requestCameraToggle()
+        else sendDeck(label, op, argsJson)
     }
 
     override fun onDeckBrightness(pct: Int) {
@@ -537,7 +511,6 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             AppState.orientationWidth = w
             AppState.orientationHeight = h
             AppState.orientationRotation = rot
-            AppState.orientationPortrait = portrait
             Log.i(TAG, "orientation ${w}x${h} rotation=$rot portrait=$portrait notify=$notifyHost")
             if (notifyHost) control?.sendOrientation(w, h, rot)
         } catch (t: Throwable) {
@@ -605,6 +578,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         if (hasFocus) hideSystemBars()
     }
 
+    @Suppress("DEPRECATION")
     private fun hideSystemBars() {
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY

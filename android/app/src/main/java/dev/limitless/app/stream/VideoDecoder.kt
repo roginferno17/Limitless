@@ -141,7 +141,6 @@ class VideoDecoder(
                 return
             }
             stats.bytesInWindow += frame.size.toLong()
-            stats.lastCaptureUs = frame.captureUs
             var waitedMs = 0L
             while (pending.size >= QUEUE_CAP && !stopped && codec != null && waitedMs < 400) {
                 val t0 = AppState.nowUs()
@@ -211,8 +210,6 @@ class VideoDecoder(
         inputIdx = -1
         configDirty = configData != null
         stats.codecName = c.name
-        stats.codecMime = mime
-        stats.lowLatency = ll
         stats.width = frame.width
         stats.height = frame.height
         stats.awaitKey = true

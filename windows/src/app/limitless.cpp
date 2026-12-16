@@ -123,7 +123,6 @@ struct AppState {
     std::atomic<uint32_t> captureFpsX100{0}, encodeFpsX100{0}, sendFpsX100{0};
     std::atomic<uint32_t> mbpsX100{0};
     std::atomic<uint32_t> inFlight{0};
-    std::atomic<uint32_t> hostDrops{0};
     // device (from VStats)
     std::atomic<uint32_t> devDecoded{0}, devPresented{0}, devDropped{0}, devQueue{0};
     std::atomic<uint32_t> devDecodeAvgUs{0}, devE2eAvgUs{0}, devFpsX100{0};
@@ -136,9 +135,8 @@ struct AppState {
     std::atomic<bool> islandExpanded{false};
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
-    int tokenSeq = 0;
 } g_app;
-static const int kTabletAppVersionCode = 2; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 3; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -177,7 +175,6 @@ static std::atomic<bool> g_camStop{false};
 static std::atomic<bool> g_camReaderExit{false};
 static std::atomic<bool> g_camFirstFrame{false};
 static std::atomic<uint32_t> g_camFrames{0};
-static std::atomic<int> g_camCfgW{0}, g_camCfgH{0}, g_camCfgFps{30};
 static std::mutex g_camApiMu;
 static std::thread g_camThread;
 static SOCKET g_camSock = INVALID_SOCKET;
@@ -270,7 +267,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.3.0", 5);
+            memcpy(hs + 12, "0.3.1", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -1224,7 +1221,6 @@ struct LastClickState {
     std::atomic<LONG> x{0};
     std::atomic<LONG> y{0};
     std::atomic<uint64_t> ns{0}; // nowNs timestamp; 0 = never clicked
-    std::atomic<int> shell{0};   // legacy/unused by the new classifier (kept for compatibility)
     std::atomic<int> doubleClick{0}; // true when this click repeated the previous click point within 600 ms
 };
 static LastClickState g_lastClick;
@@ -1287,13 +1283,6 @@ static bool isShellRootWindow(HWND root) {
     return false;
 }
 
-static bool isShellClickPoint(POINT pt) {
-    HWND h = WindowFromPoint(pt);
-    if (!h) return false;
-    HWND root = GetAncestor(h, GA_ROOT);
-    return isShellRootWindow(root ? root : h);
-}
-
 // Transient shell surfaces (Start/Search/Task View/Action Center/flyouts/Alt-Tab) that sit over the
 // desktop and can hand focus back to the previously active app when dismissed. Unlike the desktop
 // (Progman/WorkerW) and taskbars, a foreground change out of one of these overlays is not a taskbar
@@ -1330,7 +1319,6 @@ static void recordLaunchClick(POINT pt) {
     // Store payload before the timestamp so a reader seeing a fresh timestamp sees the same event.
     g_lastClick.x.store(pt.x);
     g_lastClick.y.store(pt.y);
-    g_lastClick.shell.store(isShellClickPoint(pt) ? 1 : 0);
     g_lastClick.doubleClick.store(repeated ? 1 : 0);
     g_lastClick.ns.store(now);
 }
@@ -2831,7 +2819,6 @@ static const EmbeddedFileDef kEmbeddedFiles[] = {
     {201, L"fonts\\Geist-Regular.ttf"},
     {202, L"fonts\\Geist-Medium.ttf"},
     {203, L"fonts\\Geist-SemiBold.ttf"},
-    {204, L"fonts\\Geist-Bold.ttf"},
     {205, L"fonts\\GeistMono-Regular.ttf"},
     {206, L"fonts\\GeistMono-Medium.ttf"},
     {207, L"adb.exe"},
@@ -4194,7 +4181,7 @@ static void camReaderThread(SOCKET s) {
     while (!g_camStop.load()) {
         uint8_t hdr[24];
         if (!recvAll(s, hdr, 24)) break;
-        uint32_t len = getU32(hdr), w = getU32(hdr + 4), h = getU32(hdr + 8);
+        uint32_t len = getU32(hdr);
         uint64_t ts = getU64(hdr + 16);
         if (len == 0 || len > 8 * 1024 * 1024) break;
         jpeg.resize(len);
@@ -4209,14 +4196,14 @@ static void camReaderThread(SOCKET s) {
         if (g_camView) {
             auto* sh = (limitless_cam::SharedHeader*)g_camView;
             std::atomic_ref<uint64_t> seq(sh->seq);
-            uint64_t s = seq.load(std::memory_order_relaxed);
-            if ((s & 1ULL) == 0) {
-                seq.store(s + 1, std::memory_order_relaxed); // odd: writer active
+            uint64_t seqVal = seq.load(std::memory_order_relaxed);
+            if ((seqVal & 1ULL) == 0) {
+                seq.store(seqVal + 1, std::memory_order_relaxed); // odd: writer active
                 std::atomic_thread_fence(std::memory_order_release);
                 sh->timestampUs = ts ? ts : nowUs();
                 sh->active = 1;
                 memcpy(g_camView + limitless_cam::kHeaderBytes, nv12.data(), limitless_cam::kFrameBytes);
-                seq.store(s + 2, std::memory_order_release); // even: stable
+                seq.store(seqVal + 2, std::memory_order_release); // even: stable
             }
         }
         uint32_t cnt = g_camFrames.fetch_add(1) + 1;
@@ -4362,7 +4349,6 @@ static bool startCameraOverrideInner(std::string& msg) {
     g_camReaderExit.store(false);
     g_camFirstFrame.store(false);
     g_camFrames.store(0);
-    g_camCfgW.store((int)cw); g_camCfgH.store((int)ch); g_camCfgFps.store((int)fps);
     g_camSock = s;
     g_camThread = std::thread(camReaderThread, s);
     for (int i = 0; i < 800 && !g_camFirstFrame.load() && !g_camReaderExit.load(); i++) Sleep(10);
@@ -7251,7 +7237,7 @@ static void reconcileStream() {
 static ComPtr<ID2D1Factory> g_d2dFactory;
 static ComPtr<IDWriteFactory> g_dwFactory;
 static ComPtr<ID2D1HwndRenderTarget> g_rt;
-static ComPtr<IDWriteTextFormat> g_fmtBrand, g_fmtTitle, g_fmtNum, g_fmtNumHalf, g_fmtVal, g_fmtBtn;
+static ComPtr<IDWriteTextFormat> g_fmtBrand, g_fmtTitle, g_fmtNumHalf, g_fmtVal, g_fmtBtn;
 static ComPtr<IDWriteTextFormat> g_fmtMono, g_fmtMonoMed, g_fmtMonoRight, g_fmtTab, g_fmtOpt, g_fmtHint, g_fmtHintR;
 static bool g_geistLoaded = false;
 
@@ -7278,7 +7264,7 @@ static std::wstring widenStr(const std::string& s) {
 }
 
 static void loadUiFonts() {
-    const wchar_t* files[] = {L"Geist-Regular.ttf", L"Geist-Medium.ttf", L"Geist-SemiBold.ttf", L"Geist-Bold.ttf", L"GeistMono-Regular.ttf", L"GeistMono-Medium.ttf"};
+    const wchar_t* files[] = {L"Geist-Regular.ttf", L"Geist-Medium.ttf", L"Geist-SemiBold.ttf", L"GeistMono-Regular.ttf", L"GeistMono-Medium.ttf"};
     std::wstring roots[2] = {getRuntimeDir() + L"\\fonts", getExeDir() + L"\\fonts"};
     for (auto& root : roots) {
         bool any = false;
@@ -7305,7 +7291,6 @@ static void createTextFormats() {
     };
     mk(sans, 25.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtBrand);
     mk(sans, 28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtTitle);
-    mk(sans, 58.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtNum);
     mk(sans, 50.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtNumHalf);
     mk(sans, 20.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtVal);
     mk(sans, 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, g_fmtBtn);
@@ -8160,6 +8145,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             g_app.running.store(false);
             disconnectAll();
+            if (g_acNotify) { UnregisterPowerSettingNotification(g_acNotify); g_acNotify = nullptr; }
             UnregisterHotKey(hwnd, kDisplayLockHotkeyId);
             UnregisterHotKey(hwnd, kDisplayLockLaptopHotkeyId);
             UnregisterHotKey(hwnd, kDisplayLockTabletHotkeyId);

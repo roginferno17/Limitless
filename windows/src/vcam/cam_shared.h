@@ -26,7 +26,7 @@ struct alignas(64) SharedHeader {
     uint32_t format;
     uint32_t active;
     uint64_t timestampUs;
-    uint32_t reserved[20];
+    uint32_t reserved[22];
 };
 static_assert(sizeof(SharedHeader) == 128, "shared header must stay 128 bytes");
 constexpr size_t kHeaderBytes = sizeof(SharedHeader);

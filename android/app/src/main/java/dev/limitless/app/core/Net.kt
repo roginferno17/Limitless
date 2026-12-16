@@ -69,18 +69,4 @@ object Net {
         bb.put(payload)
         return out
     }
-
-    fun handshakeBytes(channel: Int, token: Int, versionName: String): ByteArray {
-        val bb = ByteBuffer.allocate(Proto.HANDSHAKE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-        bb.putInt(Proto.MAGIC_HOST)
-        bb.putShort(Proto.VERSION.toShort())
-        bb.put(channel.toByte())
-        bb.put(0)
-        bb.putInt(token)
-        val v = versionName.toByteArray(Charsets.US_ASCII)
-        val arr = ByteArray(16)
-        System.arraycopy(v, 0, arr, 0, minOf(v.size, 16))
-        bb.put(arr)
-        return bb.array()
-    }
 }

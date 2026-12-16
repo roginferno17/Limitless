@@ -19,12 +19,9 @@ class StreamStats {
     @Volatile var width: Int = 0
     @Volatile var height: Int = 0
     @Volatile var codecName: String = "-"
-    @Volatile var codecMime: String = "-"
-    @Volatile var lowLatency: Boolean = false
     @Volatile var awaitKey: Boolean = true
     @Volatile var lastError: String? = null
     @Volatile var bytesInWindow: Long = 0
-    @Volatile var lastCaptureUs: Long = 0
     /** Device-time (us) of the most recent output buffer handed to SurfaceFlinger. */
     @Volatile var lastPresentedUs: Long = 0
     @Volatile var resets: Long = 0
@@ -54,7 +51,6 @@ object AppState {
     @Volatile var orientationWidth: Int = 0
     @Volatile var orientationHeight: Int = 0
     @Volatile var orientationRotation: Int = 0
-    @Volatile var orientationPortrait: Boolean = false
     /** True while the host is streaming PC audio to the tablet speakers. */
     @Volatile var audioToTablet: Boolean = false
     /** True while the PC is using the tablet camera override (virtual camera / webcam overridden). */
@@ -70,16 +66,11 @@ object AppState {
     @Volatile var teleportKey: String = "Ctrl+Alt+T"
     /** Tablet panel brightness override (percent 1..100), applied to this fullscreen window. */
     @Volatile var tabletBrightness: Int = 50
-    @Volatile var lastPcTelemetry: String = ""
-    @Volatile var hudVisible: Boolean = true
-    /** Live dual-screen benchmark board overlay (Secondary Display mode). */
-    @Volatile var benchVisible: Boolean = false
     @Volatile var controlConnected: Boolean = false
     @Volatile var tabletBatteryPct: Int = -1
     @Volatile var tabletCharging: Boolean = false
     @Volatile var tabletTempC: Float = 0f
     @Volatile var tabletCurrentUa: Int = 0
-    @Volatile var tabletChargeCounterUah: Int = 0
 
     fun nowUs(): Long = System.nanoTime() / 1000L
 

@@ -134,18 +134,18 @@ public:
     STDMETHOD(RequestSample)(IUnknown* pToken) override;
 
     // IMFMediaStream2
-    STDMETHOD(SetStreamState)(MF_STREAM_STATE value) override {
+    STDMETHOD(SetStreamState)(MF_STREAM_STATE streamState) override {
         std::lock_guard<std::mutex> lk(_mu);
-        if (_state == value) return S_OK;
-        if (value == MF_STREAM_STATE_RUNNING) return Start(nullptr);
-        if (value == MF_STREAM_STATE_STOPPED) return Stop();
-        if (value == MF_STREAM_STATE_PAUSED && _state == MF_STREAM_STATE_RUNNING) { _state = value; return S_OK; }
+        if (_state == streamState) return S_OK;
+        if (streamState == MF_STREAM_STATE_RUNNING) return Start(nullptr);
+        if (streamState == MF_STREAM_STATE_STOPPED) return Stop();
+        if (streamState == MF_STREAM_STATE_PAUSED && _state == MF_STREAM_STATE_RUNNING) { _state = streamState; return S_OK; }
         return MF_E_INVALID_STATE_TRANSITION;
     }
-    STDMETHOD(GetStreamState)(MF_STREAM_STATE* value) override {
-        if (!value) return E_POINTER;
+    STDMETHOD(GetStreamState)(MF_STREAM_STATE* pState) override {
+        if (!pState) return E_POINTER;
         std::lock_guard<std::mutex> lk(_mu);
-        *value = _state;
+        *pState = _state;
         return S_OK;
     }
 

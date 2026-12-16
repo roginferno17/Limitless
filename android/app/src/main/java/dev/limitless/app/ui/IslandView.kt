@@ -10,7 +10,6 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
-import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -140,8 +139,6 @@ class IslandView(context: Context) : View(context) {
         val left = (w - pw) / 2f
         return RectF(left, TOP * uu, left + pw, TOP * uu + ph)
     }
-
-    fun panelFinal(): RectF = finalRect()
 
     private fun currentRect(): RectF {
         val uu = u()
@@ -584,7 +581,7 @@ class IslandView(context: Context) : View(context) {
                     AppState.masterVolume = v
                     invalidate()
                 }
-                if (force || v != dragVal || now - lastRpcMs >= 45) sendVolume(v, force)
+                sendVolume(v, force)
             }
             H_BRIGHT -> {
                 val v = sliderValue(g.brightTrack, x).coerceIn(5, 100)
@@ -712,11 +709,6 @@ class IslandView(context: Context) : View(context) {
     }
 
     // ------------------------------------------------------------------ rendering
-    private fun withAlpha(color: Int, a: Float): Int {
-        val aa = (Color.alpha(color) * a.coerceIn(0f, 1f)).toInt()
-        return (color and 0x00FFFFFF) or (aa shl 24)
-    }
-
     override fun onDraw(c: Canvas) {
         super.onDraw(c)
         if (width == 0) return

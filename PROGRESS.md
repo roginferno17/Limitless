@@ -1454,3 +1454,35 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 - `windows/package.ps1` requires platform-tools (`adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `NOTICE.txt`) via `-AdbDir` or default `C:\Users\Vishu\platform-tools`; the resulting exe is standalone.
 - Close running Limitless before rebuilding package (dist exe copy would be locked).
 - Desktop shortcut points to `D:\coding\projects\Limitless\dist\Limitless.exe`; move exe + recreate shortcut if relocating.
+
+## 2026-12-16 - Session 42 (Bug fixes + dead-code removal / optimization cleanup)
+
+### Request
+- Fix bugs and remove dead blocks of code / unused things across the codebase to improve optimization.
+
+### Dead code removed
+- **Android UI**: deleted `OverlayView.kt`, `BenchOverlayView.kt`, `ConfirmOverlay.kt` (dead since HUD/bench/confirm removal), removed their imports/fields/wiring from `MainActivity` and `toggleBench`/`bench_toggle`/`disconnect` special-casing; removed `DashboardView.Hit.destructive` + `Listener.onDeck` destructive parameter and unused `statCell` helper; removed unused `IslandView.panelFinal()`, `withAlpha()`, `SystemElapsed` wrapper.
+- **Icons**: `Icons.kt` trimmed from 32 to the 17 icons actually used (kept SHOT, CURSOR_LOCK, PAUSE, NEXT, PREV, MUTE, COMBINED_SHOT, CAMERA, SPEAKER, BRIGHTNESS, MIXER, TELEPORT, IMMERSIVE, VOLUME, MONITOR, CHEVRON, SPARK; removed TASK, FOLDER, YOUTUBE, SPOTIFY, DISCORD, MOVE_WINDOW, GAUGE, LEAF, MOON, POWER, VOL_DOWN, VOL_UP, CLOSE, TABLET_AUDIO, LOCK branches and constants; renumbered cleanly 1-17).
+- **Theme/fonts**: removed unused `Geist-Bold.ttf` from Android assets and Windows host assets/payload; removed `Fonts.bold`, unused `Palette` constants (`ACCENT_HOVER`, `BURGUNDY_DEEP`, `CORE_HOVER`, `OK`), unused `Art.gradientPill()`, unused `Art.background` glow params.
+- **State/telemetry/protocol**: removed unused `StreamStats.codecMime/lowLatency/lastCaptureUs`, `AppState.orientationPortrait/lastPcTelemetry/hudVisible/benchVisible/tabletChargeCounterUah`, `PcTelemetryStore.lastUpdateMs`, `GpuInfo.fanRpm`, `PcTelemetry.acOnline`, unused imports, dead duplicate 3-arg `ControlListener.onIslandConfig` overload, unused `Net.handshakeBytes()`, unused `Proto` constants (FLAG_INTRA_REFRESH/EOS, T_KEY/T_ISLAND_SUPPRESS/T_ACK).
+- **Host/tools**: removed unused `AppState.hostDrops/tokenSeq`, `LastClickState.shell` + `isShellClickPoint()`, unused `g_fmtNum`, unused `g_camCfgW/H/Fps`, unused locals in `camReaderThread`; fixed `/W4` warnings in `pattern_host.cpp` (unused `i`), `vcam_source.cpp` (parameter shadows), balanced `cam_shared.h` `SharedHeader` padding (`reserved[22]`, still 128 bytes/no C4324).
+
+### Bug fixes
+- **Island volume drag**: `IslandView.updateDragAt(H_MASTER)` tested `v != dragVal` after assigning `dragVal = v`, so the change-detection term was always false; now delegates to `sendVolume(v, force)` (which throttles at 45 ms and dedupes within 350 ms).
+- **Bitrate window after video reconnect**: `ControlChannel.statsLoop` now resets `prevBytes` when `bytesInWindow` drops (stream reset), avoiding a negative delta / clamped 0 kbps window.
+- **Cursor overlay**: removed redundant full cursor-region invalidation on every unchanged cursor update in `CursorView.updateCursor`; only changed position/visibility/shape dirty rects now.
+- **Power notification cleanup**: host now calls `UnregisterPowerSettingNotification(g_acNotify)` in `WM_DESTROY`.
+- Bumped Android app to `versionCode 3` / `0.3.1` (`android/app/build.gradle`, `Proto.VERSION_NAME`), host `kTabletAppVersionCode = 3` and handshake appVersion `0.3.1` so packaged host auto-updates tablets from versionCode 2; `protocol.md` example version updated to 0.3.1.
+- Suppressed expected Android deprecation warnings (`setDecorFitsSystemWindows`/quad-rect invalidate) so Kotlin compile is clean.
+
+### Verified
+- **Android build**: `gradlew assembleDebug` succeeds clean; new APK 3,415,778 bytes (~3.42 MB).
+- **Host `/W4` build**: `windows/build/warn` clean of production code warnings (the `SharedHeader` padding warning was removed via `reserved[22]`; only the `/W4` test-config `/EHsc` warning remains).
+- **Packaging**: `powershell -ExecutionPolicy Bypass -File windows\package.ps1` end-to-end succeeds; `dist\Limitless.exe` = **15,064,576 bytes (14.37 MB)**, root cause: 12 embedded payload files (Geist-Bold removed); Desktop shortcut `Limitless.lnk` refreshed.
+- **Clean standalone launch**: deleted `%LOCALAPPDATA%\Limitless\runtime`, launched `dist\Limitless.exe` with no args; log `runtime: prepared 12 embedded file(s)`, runtime has 8 root files + .stamp + 5 fonts = 13 files; log `tablet app outdated (versionCode 2); installing bundled APK versionCode=3` -> `tablet app installed from bundled APK` -> connected -> streaming `sentFps 115-118`, `devFps 116-117`, `drops=0`, e2e ~39-40 ms at 2560x1600 max resolution; tablet package now `versionCode=3 versionName=0.3.1`.
+- **Tablet UI screenshots**: switched host console to PERFORMANCE then DECK then DISPLAY; native Performance and Control Deck render correctly after dead code/icon/font removal (all used icons/fonts present), streaming resumed on DISPLAY (`first frame sent +439ms`).
+- **Auto-reconnect**: `adb -s dd5697a0 shell am force-stop dev.limitless.app` -> host log `reader exit (intentional=0)` -> auto `doLaunch begin` ~4.2 s later -> connected -> streaming `sentFps 112`, `drops=0`, e2e 45 ms.
+- **Final state**: packaged `dist\Limitless.exe` (PID running from dist) connected/streaming max resolution 0 drops; tablet app 0.3.1 / versionCode 3.
+
+### Notes
+- Session 41 history mentions 13 embedded files (Geist Bold included); current payload is 12 files and exe size 14.37 MB.

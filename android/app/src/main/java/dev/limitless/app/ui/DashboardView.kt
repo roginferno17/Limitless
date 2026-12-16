@@ -35,7 +35,7 @@ import kotlin.math.roundToInt
 class DashboardView(context: Context) : View(context) {
     interface Listener {
         fun onModeTab(mode: Int)
-        fun onDeck(label: String, op: String, argsJson: String, destructive: Boolean)
+        fun onDeck(label: String, op: String, argsJson: String)
         fun onDeckBrightness(pct: Int)
     }
 
@@ -54,7 +54,7 @@ class DashboardView(context: Context) : View(context) {
     private class Hit(
         val kind: Int, val key: String, val rect: RectF, val pid: Int = -1,
         val op: String = "", val args: String = "{}", val label: String = "",
-        val destructive: Boolean = false, val mode: Int = -1
+        val mode: Int = -1
     )
 
     private val hits = ArrayList<Hit>()
@@ -154,11 +154,9 @@ class DashboardView(context: Context) : View(context) {
     fun setDeckResult(ok: Boolean, msg: String) {
         lastResultOk = ok
         lastResult = msg
-        lastResultAt = SystemElapsed()
+        lastResultAt = SystemClock.uptimeMillis()
         invalidate()
     }
-
-    private fun SystemElapsed(): Long = SystemClock.uptimeMillis()
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
@@ -355,11 +353,6 @@ class DashboardView(context: Context) : View(context) {
         c.drawPath(line, Art.stroke)
         Art.dot(c, lastX, lastY, 5.2f * u, lineCol)
         Art.dot(c, lastX, lastY, 2.1f * u, if (onGradient) Palette.BURGUNDY else Palette.CORE)
-    }
-
-    private fun statCell(c: Canvas, x: Float, y: Float, label: String, value: String, u: Float, valueSize: Float = 30f, color: Int = Palette.TEXT) {
-        Art.text(c, label, x, y, 14.5f * u, Palette.TEXT_FAINT, Fonts.mono, spacing = 0.14f)
-        Art.text(c, value, x, y + valueSize * 1.16f * u, valueSize * u, if (value == "N/A") Palette.TEXT_FAINT else color, Fonts.medium, spacing = -0.01f)
     }
 
     private fun drawBar(c: Canvas, r: RectF, frac: Float?, u: Float, activeColor: Int = Palette.ACCENT_BRIGHT) {
@@ -1274,7 +1267,7 @@ class DashboardView(context: Context) : View(context) {
         lastRpcMs = now
         lastSentMaster = v
         lastSentMasterMs = now
-        listener?.onDeck("Master volume", "set_volume", "{\"level\":$v}", false)
+        listener?.onDeck("Master volume", "set_volume", "{\"level\":$v}")
     }
 
     private fun sendApp(pid: Int, v: Int, force: Boolean) {
@@ -1285,7 +1278,7 @@ class DashboardView(context: Context) : View(context) {
         lastSentAppPid = pid
         lastSentAppVal = v
         lastSentAppMs = now
-        listener?.onDeck("App volume", "set_app_volume", "{\"pid\":$pid,\"level\":$v}", false)
+        listener?.onDeck("App volume", "set_app_volume", "{\"pid\":$pid,\"level\":$v}")
     }
 
     private fun endDragInternal(sendFinal: Boolean) {
@@ -1310,17 +1303,17 @@ class DashboardView(context: Context) : View(context) {
     private fun fire(h: Hit) {
         when (h.kind) {
             K_TAB -> listener?.onModeTab(h.mode)
-            K_BTN -> listener?.onDeck(h.label.ifEmpty { h.op }, h.op, h.args, h.destructive)
+            K_BTN -> listener?.onDeck(h.label.ifEmpty { h.op }, h.op, h.args)
             K_MASTER_MUTE -> {
                 val next = !AppState.masterMuted
                 AppState.masterMuted = next
-                listener?.onDeck("Master mute", "set_mute", "{\"muted\":$next}", false)
+                listener?.onDeck("Master mute", "set_mute", "{\"muted\":$next}")
             }
             K_APP_MUTE -> {
                 val app = (PcTelemetryStore.latest?.mixer ?: emptyList()).firstOrNull { it.pid == h.pid } ?: return
                 val next = !app.muted
                 PcTelemetryStore.patchMixer(app.pid, muted = next)
-                listener?.onDeck("App mute", "set_app_mute", "{\"pid\":${app.pid},\"muted\":$next}", false)
+                listener?.onDeck("App mute", "set_app_mute", "{\"pid\":${app.pid},\"muted\":$next}")
             }
         }
     }

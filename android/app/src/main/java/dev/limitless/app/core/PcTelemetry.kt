@@ -9,8 +9,7 @@ data class GpuInfo(
     val clockMhz: Int?,
     val powerW: Double?,
     val memUsedMb: Int?,
-    val memTotalMb: Int?,
-    val fanRpm: Int?
+    val memTotalMb: Int?
 )
 
 data class MixerApp(
@@ -49,7 +48,6 @@ data class PcTelemetry(
     val activeApp: String?,
     val streamLive: Boolean = false,
     val targetFps: Int? = null,
-    val acOnline: Boolean? = null,
     val syncMode: String? = null,
     val audioMaster: Int? = null,
     val audioMuted: Boolean? = null,
@@ -62,8 +60,6 @@ data class PcTelemetry(
 
 object PcTelemetryStore {
     @Volatile var latest: PcTelemetry? = null
-        private set
-    @Volatile var lastUpdateMs: Long = 0
         private set
 
     /** Drops stale telemetry when the PC link goes away so the UI shows N/A instead of old values. */
@@ -125,7 +121,7 @@ object PcTelemetryStore {
                     gpuInfo = GpuInfo(
                         g.str("name") ?: "GPU",
                         g.int("util"), g.int("tempC"), g.int("clockMhz"), g.num("powerW"),
-                        g.int("memUsedMb"), g.int("memTotalMb"), g.int("fanRpm")
+                        g.int("memUsedMb"), g.int("memTotalMb")
                     )
                 }
             }
@@ -176,7 +172,6 @@ object PcTelemetryStore {
                 activeApp = o.str("activeApp"),
                 streamLive = live,
                 targetFps = power?.int("targetFps"),
-                acOnline = power?.bool("ac"),
                 syncMode = power?.str("syncMode"),
                 audioMaster = audioMaster,
                 audioMuted = audioMuted,
@@ -196,7 +191,6 @@ object PcTelemetryStore {
             AppState.displayLockActive = lockActive
             AppState.displayLockTarget = lockTarget.orEmpty()
             if (!teleportKey.isNullOrEmpty()) AppState.teleportKey = teleportKey
-            lastUpdateMs = System.currentTimeMillis()
         } catch (_: Throwable) {
             latest = null // never keep silently stale telemetry on malformed input
         }

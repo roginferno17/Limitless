@@ -18,7 +18,6 @@ object Fonts {
     lateinit var regular: Typeface
     lateinit var medium: Typeface
     lateinit var semi: Typeface
-    lateinit var bold: Typeface
     lateinit var mono: Typeface
     lateinit var monoMedium: Typeface
 
@@ -28,7 +27,6 @@ object Fonts {
         regular = Typeface.createFromAsset(a, "fonts/Geist-Regular.ttf")
         medium = Typeface.createFromAsset(a, "fonts/Geist-Medium.ttf")
         semi = Typeface.createFromAsset(a, "fonts/Geist-SemiBold.ttf")
-        bold = Typeface.createFromAsset(a, "fonts/Geist-Bold.ttf")
         mono = Typeface.createFromAsset(a, "fonts/GeistMono-Regular.ttf")
         monoMedium = Typeface.createFromAsset(a, "fonts/GeistMono-Medium.ttf")
     }
@@ -43,7 +41,6 @@ object Palette {
     const val BG_BOTTOM = 0xFF120C0F.toInt()
     const val SHELL = 0xFF1E1519.toInt()
     const val CORE = 0xFF130F11.toInt()
-    const val CORE_HOVER = 0xFF281A21.toInt()
     const val TEXT = 0xFFF5EFF1.toInt()
     const val TEXT_DIM = 0xFFB3A6AB.toInt()
     const val TEXT_FAINT = 0xFF7C6F75.toInt()
@@ -51,17 +48,14 @@ object Palette {
     const val LINE_SOFT = 0xFF281D23.toInt()
     const val ACCENT = 0xFFEE0039.toInt()
     const val ACCENT_BRIGHT = 0xFFFF3B66.toInt()
-    const val ACCENT_HOVER = 0xFFFF4D73.toInt()
     const val ACCENT_DARK = 0xFFB3002B.toInt()
     const val BURGUNDY = 0xFF54091B.toInt()
-    const val BURGUNDY_DEEP = 0xFF2A0A12.toInt()
     const val BURGUNDY_BRIGHT = 0xFF7C0F29.toInt()
     const val PINK = 0xFFFFB1C4.toInt()
     const val ON_GRADIENT = 0xFFFFFFFF.toInt()
     const val ON_GRADIENT_DIM = 0xCCFFFFFF.toInt()
     const val ON_GRADIENT_FAINT = 0x88FFFFFF.toInt()
     const val ERROR = 0xFFFF7B86.toInt()
-    const val OK = 0xFF5AD69D.toInt()
 }
 
 /** Shared drawing primitives for the native Canvas UI. UI thread only. */
@@ -95,8 +89,7 @@ object Art {
      * Obsidian backdrop: near-black vertical gradient, a restrained burgundy glow bleeding from the
      * upper-left/right, soft vignette and subtle analog grain.
      */
-    fun background(c: Canvas, w: Float, h: Float, @Suppress("UNUSED_PARAMETER") glowCx: Float = 0f,
-                   @Suppress("UNUSED_PARAMETER") glowCy: Float = 0f, @Suppress("UNUSED_PARAMETER") glowR: Float = 0f) {
+    fun background(c: Canvas, w: Float, h: Float) {
         c.drawColor(Palette.BG)
         fill.shader = LinearGradient(
             0f, 0f, 0f, h,
@@ -248,24 +241,6 @@ object Art {
         stroke.color = 0x40FFFFFF
         stroke.strokeWidth = 1.4f * u
         c.drawRoundRect(RectF(r.left + 1f * u, r.top + 1f * u, r.right - 1f * u, r.bottom - 1f * u), (rad - 1f * u).coerceAtLeast(1f), (rad - 1f * u).coerceAtLeast(1f), stroke)
-    }
-
-    /** Reference pill: rounded capsule with strong crimson -> burgundy gradient. */
-    fun gradientPill(c: Canvas, r: RectF, u: Float = 1f) {
-        val rad = r.height() / 2f
-        fill.shader = null
-        fill.alpha = 255
-        fill.color = 0x88000000.toInt()
-        c.drawRoundRect(RectF(r.left + 1f * u, r.top + 5f * u, r.right - 1f * u, r.bottom + 5f * u), rad, rad, fill)
-        fill.shader = LinearGradient(
-            r.left, r.top, r.right, r.bottom,
-            intArrayOf(Palette.ACCENT, Palette.ACCENT_DARK, Palette.BURGUNDY),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
-        )
-        fill.alpha = 255
-        c.drawRoundRect(r, rad, rad, fill)
-        fill.shader = null
-        fill.alpha = 255
     }
 
     /** Dark inner surface (for cards nested inside panels). */

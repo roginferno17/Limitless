@@ -295,16 +295,17 @@ battery/temp/current/brightness/refresh+stream/presented). Hybrid has been remov
   stream rows). Action results echo in the footer. Tablet brightness is device-local via fullscreen
   `LayoutParams.screenBrightness` (5-100%, persisted in SharedPreferences, initialized from system brightness, no
   WRITE_SETTINGS); master/app volume are optimistic locally and reconciled by telemetry/control messages.
-- Macros/recording/OBS remain future work; destructive ops keep the branded confirm sheet.
+- Macros/recording/OBS remain future work; sleep/restart/shutdown RPCs still require explicit `{"confirm":true}` on the host side.
 
 ## 10. Startup & resilience
 
-- **Single-file packaged exe (Session 41)**: `windows/package.ps1` builds the Android APK (versionCode 2 /
-  0.3.0), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled platform-tools
-  `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
-  `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload) into
-  `Limitless.exe` (Release, static MSVC CRT via `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`, only Windows system
-  DLL imports). Output: `dist\Limitless.exe` (~14.6 MB) + Desktop shortcut `Limitless.lnk`.
+- **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
+  (versionCode 3 / 0.3.1), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
+  `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
+  files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
+  (Release, static MSVC CRT via `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`, only Windows system DLL imports).
+  Output: `dist\Limitless.exe` (~14.4 MB) + Desktop shortcut `Limitless.lnk`.
 - **Runtime extraction**: `prepareRuntimePayload()` runs before anything else on startup, compares the embedded
   stamp resource with `%LOCALAPPDATA%\Limitless\runtime\.stamp` (or checks file sizes), and writes the payload to
   `runtime\` (`fonts\*`, `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `limitless.apk`, `limitless_camtool.exe`,
@@ -314,12 +315,12 @@ battery/temp/current/brightness/refresh+stream/presented). Hybrid has been remov
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 2, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 3, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.3.0 / versionCode 2; handshake appVersion string updated to 0.3.0.
+  app version is 0.3.1 / versionCode 3; handshake appVersion string updated to 0.3.1.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
@@ -332,7 +333,8 @@ battery/temp/current/brightness/refresh+stream/presented). Hybrid has been remov
 See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
 `windows/src/{app,ui,adb,display,capture,encode,transport,stream,input,telemetry,control,core,tools}`,
 `android/app/src/main/java/dev/limitless/{core,net,ui}` (`MainActivity`, `IslandView`, `DashboardView`,
-`CursorView`, `BenchOverlayView`, `ConfirmOverlay`, `Theme`, `Icons`, `AppIcons`).
+`CursorView`, `VideoGlView`, `Theme`, `Icons`, `AppIcons`). Dead overlay views (`OverlayView`,
+`BenchOverlayView`, `ConfirmOverlay`) and the unused Geist Bold font were removed in Session 42.
 
 ## 12. Visual system & icons ("Obsidian / Burgundy", Session 39)
 
@@ -344,12 +346,11 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   cards, and a compact bottom control/mixer grid.
 - **Android (`ui/Theme.kt`)**: `Art.background()` draws an obsidian vertical gradient, restrained burgundy radial
   glows, vignette and fine grain; `Art.panel()` draws layered dark instrument cards with black shadow, burgundy rim,
-  hairline border, inner gradient and top highlight; `Art.inset()` dark nested surfaces; `Art.gradientPanel()` /
-  `Art.gradientPill()` draw the signature crimson -> burgundy gradient card/capsule; `Art.slider()` draws recessed
-  dark tracks with crimson gradient fill, halo and white knob; `Art.switch()` draws pill switches; `Art.mark()` is
-  the infinity loop. Used across `DashboardView` (Performance + Deck), `IslandView`, `CursorView`, `BenchOverlayView`,
-  `ConfirmOverlay` (dark sheet, gradient confirm) and `OverlayView`. `AppIcons` decodes/caches host-sent mixer PNG
-  icons.
+  hairline border, inner gradient and top highlight; `Art.inset()` dark nested surfaces; `Art.gradientPanel()`
+  draws the signature crimson -> burgundy gradient card; `Art.slider()` draws recessed dark tracks with crimson
+  gradient fill, halo and white knob; `Art.switch()` draws pill switches; `Art.mark()` is the infinity loop. Used
+  across `DashboardView` (Performance + Deck) and `IslandView`. `AppIcons` decodes/caches host-sent mixer PNG icons.
+  `Icons` keeps only the 17 icons actually drawn; 15 unused icon branches were removed in Session 42.
 - **Windows host (`limitless.cpp`)**: Direct2D console recolored to match: obsidian background with a subdued
   burgundy header wave, dark DWM caption (`RGB 13,10,12`), dark panels with dark hairlines, white capsule CTA with dark
   ink + crimson trailing circle, gradient crimson->burgundy benchmark hero, dark active pills, white status text and

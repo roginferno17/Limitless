@@ -22,7 +22,6 @@ interface ControlListener {
     fun onSetMode(mode: Int) {}
     fun onCursor(x: Int, y: Int, visible: Boolean, shape: Int) {}
     fun onHostTouch(action: Int, x: Int, y: Int) {}
-    fun onIslandConfig(hoverMs: Int, dismissMs: Int, animMs: Int) {}
     fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {}
     fun onHotkey(id: Int) {}
     fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {}
@@ -260,6 +259,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                 val pres = st.presented
                 val dec = st.decoded
                 val bytes = st.bytesInWindow
+                if (bytes < prevBytes) prevBytes = 0 // stream counters reset on a new video connection
                 winDt[winIdx] = dtUs
                 winPres[winIdx] = pres - prevPresented
                 winDec[winIdx] = dec - prevDecoded

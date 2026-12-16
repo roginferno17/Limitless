@@ -224,7 +224,6 @@ static NalSummary parseAnnexB(const uint8_t* data, size_t size, int codec) {
     NalSummary out;
     struct Nal { size_t start; size_t end; };
     std::vector<Nal> nals;
-    size_t i = 0;
     auto findStart = [&](size_t from, size_t& scLen) -> size_t {
         for (size_t p = from; p + 3 <= size; p++) {
             if (data[p] == 0 && data[p + 1] == 0) {

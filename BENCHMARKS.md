@@ -470,3 +470,12 @@ Targets: Android app visible < 500 ms (`am start` ≈ 0.5 s, at boundary); launc
 - **Auto-reconnect**: force-stop tablet app -> host logs `control: reader exit (intentional=0)`, auto `doLaunch begin` ~4.3 s later, control connected, streaming resumed, 0 drops.
 - **Manual STOP/LAUNCH**: STOP -> `reader exit (intentional=1)`, no auto relaunch over 6 s; LAUNCH -> connected + stream `first frame sent +1539ms`.
 - **Final**: packaged `dist\Limitless.exe` running (Desktop shortcut target), streaming max resolution 0 drops, app 0.3.0 / versionCode 2.
+
+### Session 42 cleanup / bugfix verification (2026-12-16)
+- **Android**: `gradlew assembleDebug` clean (no Kotlin warnings); APK 3,415,778 bytes (~3.42 MB), versionCode 3 / versionName 0.3.1.
+- **Host**: `/W4` build clean for app/tools/vcam code warnings; static-CRT Release package `dist\Limitless.exe` = `15,064,576` bytes (14.37 MB), 12 embedded payload files (5 fonts + adb + 2 DLLs + APK + camtool + vcam DLL + adb NOTICE).
+- **Clean runtime extraction**: fresh `%LOCALAPPDATA%\Limitless\runtime` -> `runtime: prepared 12 embedded file(s)`; no Geist-Bold.ttf; 13 files total incl. `.stamp`.
+- **Auto-update**: versionCode 2 -> log `tablet app outdated (versionCode 2); installing bundled APK versionCode=3` -> `tablet app installed from bundled APK`; tablet now `versionCode=3 versionName=0.3.1`.
+- **Stream**: `dist\Limitless.exe` standalone -> DISPLAY9 2560x1600 / 120 target -> `sentFps 112-118`, `devFps 112-117`, `drops=0`, e2e ~39-45 ms, inflight 4-5.
+- **UI regression**: Performance + Control Deck (icons/fonts/theme after cleanup) and host console screenshots verified; DISPLAY switch resumed first frame +439 ms.
+- **Reconnect**: force-stop tablet app -> auto relaunch ~4.2 s later -> `sentFps 112`, `drops=0`, e2e 45 ms.

@@ -93,6 +93,7 @@ class CursorView(context: Context) : View(context) {
         out.set(x - 30f * u, y - 28f * u, x + 42f * u, y + 54f * u)
     }
 
+    @Suppress("DEPRECATION")
     private fun invalidateRect(r: RectF) {
         if (r.isEmpty) return
         invalidate(
@@ -115,8 +116,7 @@ class CursorView(context: Context) : View(context) {
         cursorShape = shape
         if (visible) cursorBounds(x, y, u, curRect) else curRect.setEmpty()
         if (!prevRect.isEmpty) invalidateRect(prevRect)
-        if (!curRect.isEmpty && (changed || curRect != prevRect)) invalidateRect(curRect)
-        if (!changed && cursorVisible && curRect == prevRect) invalidateRect(curRect)
+        if (changed && !curRect.isEmpty) invalidateRect(curRect)
     }
 
     private fun drawPathShape(c: Canvas, path: Path, k: Float, outlineGrid: Float) {

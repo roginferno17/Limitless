@@ -27,7 +27,6 @@ if(LIMITLESS_EMBED_RUNTIME)
         "201 RCDATA \"${_rt_dir}/fonts/Geist-Regular.ttf\"\r\n"
         "202 RCDATA \"${_rt_dir}/fonts/Geist-Medium.ttf\"\r\n"
         "203 RCDATA \"${_rt_dir}/fonts/Geist-SemiBold.ttf\"\r\n"
-        "204 RCDATA \"${_rt_dir}/fonts/Geist-Bold.ttf\"\r\n"
         "205 RCDATA \"${_rt_dir}/fonts/GeistMono-Regular.ttf\"\r\n"
         "206 RCDATA \"${_rt_dir}/fonts/GeistMono-Medium.ttf\"\r\n"
         "207 RCDATA \"${_rt_dir}/adb.exe\"\r\n"

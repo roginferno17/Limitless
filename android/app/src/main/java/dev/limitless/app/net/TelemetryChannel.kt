@@ -11,7 +11,6 @@ import dev.limitless.app.core.PcTelemetryStore
 import dev.limitless.app.core.Proto
 import org.json.JSONObject
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -87,9 +86,7 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
             while (true) {
                 val msg = Net.readMsg(input) ?: break
                 if (msg.type == Proto.T_PC_TELEMETRY) {
-                    val json = String(msg.payload, Charsets.UTF_8)
-                    AppState.lastPcTelemetry = json
-                    PcTelemetryStore.update(json)
+                    PcTelemetryStore.update(String(msg.payload, Charsets.UTF_8))
                 }
             }
         } catch (t: Throwable) {
@@ -161,10 +158,7 @@ class TelemetryChannel(private val port: Int, @Volatile var token: Int, private 
                     battery.put("currentUa", curUa)
                     AppState.tabletCurrentUa = curUa
                 }
-                if (counterUah != Int.MIN_VALUE) {
-                    battery.put("chargeCounterUah", counterUah)
-                    AppState.tabletChargeCounterUah = counterUah
-                }
+                if (counterUah != Int.MIN_VALUE) battery.put("chargeCounterUah", counterUah)
             }
         } catch (t: Throwable) {
             Log.d(TAG, "battery telemetry: $t")

@@ -21,17 +21,13 @@ object Proto {
 
     const val FLAG_KEY = 1
     const val FLAG_CONFIG = 2
-    const val FLAG_INTRA_REFRESH = 4
-    const val FLAG_EOS = 8
 
     // control message types (host -> device)
     const val T_PING = 1
     const val T_SET_MODE = 2
     const val T_CURSOR = 3
     const val T_TOUCH = 4
-    const val T_KEY = 5
     const val T_ISLAND_CONFIG = 6
-    const val T_ISLAND_SUPPRESS = 7
     const val T_DECK_RESULT = 8
     const val T_HOTKEY = 9
     const val T_DISPLAY_INFO = 10
@@ -52,7 +48,6 @@ object Proto {
     const val T_ISLAND_STATE = 105
     const val T_DECK_EXEC = 106
     const val T_MODE_CHANGED = 107
-    const val T_ACK = 108
     const val T_ORIENTATION = 109
 
     // telemetry envelope types
@@ -63,5 +58,5 @@ object Proto {
     const val MODE_PERFORMANCE = 1
     const val MODE_DECK = 2
 
-    const val VERSION_NAME = "0.3.0"
+    const val VERSION_NAME = "0.3.1"
 }
