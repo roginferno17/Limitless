@@ -284,7 +284,7 @@ class IslandView(context: Context) : View(context) {
             Quick("SHOT", "SCREEN", Icons.SHOT, "Screenshot", "screenshot", "{}", 0),
             Quick("CAM", if (cam) "ON" else "OFF", Icons.CAMERA, "Camera override", "camera_override", "{}", if (cam) 1 else 0),
             Quick("AUDIO", if (speaker) "TABLET" else "PC", Icons.SPEAKER, "Tablet audio", "audio_to_tablet", "{}", if (speaker) 1 else 0),
-            Quick("TELEPORT", "WINDOW", Icons.TELEPORT, "Window teleport", "window_teleport", "{}", 0),
+            Quick("TELEPORT", "SWAP", Icons.TELEPORT, "Swap laptop/tablet windows", "window_teleport", "{}", 0),
             Quick("IMMERSIVE", if (imm) "ON" else "OFF", Icons.IMMERSIVE, "Immersive mode", "immersive", "{}", if (imm) 1 else 0)
         )
     }

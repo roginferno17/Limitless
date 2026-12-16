@@ -154,7 +154,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.3.9 (versionCode 11; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.4.0 (versionCode 12; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry and added chord teleport + Island window/desktop swap on 0.4.0/12) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms),
@@ -221,7 +221,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   Limitless window is never moved (clicks on its taskbar button are consumed). Windows open before host start are
   untouched; elevated windows cannot be moved by the non-elevated host (Windows UIPI) and stay under OS placement
   (logged as failed).
-- **Smooth cross-display window animation (`windowAnimThread`)**: placement, Window Teleport and Deck `move_window`
+- **Smooth cross-display window animation (`windowAnimThread`)**: placement, window teleport chords, Island window/desktop swap and Deck `move_window`
   submit target plans to a dedicated `WinAnim` thread (`THREAD_PRIORITY_ABOVE_NORMAL`) instead of snapping windows.
   Jobs run a 250 ms cross-monitor / 190 ms same-monitor / 300 ms teleport `easeInOutCubic` tween paced by a
   high-resolution waitable timer at the highest refresh of the source/target displays (Laptop 144 Hz / Tablet VDD
@@ -286,7 +286,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   Laptop/primary lock; Lock Tablet (default `Ctrl+]`, `lockTabletKey`) toggles the Tablet/VDD lock; Lock Display
   Under Cursor defaults to the `[ + ]` bracket chord (both bracket keys held, 4 ms `GetAsyncKeyState` polling in the
   cursor-sender thread, no keyboard hook, modifiers excluded) and can be changed to any registered combo (`lockCursorKey`,
-  which disables the chord polling and uses `kDisplayLockChordHotkeyId`). All five shortcuts are editable in the host
+  which disables the chord polling and uses `kDisplayLockChordHotkeyId`). All four shortcuts are editable in the host
   Settings screen (see "Host Settings / keybind editor" below). Lock state updates, cursor moves and the watchdog are
   serialized so target switches cannot be overwritten by the old rect. Host UI has a DISPLAY LOCK row
   (`LAPTOP`/`TABLET` buttons, disabled while locked; hint lists the current labels); tablet Deck / Island `LOCK` uses
@@ -295,18 +295,19 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host exit, or if the locked display
   disappears (`WM_DISPLAYCHANGE`).
 - **Host Settings / keybind editor (Session 45)**: the Direct2D host console has a `SETTINGS` pill beside the primary
-  CTA; it opens a `HOST CONSOLE / SETTINGS` screen (`KEYBINDS`) listing all five global shortcuts (Display Lock Toggle,
-  Window Teleport, Lock Laptop Display, Lock Tablet Display, Lock Display Under Cursor). Clicking a row enters
+  CTA; it opens a `HOST CONSOLE / SETTINGS` screen (`KEYBINDS`) listing all four global shortcuts (Display Lock Toggle, Lock Laptop Display,
+  Lock Tablet Display, Lock Display Under Cursor; Session 56 removed Window Teleport). Clicking a row enters
   recording mode (`PRESS KEYS...`, accent row border); the next non-modifier key plus held Ctrl/Alt/Shift/Win is
   normalized (`formatHotkeySpec`) and validated (`parseHotkeySpec`; F1-F24 may be used alone, otherwise a modifier is
   required; bracket/punctuation keys supported; duplicates rejected). Esc or focus loss cancels. `RESET DEFAULTS`
-  reloads defaults into the editor; `SAVE & APPLY` validates all five, unregisters current registrations, registers
+  reloads defaults into the editor; `SAVE & APPLY` validates all four, unregisters current registrations, registers
   all new ones atomically (`applyKeybindSpecs`; rolls back previous hotkeys and shows an error if a shortcut is busy),
   updates runtime labels/ok flags (`g_kbLabel`, `g_kbOk`, `g_kbChordMode`) and persists normalized strings to
-  `HKCU\Software\Limitless` (`displayLockKey`, `teleportHotkey`, `lockLaptopKey`, `lockTabletKey`, `lockCursorKey`).
+  `HKCU\Software\Limitless` (`displayLockKey`, `lockLaptopKey`, `lockTabletKey`, `lockCursorKey`);
+  the legacy `teleportHotkey` value is ignored and left untouched (Session 56).
   Startup (`registerStartupKeybinds`) loads these values, falls back per binding to defaults if invalid/busy, and logs
-  each registration. `BACK` returns to the console; telemetry `teleportKey`, display-lock hints/messages and the
-  footer hotkey notice read the dynamic labels. No keyboard hook or new privilege is involved.
+  each registration. `BACK` returns to the console; display-lock hints/messages and footer keybind labels read
+  the dynamic labels (telemetry `teleportKey` was removed in Session 56). No keyboard hook or new privilege is involved.
 - **System tray & window lifecycle (Session 47)**: `Shell_NotifyIconW` adds a tray icon at startup (`tray: icon added`)
   and re-adds it when Explorer restarts (registered `TaskbarCreated` message). Closing the window (`WM_CLOSE`, X / Alt+F4)
   hides it to the tray (`window: closed to system tray`) without stopping the stream, control link, or global hotkeys;
@@ -319,13 +320,34 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (sets `g_exiting`, removes the tray icon in `WM_DESTROY` and runs the normal teardown of stream/control sockets,
   keybinds and display lock). `WM_ENDSESSION` sets `g_exiting` so Windows shutdown exits cleanly. No new privilege or
   elevation is involved.
-- **Window Teleport**: moves the currently focused app/game window between Laptop/primary and Tablet/VDD displays via
-  the same `windowAnimThread` (300 ms DPI-aware smooth slide, preserving maximized vs normal state, relative
-  center/proportion, DPI-scaled logical size and foreground; final maximized state uses direct `ShowWindow(SW_MAXIMIZE)`
-  + `rcNormalPosition`). The
-  tablet triggers it with Deck hero `WINDOW TELEPORT`, Island `TELEPORT`, or the configurable host global hotkey
-  `HKCU\Software\Limitless\teleportHotkey` (default `Ctrl+Alt+T`; editable in host Settings; `WM_HOTKEY` path runs on a worker thread). If the foreground window is the Limitless console, the
-  desktop/shell, minimized or otherwise not a normal app window, it falls back to the most recent real app window tracked by the cursor thread (`g_lastAppFg`), then to the topmost visible app window in Z order, so the hotkey/Deck button still teleports the app the user was last using; success/failure is shown in the host console status line (`Window Teleport: ...` / `Window Teleport failed`). The targeted app window, cursor, Display Lock and other windows are untouched; the teleported window stays foreground.
+- **Window teleport chords + Island window swap (Session 56)**:
+  - No global teleport hotkey/keybind and no Deck teleport button: the old `kTeleportHotkeyId` / `KB_WINDOW_TELEPORT`
+    keybind, `WM_HOTKEY` worker, `teleportKey` telemetry field and footer hotkey notice were removed; host Settings now
+    manages four shortcuts and legacy `HKCU\Software\Limitless\teleportHotkey` is ignored/untouched.
+  - Contextual chords are detected in the existing 8 ms `cursorSenderThread` via `GetAsyncKeyState`
+    (`Ctrl+Shift+backtick` / `VK_OEM_3`, Alt/Win excluded; no new mouse/keyboard hook; the thread also polls the right button):
+    **Ctrl+Shift+backtick + left click on the Tablet/VDD display** resolves the clicked app window with `WindowFromPoint` ->
+    `GetAncestor(GA_ROOT)` + bounded owner walk (desktop `Progman`/`WorkerW`, taskbar/shell/overlay classes,
+    minimized/owned/tool/host/cloaked windows excluded) and slides it to Laptop with `windowAnimThread` (300 ms,
+    DPI-aware, maximized/normal preserved). **Ctrl+Shift+backtick + right click on the Laptop/primary display** does the reverse
+    to Tablet. Each chord sets `g_clickInjectGuardNs`/`g_escapeNs` to cancel stale placement/click intent (the
+    tablet-side chord click is consumed instead of forwarded as native touch; the physical laptop right-click itself
+    still reaches the window under the cursor).
+  - `PreparedTeleport` / `buildPreparedTeleport(hwnd, destKind, ...)` compute a reusable plan for an explicit
+    source/destination display kind (`Laptop`=1, `Tablet`=2), submit through the same two-phase DPI-aware animation
+    path, preserve windowed/maximized geometry/proportions and foreground, and update per-display current tracking.
+  - Per-display current state (`g_displayCurrentHwnd[3]` / `g_displayCurrentInit[3]`; `nullptr` = home desktop) is
+    updated by placement-thread click classification (`noteDisplayCurrentFromClick`: Desktop click clears the side, app
+    window click records it, shell clicks wait for foreground), foreground changes in the cursor thread, and after
+    teleport/swap. `currentWindowOnDisplay(kind)` returns the tracked window when still valid/on that display, otherwise
+    falls back to the topmost visible teleportable app on that display, or `nullptr` desktop.
+  - Island `TELEPORT` (`Quick("TELEPORT","SWAP",...,"window_teleport")`) calls `window_teleport {}` ->
+    `swapDisplayWindows()`: it swaps the current Laptop window with the current Tablet window, submitting both 300 ms
+    animations (and updating both slots). If one side is on the home desktop, the other side's window moves to that
+    display and the origin becomes desktop; if both sides are desktop it is a no-op returning `ok=1`
+    (`window swap: no-op (both displays on desktop)`). Status/footer and host log report `Window Teleport: ...` /
+    `window swap: ...`. The teleported/current window stays foreground; cursor, Display Lock and other windows stay
+    untouched.
 - **Immersive Mode (Session 50 full work-area fix)**: host `immersive {}` hides every `Shell_SecondaryTrayWnd` on the
   Tablet/VDD monitor AND expands that monitor's work area to the full monitor rect via
   `SystemParametersInfoW(SPI_SETWORKAREA, 0, &monitorRect, 0)` (no SENDCHANGE so Explorer does not re-assert the
@@ -417,11 +439,11 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 
 ## 8. Telemetry & media session (Performance tab removed)
 
-The host telemetry thread still samples CPU/RAM/battery/ping/NVML GPU/stream/audio/displayLock/immersive/teleportKey
+The host telemetry thread still samples CPU/RAM/battery/ping/NVML GPU/stream/audio/displayLock/immersive
 into the 1 Hz JSON envelope (host console board uses its own atomics). After the Session 44 removal of the
 Performance tab, the tablet parser (`PcTelemetryStore`) keeps only what the native UI consumes: `stream.live`,
 `stream.sendFps`, `stream.latencyMs`, `activeApp`, `audio.master/muted/mixer` (also mirrored into `AppState`),
-`immersive`, `displayLock.{active,target}`, `teleportKey` and `media`; the unused GPU/CPU/RAM/FPS-history fields and
+`immersive`, `displayLock.{active,target}` and `media`; the unused GPU/CPU/RAM/FPS-history fields and
 Performance charts were deleted from Android. `DashboardView` no longer contains any FPS/Performance dashboard.
 
 **Media player (Session 44)**: the host owns a C++/WinRT `Windows.Media.Control.GlobalSystemMediaTransportControls
@@ -447,11 +469,11 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
   Nothing is passed to a shell.
 - Deck (mode 2, reference layout `64b7d277f909aa5b5084805d0926f82f.jpg`, updated Session 44): no mode header/tabs -
   the whole upper area is the rounded obsidian casing (mode switching happens only in the Island):
-  - outer casing; top-left cream spark disc; vertical rail capsule with SHOT / BOTH / LOCK / MOVE / FULL tiles,
+  - outer casing; top-left cream spark disc; vertical rail capsule with SHOT / BOTH / LOCK / FULL tiles (four tools after Session 56 removed MOVE),
     lower SPKR tile and bottom circular **TASKS** button (`task_manager`; formerly the DISPLAY switcher);
   - large burgundy hero: centered picture glyph + active window name, top status row (LINKED / LIVE FPS + latency),
-    circular camera-override notch button on the left edge, white `WINDOW TELEPORT` pill (dark spark disc + hotkey)
-    at bottom-left;
+    circular camera-override notch button on the left edge; hero subtitle `FOCUSED FOREGROUND APP - SWAP VIA ISLAND`
+    (Session 56 removed the white `WINDOW TELEPORT` pill and hotkey hint; teleport lives in Island + chords);
   - inset bottom-right **APP AUDIO MIXER** cutout: white header pill, 3x3 pill grid with volume gradient fill,
     app name + %, active dot, outlined empty slots; horizontal drag sets per-app volume, tap toggles mute; up to 9
     sessions + N MORE;
@@ -469,7 +491,7 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 11 / 0.3.9), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 12 / 0.4.0), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -486,12 +508,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 10, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 12 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.3.9 / versionCode 11; handshake appVersion string updated to 0.3.9.
+  app version is 0.4.0 / versionCode 12; handshake appVersion string updated to 0.4.0.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),

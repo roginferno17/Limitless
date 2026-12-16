@@ -220,14 +220,13 @@ class DashboardView(context: Context) : View(context) {
         RailTool("shot", "SHOT", Icons.SHOT, "screenshot", "{}", false),
         RailTool("both", "BOTH", Icons.COMBINED_SHOT, "screenshot_combined", "{}", false),
         RailTool("lock", "LOCK", Icons.CURSOR_LOCK, "display_lock", "{}", AppState.displayLockActive),
-        RailTool("move", "MOVE", Icons.TELEPORT, "window_teleport", "{}", false),
         RailTool("full", "FULL", Icons.IMMERSIVE, "immersive", "{}", AppState.immersive)
     )
 
     /**
      * Control Deck layout mapped directly from the reference wireframe
      * (64b7d277f909aa5b5084805d0926f82f.jpg): outer casing, spark + vertical rail, large hero
-     * with left notch button and bottom-left teleport pill, inset bottom-right mixer cutout,
+     * with left notch button, inset bottom-right mixer cutout,
      * right stacked cards (master audio / display / light tablet card) and bottom media fan panel.
      */
     private inner class DeckGeo(val u: Float) {
@@ -247,7 +246,6 @@ class DashboardView(context: Context) : View(context) {
         val notchCx = mx(181f)
         val notchCy = my(327f)
         val mixer = rect(331f, 397f, 496f, 497f)
-        val teleport = rect(184f, 462f, 307f, 489f)
         val linkPill = rect(507f, 151f, 620f, 180f)
         val card1 = rect(507f, 189f, 620f, 330f)
         val card2 = rect(507f, 240f, 620f, 365f)
@@ -354,34 +352,10 @@ class DashboardView(context: Context) : View(context) {
             Fonts.semi, Paint.Align.CENTER, -0.02f
         )
         Art.textC(
-            c, "FOCUSED FOREGROUND APP  \u00B7  READY TO TELEPORT",
+            c, "FOCUSED FOREGROUND APP  \u00B7  SWAP VIA ISLAND",
             hero.centerX(), iconCy + 184f * u, 14f * u, Palette.ON_GRADIENT_DIM,
             Fonts.mono, Paint.Align.CENTER, 0.12f
         )
-
-        // Bottom-left white teleport pill (reference capsule with dark icon disc)
-        val tp = g.teleport
-        hits.add(Hit(K_BTN, "teleport", RectF(tp), op = "window_teleport", args = "{}", label = "Window Teleport"))
-        val tpr = pOf("teleport")
-        c.save()
-        val tsc = 1f - 0.025f * tpr
-        c.scale(tsc, tsc, tp.centerX(), tp.centerY())
-        val trd = tp.height() / 2f
-        Art.fill.shader = null
-        Art.fill.alpha = 255
-        Art.fill.color = 0x66000000
-        c.drawRoundRect(RectF(tp.left + 1f * u, tp.top + 6f * u, tp.right - 1f * u, tp.bottom + 6f * u), trd, trd, Art.fill)
-        Art.fill.color = if (tpr > 0.05f) deckCreamDeep else deckCream
-        c.drawRoundRect(tp, trd, trd, Art.fill)
-        val discR = tp.height() * 0.33f
-        val discX = tp.left + tp.height() * 0.5f
-        Art.fill.color = deckInk
-        c.drawCircle(discX, tp.centerY(), discR, Art.fill)
-        Icons.draw(c, Icons.SPARK, discX, tp.centerY(), discR * 1.2f, deckCream, 1.8f * u)
-        val textX = tp.left + tp.height() * 0.96f
-        Art.textC(c, "WINDOW TELEPORT", textX, tp.centerY() - 10f * u, 20f * u, deckInk, Fonts.semi, spacing = 0.02f)
-        Art.textC(c, AppState.teleportKey.uppercase(Locale.US), textX, tp.centerY() + 15f * u, 12f * u, deckInkDim, Fonts.monoMedium, spacing = 0.1f)
-        c.restore()
 
         // Notch circular button (camera override)
         val np = pOf("rail:cam")
@@ -434,7 +408,7 @@ class DashboardView(context: Context) : View(context) {
         Art.inset(c, rail, rail.width() / 2f, u, 0xFF1A1317.toInt(), Palette.LINE)
 
         val tools = railTools()
-        val ys = floatArrayOf(231f, 260f, 289f, 318f, 347f)
+        val ys = floatArrayOf(232f, 276f, 320f, 364f)
         for ((i, tool) in tools.withIndex()) {
             val cy = g.my(ys[i])
             val key = "rail:${tool.key}"

@@ -154,7 +154,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 11; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 12; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -305,7 +305,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.3.9", 5);
+            memcpy(hs + 12, "0.4.0", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -742,19 +742,18 @@ static void releaseInjectedTouch();
 static constexpr int kDisplayLockHotkeyId = 0x4C44;          // configurable: display lock toggle / unlock
 static constexpr int kDisplayLockLaptopHotkeyId = 0x4C45;    // configurable: lock Laptop / primary
 static constexpr int kDisplayLockTabletHotkeyId = 0x4C46;    // configurable: lock Tablet / VDD
-static constexpr int kTeleportHotkeyId = 0x4C47;             // configurable: window teleport
 static constexpr int kDisplayLockChordHotkeyId = 0x4C48;     // custom hotkey when Lock-under-cursor is not the [ + ] chord
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
 #endif
 
 // All configurable global keybinds (editable in host Settings, persisted under HKCU\Software\Limitless).
+// Window teleport is no longer a global keybind (Island TELEPORT / touchscreen chord only).
 static constexpr int KB_DISPLAY_LOCK = 0;
-static constexpr int KB_WINDOW_TELEPORT = 1;
-static constexpr int KB_LOCK_LAPTOP = 2;
-static constexpr int KB_LOCK_TABLET = 3;
-static constexpr int KB_LOCK_CURSOR = 4;
-static constexpr int KB_COUNT = 5;
+static constexpr int KB_LOCK_LAPTOP = 1;
+static constexpr int KB_LOCK_TABLET = 2;
+static constexpr int KB_LOCK_CURSOR = 3;
+static constexpr int KB_COUNT = 4;
 struct KeybindDef {
     int id;
     const char* regName;
@@ -764,14 +763,13 @@ struct KeybindDef {
 };
 static const KeybindDef kKeybindDefs[KB_COUNT] = {
     {kDisplayLockHotkeyId, "displayLockKey", "DISPLAY LOCK TOGGLE", "Toggle display lock on the display under the cursor (also unlocks)", "Ctrl+Alt+L"},
-    {kTeleportHotkeyId, "teleportHotkey", "WINDOW TELEPORT", "Move the focused window to the other display", "Ctrl+Alt+T"},
     {kDisplayLockLaptopHotkeyId, "lockLaptopKey", "LOCK LAPTOP DISPLAY", "Clip the cursor to the Laptop / primary display", "Ctrl+["},
     {kDisplayLockTabletHotkeyId, "lockTabletKey", "LOCK TABLET DISPLAY", "Clip the cursor to the Tablet / VDD display", "Ctrl+]"},
     {kDisplayLockChordHotkeyId, "lockCursorKey", "LOCK DISPLAY UNDER CURSOR", "Default [ + ] bracket chord; click to record any other shortcut", "[ + ]"},
 };
 static std::mutex g_kbMu;
-static std::string g_kbLabel[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+Alt+T", "Ctrl+[", "Ctrl+]", "[ + ]"};
-static std::string g_kbSpec[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+Alt+T", "Ctrl+[", "Ctrl+]", "[ + ]"};
+static std::string g_kbLabel[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+[", "Ctrl+]", "[ + ]"};
+static std::string g_kbSpec[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+[", "Ctrl+]", "[ + ]"};
 static std::atomic<bool> g_kbOk[KB_COUNT]{};
 static std::atomic<bool> g_kbChordMode{true};
 
@@ -2279,9 +2277,9 @@ static void windowAnimThread() {
     g_winAnimActive.store(0);
 }
 
-// Window teleport: move the currently focused app/game window to the other display (Laptop <-> Tablet),
-// preserving maximized/normal state, approximate relative position and proportions. The window stays
-// active/foreground; cursor, display lock and other windows are untouched. Returns true on success.
+// Window teleport/swap: move windows between Laptop and Tablet displays preserving maximized/normal
+// state, approximate relative position/proportions and per-monitor DPI scaling. Cursor, display lock
+// and other windows are untouched.
 static bool isShellTeleportWindow(HWND h) {
     wchar_t cls[64] = {};
     if (!h || !GetClassNameW(h, cls, 63)) return true;
@@ -2312,74 +2310,186 @@ static bool isTeleportableAppWindow(HWND h) {
     return true;
 }
 
-static HWND lastTeleportableAppWindow() {
+static std::atomic<uintptr_t> g_displayCurrentHwnd[3]{}; // 1=Laptop/primary, 2=Tablet/VDD; 0=desktop
+static std::atomic<int> g_displayCurrentInit[3]{};
+
+static int teleportDisplayKindOfWindow(HWND h) {
+    if (!h || !IsWindow(h)) return 0;
+    RECT r{};
+    if (!GetWindowRect(h, &r)) return 0;
+    POINT c{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+    HMONITOR hm = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
+    if (!hm) return 0;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return 0;
+    std::string dev = wideToUtf8Small(mi.szDevice);
+    DisplayTarget tab, lap;
+    if (resolveTabletDisplay(tab) && _stricmp(dev.c_str(), tab.device.c_str()) == 0) return 2;
+    if (resolveLaptopDisplay(lap) && _stricmp(dev.c_str(), lap.device.c_str()) == 0) return 1;
+    return 0;
+}
+
+static bool teleportResolveDisplayByKind(int kind, DisplayTarget& dt) {
+    if (kind == 1) return resolveLaptopDisplay(dt);
+    if (kind == 2) return resolveTabletDisplay(dt);
+    return false;
+}
+
+static const char* teleportDisplayName(int kind) {
+    return kind == 1 ? "Laptop" : (kind == 2 ? "Tablet" : "Other");
+}
+
+static HWND teleportTopmostVisibleAppOnDisplay(int kind, HWND exclude) {
     for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
-        if (isTeleportableAppWindow(h)) return h;
+        if (h == exclude) continue;
+        if (!isTeleportableAppWindow(h)) continue;
+        if (teleportDisplayKindOfWindow(h) == kind) return h;
     }
     return nullptr;
 }
 
-static bool teleportFocusedWindow(std::string& msg) {
-    HWND fg = GetForegroundWindow();
-    if (!fg || !IsWindow(fg)) { msg = "no foreground window"; return false; }
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    if (!isTeleportableAppWindow(fg)) {
-        // If the user is in the Limitless console (or on the desktop/taskbar, or the focused window is
-        // minimized/tool/owned), fall back to the most recent real app window tracked by the cursor thread,
-        // then to the topmost visible app in Z order.
-        HWND alt = (HWND)g_lastAppFg.load();
-        if (!isTeleportableAppWindow(alt)) alt = lastTeleportableAppWindow();
-        if (!alt) {
-            if (fg == g_hwnd || pid == GetCurrentProcessId()) msg = "focused window is the Limitless console";
-            else if (isShellTeleportWindow(fg)) msg = "no app window focused";
-            else if (!IsWindowVisible(fg) || IsIconic(fg)) msg = "focused window is minimized";
-            else msg = "no app window to teleport";
-            return false;
-        }
-        fg = alt;
-        GetWindowThreadProcessId(fg, &pid);
+static HWND teleportableAppFromRoot(HWND root) {
+    if (!root) return nullptr;
+    if (isTeleportableAppWindow(root)) return root;
+    HWND owner = GetWindow(root, GW_OWNER);
+    for (int i = 0; i < 6 && owner; i++) {
+        if (isTeleportableAppWindow(owner)) return owner;
+        owner = GetWindow(owner, GW_OWNER);
     }
+    return nullptr;
+}
+
+static HWND teleportWindowAtPoint(POINT pt) {
+    HWND under = WindowFromPoint(pt);
+    if (!under) return nullptr;
+    HWND root = GetAncestor(under, GA_ROOT);
+    if (!root) root = under;
+    std::wstring cls = windowClassName(root);
+    if (cls == L"Progman" || cls == L"WorkerW") return nullptr;
+    if (isShellTeleportWindow(root)) return nullptr;
+    return teleportableAppFromRoot(root);
+}
+
+static void noteDisplayCurrentWindow(int kind, HWND h) {
+    if (kind < 1 || kind > 2) return;
+    g_displayCurrentHwnd[kind].store((uintptr_t)h);
+    g_displayCurrentInit[kind].store(1);
+}
+
+static void noteDisplayCurrentFromClick(POINT pt, bool isDesktop) {
+    DisplayTarget dt;
+    if (!resolveDisplayAtPoint(pt, dt) || dt.kind < 1 || dt.kind > 2) return;
+    int kind = dt.kind;
+    if (isDesktop) {
+        noteDisplayCurrentWindow(kind, nullptr);
+        return;
+    }
+    HWND under = WindowFromPoint(pt);
+    if (!under) return;
+    HWND root = GetAncestor(under, GA_ROOT);
+    if (!root) root = under;
+    std::wstring cls = windowClassName(root);
+    if (cls == L"Progman" || cls == L"WorkerW") {
+        noteDisplayCurrentWindow(kind, nullptr);
+        return;
+    }
+    if (isShellTeleportWindow(root)) return; // taskbar/Start/overlay clicks wait for foreground change
+    HWND app = teleportableAppFromRoot(root);
+    if (app) noteDisplayCurrentWindow(kind, app);
+}
+
+static void noteForegroundWindowForDisplay(HWND fg) {
+    if (!isTeleportableAppWindow(fg)) return;
+    int kind = teleportDisplayKindOfWindow(fg);
+    if (kind >= 1 && kind <= 2) noteDisplayCurrentWindow(kind, fg);
+}
+
+static HWND currentWindowOnDisplay(int kind) {
+    if (kind < 1 || kind > 2) return nullptr;
+    HWND tracked = (HWND)g_displayCurrentHwnd[kind].load();
+    bool init = g_displayCurrentInit[kind].load() != 0;
+    if (init && tracked) {
+        if (IsWindow(tracked) && isTeleportableAppWindow(tracked) && teleportDisplayKindOfWindow(tracked) == kind)
+            return tracked;
+        // stale tracked window (closed/minimized/moved): fall through to topmost visible window
+    } else if (init && !tracked) {
+        return nullptr; // explicitly on home desktop
+    }
+    HWND top = teleportTopmostVisibleAppOnDisplay(kind, nullptr);
+    if (top) {
+        noteDisplayCurrentWindow(kind, top);
+        return top;
+    }
+    if (!init) noteDisplayCurrentWindow(kind, nullptr);
+    return nullptr;
+}
+
+struct PreparedTeleport {
+    HWND hwnd = nullptr;
+    WindowTargetPlan plan;
+    RECT from{};
+    int srcKind = 0;
+    int dstKind = 0;
+    bool zoomed = false;
+    int nx = 0, ny = 0, nw = 0, nh = 0;
+    std::string title;
+};
+
+static std::string teleportShortTitle(HWND h) {
+    wchar_t title[160] = {};
+    GetWindowTextW(h, title, 159);
+    std::string t8 = wideToUtf8Small(title);
+    if (t8.size() > 48) t8 = t8.substr(0, 45) + "...";
+    return t8.empty() ? std::string("window") : t8;
+}
+
+static bool buildPreparedTeleport(HWND fg, int destKind, PreparedTeleport& out, std::string& err) {
+    if (!fg || !IsWindow(fg)) { err = "no window"; return false; }
+    if (!isTeleportableAppWindow(fg)) { err = "window cannot be teleported (owned/tool/minimized/hidden/host)"; return false; }
+    if (destKind != 1 && destKind != 2) { err = "invalid target display"; return false; }
     HMONITOR srcHm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
     MONITORINFOEXW srcMi{};
     srcMi.cbSize = sizeof(srcMi);
-    if (!srcHm || !GetMonitorInfoW(srcHm, &srcMi)) { msg = "source display unavailable"; return false; }
-    DisplayTarget tab, lap;
-    if (!resolveTabletDisplay(tab) || !resolveLaptopDisplay(lap)) { msg = "display topology unavailable"; return false; }
-    std::string srcDev = wideToUtf8Small(srcMi.szDevice);
-    bool onTablet = _stricmp(srcDev.c_str(), tab.device.c_str()) == 0;
-    bool onLaptop = _stricmp(srcDev.c_str(), lap.device.c_str()) == 0;
-    const DisplayTarget& dst = onTablet ? lap : tab;
+    if (!srcHm || !GetMonitorInfoW(srcHm, &srcMi)) { err = "source display unavailable"; return false; }
+    int srcKind = teleportDisplayKindOfWindow(fg);
+    if (srcKind == 0) { err = "window is not on Laptop/Tablet display"; return false; }
+    if (srcKind == destKind) { err = std::string("window already on ") + teleportDisplayName(destKind); return false; }
+    DisplayTarget dst;
+    if (!teleportResolveDisplayByKind(destKind, dst)) { err = "target display unavailable"; return false; }
     HMONITOR dstHm = MonitorFromPoint(POINT{(dst.rect.left + dst.rect.right) / 2, (dst.rect.top + dst.rect.bottom) / 2},
                                       MONITOR_DEFAULTTONEAREST);
     MONITORINFOEXW dstMi{};
     dstMi.cbSize = sizeof(dstMi);
-    if (!dstHm || !GetMonitorInfoW(dstHm, &dstMi)) { msg = "target display unavailable"; return false; }
-    if (dstHm == srcHm) { msg = std::string("window already on ") + (onTablet ? "Tablet" : "Laptop") + " (single display?)"; return false; }
+    if (!dstHm || !GetMonitorInfoW(dstHm, &dstMi)) { err = "target display unavailable"; return false; }
+    if (dstHm == srcHm) { err = "single display topology"; return false; }
     BOOL cloaked = FALSE;
     if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
-        msg = "focused window is cloaked";
+        err = "window is cloaked";
         return false;
     }
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);
-    if (!GetWindowPlacement(fg, &wp)) { msg = "window placement unavailable"; return false; }
+    if (!GetWindowPlacement(fg, &wp)) { err = "window placement unavailable"; return false; }
     bool zoomed = IsZoomed(fg) != FALSE || wp.showCmd == SW_SHOWMAXIMIZED;
     RECT wr{};
-    if (!GetWindowRect(fg, &wr)) { msg = "window rect unavailable"; return false; }
+    if (!GetWindowRect(fg, &wr)) { err = "window rect unavailable"; return false; }
     RECT ref = (zoomed && wp.rcNormalPosition.right > wp.rcNormalPosition.left && wp.rcNormalPosition.bottom > wp.rcNormalPosition.top)
                    ? wp.rcNormalPosition : wr;
     RECT srcWork = srcMi.rcWork, dstWork = dstMi.rcWork;
     int srcW = srcWork.right - srcWork.left, srcH = srcWork.bottom - srcWork.top;
     int dstW = dstWork.right - dstWork.left, dstH = dstWork.bottom - dstWork.top;
-    if (srcW < 100 || srcH < 100 || dstW < 100 || dstH < 100) { msg = "invalid monitor work area"; return false; }
+    if (srcW < 100 || srcH < 100 || dstW < 100 || dstH < 100) { err = "invalid monitor work area"; return false; }
     int refW = ref.right - ref.left, refH = ref.bottom - ref.top;
     if (refW < 200 || refH < 120) {
         ref = wr;
         refW = ref.right - ref.left;
         refH = ref.bottom - ref.top;
     }
-    if (refW < 120 || refH < 80) { refW = std::min(1100, dstW); refH = std::min(720, dstH); ref.left = srcWork.left + (srcW - refW) / 2; ref.top = srcWork.top + (srcH - refH) / 2; }
+    if (refW < 120 || refH < 80) {
+        refW = std::min(1100, dstW); refH = std::min(720, dstH);
+        ref.left = srcWork.left + (srcW - refW) / 2; ref.top = srcWork.top + (srcH - refH) / 2;
+    }
     double cxFrac = ((ref.left + ref.right) * 0.5 - srcWork.left) / (double)srcW;
     double cyFrac = ((ref.top + ref.bottom) * 0.5 - srcWork.top) / (double)srcH;
     cxFrac = std::clamp(cxFrac, 0.08, 0.92);
@@ -2389,7 +2499,6 @@ static bool teleportFocusedWindow(std::string& msg) {
     double dpiScale = (srcDpi > 0 && dstDpi > 0) ? (double)dstDpi / (double)srcDpi : 1.0;
     int nw = std::min(std::max(1, (int)std::lround(refW * dpiScale)), dstW);
     int nh = std::min(std::max(1, (int)std::lround(refH * dpiScale)), dstH);
-    // For maximized windows preserve the normal size proportionally when it does not fit the target.
     if (zoomed) {
         double wFrac = std::clamp(refW / (double)srcW, 0.25, 1.0);
         double hFrac = std::clamp(refH / (double)srcH, 0.25, 1.0);
@@ -2426,25 +2535,107 @@ static bool teleportFocusedWindow(std::string& msg) {
     } else {
         plan.visibleTo = newNormal;
     }
-    if (!submitWindowMoveAnimation(fg, plan, wr, 0, "teleport", 300000000ULL)) {
-        msg = "window teleport failed";
-        llog("window teleport: FAILED submit hwnd=" + std::to_string((uintptr_t)fg));
-        return false;
-    }
-    if (GetForegroundWindow() != fg) SetForegroundWindow(fg);
-    wchar_t title[160] = {};
-    GetWindowTextW(fg, title, 159);
-    std::string t8 = wideToUtf8Small(title);
-    if (t8.size() > 48) t8 = t8.substr(0, 45) + "...";
-    const char* targetName = onTablet ? "Laptop" : "Tablet";
-    msg = std::string("teleported '") + (t8.empty() ? std::string("window") : t8) + "' to " + targetName +
-          (zoomed ? " (maximized)" : " (windowed)");
-    llog("window teleport: '" + t8 + "' " + (onTablet ? "Tablet" : (onLaptop ? "Laptop" : "Other")) + " -> " + targetName +
-         " zoomed=" + std::to_string((int)zoomed) + " normal=" + std::to_string(nx) + "," + std::to_string(ny) + "," +
-         std::to_string(nx + nw) + "," + std::to_string(ny + nh));
+    out = PreparedTeleport{};
+    out.hwnd = fg;
+    out.plan = plan;
+    out.from = wr;
+    out.srcKind = srcKind;
+    out.dstKind = destKind;
+    out.zoomed = zoomed;
+    out.nx = nx; out.ny = ny; out.nw = nw; out.nh = nh;
+    out.title = teleportShortTitle(fg);
     return true;
 }
 
+static bool submitPreparedTeleport(PreparedTeleport& tp, const char* why) {
+    return submitWindowMoveAnimation(tp.hwnd, tp.plan, tp.from, 0, why, 300000000ULL);
+}
+
+static bool teleportSingleWindowTo(HWND target, int destKind, const char* why, std::string& msg) {
+    PreparedTeleport tp;
+    std::string err;
+    if (!buildPreparedTeleport(target, destKind, tp, err)) {
+        msg = err;
+        llog(std::string("window teleport: FAILED ") + err);
+        return false;
+    }
+    if (!submitPreparedTeleport(tp, why)) {
+        msg = "window teleport failed";
+        llog("window teleport: FAILED submit hwnd=" + std::to_string((uintptr_t)target));
+        return false;
+    }
+    noteDisplayCurrentWindow(tp.dstKind, tp.hwnd);
+    HWND fallback = teleportTopmostVisibleAppOnDisplay(tp.srcKind, tp.hwnd);
+    noteDisplayCurrentWindow(tp.srcKind, fallback);
+    if (GetForegroundWindow() != tp.hwnd) SetForegroundWindow(tp.hwnd);
+    const char* targetName = teleportDisplayName(tp.dstKind);
+    msg = std::string("teleported '") + tp.title + "' to " + targetName + (tp.zoomed ? " (maximized)" : " (windowed)");
+    llog("window teleport: '" + tp.title + "' " + teleportDisplayName(tp.srcKind) + " -> " + targetName +
+         " zoomed=" + std::to_string((int)tp.zoomed) + " normal=" + std::to_string(tp.nx) + "," + std::to_string(tp.ny) + "," +
+         std::to_string(tp.nx + tp.nw) + "," + std::to_string(tp.ny + tp.nh) + " (" + (why ? why : "") + ")");
+    return true;
+}
+
+static bool teleportWindowUnderCursor(POINT pt, int destKind, const char* why, std::string& msg) {
+    HWND target = teleportWindowAtPoint(pt);
+    if (!target) {
+        msg = "no app window under cursor";
+        llog(std::string("window teleport chord: no app window under cursor (") + (why ? why : "") + ")");
+        return false;
+    }
+    bool ok = teleportSingleWindowTo(target, destKind, why, msg);
+    llog(std::string("window teleport chord: ") + (ok ? "ok " : "failed ") + msg);
+    return ok;
+}
+
+// Island TELEPORT action: swap the current window on Laptop with the current window on Tablet.
+// A display on its home desktop swaps with the other display's window; both desktops = no-op.
+static bool swapDisplayWindows(std::string& msg) {
+    HWND lap = currentWindowOnDisplay(1);
+    HWND tab = currentWindowOnDisplay(2);
+    if (lap && !isTeleportableAppWindow(lap)) lap = nullptr;
+    if (tab && !isTeleportableAppWindow(tab)) tab = nullptr;
+    if (lap && tab && lap == tab) {
+        if (teleportDisplayKindOfWindow(lap) == 1) tab = nullptr;
+        else lap = nullptr;
+    }
+    if (!lap && !tab) {
+        msg = "both displays are on the home desktop; nothing to swap";
+        llog("window swap: no-op (both displays on desktop)");
+        return true;
+    }
+    PreparedTeleport pLap, pTab;
+    std::string err;
+    if (lap && !buildPreparedTeleport(lap, 2, pLap, err)) {
+        msg = "window swap failed: " + err;
+        llog("window swap: FAILED laptop window '" + teleportShortTitle(lap) + "': " + err);
+        return false;
+    }
+    if (tab && !buildPreparedTeleport(tab, 1, pTab, err)) {
+        msg = "window swap failed: " + err;
+        llog("window swap: FAILED tablet window '" + teleportShortTitle(tab) + "': " + err);
+        return false;
+    }
+    if (lap && !submitPreparedTeleport(pLap, "swap")) {
+        msg = "window swap failed (laptop window)";
+        llog("window swap: FAILED submit laptop window hwnd=" + std::to_string((uintptr_t)lap));
+        return false;
+    }
+    if (tab && !submitPreparedTeleport(pTab, "swap")) {
+        msg = "window swap failed (tablet window)";
+        llog("window swap: FAILED submit tablet window hwnd=" + std::to_string((uintptr_t)tab));
+        return false;
+    }
+    noteDisplayCurrentWindow(1, tab ? tab : nullptr);
+    noteDisplayCurrentWindow(2, lap ? lap : nullptr);
+    std::string lapTitle = lap ? pLap.title : "Desktop";
+    std::string tabTitle = tab ? pTab.title : "Desktop";
+    msg = std::string("swapped ") + (lap ? ("'" + lapTitle + "'") : "Desktop") + " <-> " +
+          (tab ? ("'" + tabTitle + "'") : "Desktop");
+    llog("window swap: laptop '" + lapTitle + "' -> Tablet" + (lap ? " [" + std::to_string(pLap.nx) + "," + std::to_string(pLap.ny) + "," + std::to_string(pLap.nx + pLap.nw) + "," + std::to_string(pLap.ny + pLap.nh) + "]" : "") +
+         "; tablet '" + tabTitle + "' -> Laptop" + (tab ? " [" + std::to_string(pTab.nx) + "," + std::to_string(pTab.ny) + "," + std::to_string(pTab.nx + pTab.nw) + "," + std::to_string(pTab.ny + pTab.nh) + "]" : ""));
+    return true;
+}
 // ---------------------------------------------------------------------------- click classification (UIA)
 enum class ClickKind { None, App, TaskbarApp, TaskbarUnknown, TaskbarLauncher, TaskbarOther, ShellOverlay, Desktop };
 
@@ -3591,6 +3782,7 @@ static void windowPlacementThread() {
             lastProcessedClickNs = clickNs;
             POINT cp{g_lastClick.x.load(), g_lastClick.y.load()};
             g_clickCtx = classifyClick(clickNs, cp, lastFg, uia);
+            noteDisplayCurrentFromClick(cp, g_clickCtx.kind == ClickKind::Desktop);
         }
         // Escape dismisses shell overlays/menus. Cancel the prior click's placement intent so the
         // foreground returning to the app underneath an overlay never moves it or leaks to a later
@@ -7268,7 +7460,7 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
     } else if (op == "window_teleport") {
         if (!noArgs()) msg = "window_teleport blocked: invalid args";
         else {
-            ok = teleportFocusedWindow(msg);
+            ok = swapDisplayWindows(msg);
             if (ok) setStatus("Window Teleport: " + msg);
             else setStatus("Window Teleport failed", msg);
         }
@@ -8296,6 +8488,15 @@ static uint8_t cursorShapeCode(HCURSOR h, const StdCursors& s) {
     if (h == s.no) return 12;
     return 0; // arrow / unknown custom cursor
 }
+static bool teleportClickChordDown() {
+    if (!(GetAsyncKeyState(VK_CONTROL) & 0x8000)) return false;
+    if (!(GetAsyncKeyState(VK_SHIFT) & 0x8000)) return false;
+    if (!(GetAsyncKeyState(VK_OEM_3) & 0x8000)) return false; // Ctrl+Shift+` / ~ (OEM_3)
+    if (GetAsyncKeyState(VK_MENU) & 0x8000) return false;
+    if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) return false;
+    return true;
+}
+
 static void cursorSenderThread() {
 
     setCurrentThreadName(L"Cursor");    // Stream cursor coordinates at up to ~250 Hz (polled every 4 ms) while connected, so the tablet
@@ -8308,6 +8509,7 @@ static void cursorSenderThread() {
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     const StdCursors stdCursors = loadStdCursors();
     bool prevLButton = false;
+    bool prevRButton = false;
     bool prevCursorShown = true;
     bool prevBracketChord = false;
     bool prevEscape = false;
@@ -8327,7 +8529,10 @@ static void cursorSenderThread() {
             HWND fgNow = GetForegroundWindow();
             if (fgNow != lastFgTracked) {
                 lastFgTracked = fgNow;
-                if (isTeleportableAppWindow(fgNow)) g_lastAppFg.store((uintptr_t)fgNow);
+                if (isTeleportableAppWindow(fgNow)) {
+                    g_lastAppFg.store((uintptr_t)fgNow);
+                    noteForegroundWindowForDisplay(fgNow);
+                }
             }
         }
         {
@@ -8393,10 +8598,27 @@ static void cursorSenderThread() {
             ty = (int)std::clamp<LONG>(y - tabletRect.top, 0, rh - 1);
         };
         bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        bool rdown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
         const bool islandOpenNow = g_app.islandExpanded.load();
         if (ldown && !prevLButton && havePt) {
-            bool forwardNative = connectedNow && uiMode != 0 && !islandOpenNow && onTabletPt && !g_islandLeftSwallow.load();
-            if (forwardNative) {
+            // Ctrl+Shift+` + left click on the Tablet display: teleport the clicked window to Laptop.
+            bool chordHandled = false;
+            if (teleportClickChordDown()) {
+                DisplayTarget td;
+                if (resolveDisplayAtPoint(pt, td) && td.kind == 2) {
+                    std::string tmsg;
+                    bool ok = teleportWindowUnderCursor(pt, 1, "Ctrl+Shift+` left click", tmsg);
+                    g_clickInjectGuardNs.store(nowNs() + 350000000ULL);
+                    g_escapeNs.store(nowNs());
+                    if (ok) setStatus("Window Teleport: " + tmsg);
+                    else llog("window teleport chord: failed " + tmsg);
+                    chordHandled = true;
+                }
+            }
+            bool forwardNative = !chordHandled && connectedNow && uiMode != 0 && !islandOpenNow && onTabletPt && !g_islandLeftSwallow.load();
+            if (chordHandled) {
+                // window teleport already updated per-display current windows; suppress click routing.
+            } else if (forwardNative) {
                 int tx, ty;
                 nativeTouchCoords(pt.x, pt.y, tx, ty);
                 sendControlTouch(0, tx, ty);
@@ -8409,6 +8631,21 @@ static void cursorSenderThread() {
             }
         }
         prevLButton = ldown;
+        if (rdown && !prevRButton && havePt) {
+            // Ctrl+Shift+` + right click on the Laptop display: teleport the clicked window to Tablet.
+            if (teleportClickChordDown()) {
+                DisplayTarget td;
+                if (resolveDisplayAtPoint(pt, td) && td.kind == 1) {
+                    std::string tmsg;
+                    bool ok = teleportWindowUnderCursor(pt, 2, "Ctrl+Shift+` right click", tmsg);
+                    g_clickInjectGuardNs.store(nowNs() + 350000000ULL);
+                    g_escapeNs.store(nowNs());
+                    if (ok) setStatus("Window Teleport: " + tmsg);
+                    else llog("window teleport chord: failed " + tmsg);
+                }
+            }
+        }
+        prevRButton = rdown;
         if (nativeMouseDown) {
             if (!connectedNow || uiMode == 0 || islandOpenNow) {
                 if (connectedNow && uiMode != 0) sendControlTouch(2, nativeLastX, nativeLastY);
@@ -10055,7 +10292,7 @@ static void telemetryThread() {
         json += ",\"audio\":" + audioJson;
         json += ",\"immersive\":" + std::string(g_immersive.load() ? "true" : "false");
         json += ",\"displayLock\":{\"active\":" + std::string(dlActive ? "true" : "false") + ",\"target\":\"" + jsonEscape(lockTarget) + "\"}";
-        json += ",\"teleportKey\":\"" + jsonEscape(g_kbOk[KB_WINDOW_TELEPORT].load() ? keybindLabel(KB_WINDOW_TELEPORT) : std::string("")) + "\"";
+
         MediaSnapshot media = queryMedia(mediaMgr);
         {
             std::string key = media.valid ? (media.title + " | " + media.artist + " | " + media.status) : std::string("none");
@@ -10415,7 +10652,7 @@ static constexpr int kBtnThemeFirst = 125;
 static constexpr int kBtnKeybindFirst = 130;
 static bool g_showSettings = false;
 static int g_captureKb = -1;
-static std::string g_kbDraft[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+Alt+T", "Ctrl+[", "Ctrl+]", "[ + ]"};
+static std::string g_kbDraft[KB_COUNT] = {"Ctrl+Alt+L", "Ctrl+[", "Ctrl+]", "[ + ]"};
 static std::string g_settingsMsg;
 static bool g_settingsMsgOk = true;
 
@@ -11245,7 +11482,7 @@ static void uiRender() {
     }
 
     // ---------------------------------------------------------------- footer hint
-    drawText(L"ISLAND / CONTROL DECK -> WHITELISTED CONTROL RPC  |  WINDOW TELEPORT HOTKEY: " + widenStr(keybindLabel(KB_WINDOW_TELEPORT)),
+    drawText(L"ISLAND / CONTROL DECK -> WHITELISTED CONTROL RPC  |  WINDOW SWAP: ISLAND TELEPORT / CTRL+SHIFT+` + CLICK",
              D2D1::RectF(m, 916, w - 290, 940), g_fmtHint.Get(), bFaint.Get());
     drawText(L"EXPAND BEYOND THE LIMITS.", D2D1::RectF(w - 280, 916, w - m, 940), g_fmtHintR.Get(), bFaint.Get());
 
@@ -11584,15 +11821,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == kDisplayLockChordHotkeyId) {
                 handleDisplayLockChordHotkey();
                 InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (wp == kTeleportHotkeyId) {
-                std::thread([]() {
-                    std::string m;
-                    bool ok = teleportFocusedWindow(m);
-                    llog(std::string("window teleport hotkey: ") + (ok ? "ok " : "failed ") + m);
-                    if (ok) setStatus("Window Teleport: " + m);
-                    else setStatus("Window Teleport failed", m);
-                    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
-                }).detach();
             }
             return 0;
         case WM_DISPLAYCHANGE:

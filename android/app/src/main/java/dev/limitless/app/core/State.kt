@@ -63,7 +63,6 @@ object AppState {
     @Volatile var immersive: Boolean = false
     @Volatile var displayLockActive: Boolean = false
     @Volatile var displayLockTarget: String = ""
-    @Volatile var teleportKey: String = "Ctrl+Alt+T"
     /** Tablet panel brightness override (percent 1..100), applied to this fullscreen window. */
     @Volatile var tabletBrightness: Int = 50
     @Volatile var controlConnected: Boolean = false

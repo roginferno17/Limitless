@@ -114,7 +114,6 @@ object PcTelemetryStore {
             val immersive = o.bool("immersive") ?: false
             val lockActive = lock?.bool("active") ?: false
             val lockTarget = lock?.str("target")
-            val teleportKey = o.str("teleportKey")
             val mediaObj = o.optJSONObject("media")
             val mediaStatus = mediaObj?.str("status") ?: "none"
             val media = if (mediaObj == null || mediaStatus == "none" || mediaStatus == "closed") null else MediaInfo(
@@ -146,7 +145,6 @@ object PcTelemetryStore {
             AppState.immersive = immersive
             AppState.displayLockActive = lockActive
             AppState.displayLockTarget = lockTarget.orEmpty()
-            if (!teleportKey.isNullOrEmpty()) AppState.teleportKey = teleportKey
         } catch (_: Throwable) {
             latest = null // never keep silently stale telemetry on malformed input
         }
