@@ -1717,3 +1717,28 @@ The first UI pass read as generic dark-dashboard AI output (navy cards, 1 px blu
 ### Notes
 - Manual experiments confirmed `SPI_SETWORKAREA` with `SPIF_SENDCHANGE` while the taskbar exists causes Explorer to immediately reassert the taskbar work area; `flags=0` is required to expand while hidden, and `SPIF_SENDCHANGE` works for restoring smaller work area when the taskbar is shown again.
 - Existing maximized windows do not automatically resize when only the work area changes; explicit padding-preserving `SetWindowPos` solves this without toggling maximize state or stealing focus.
+
+## 2026-12-16 - Session 51 (iPhone-style volume & brightness sliders)
+
+### Request
+- Volume and brightness sliders should match iPhone theme completely.
+
+### Implementation
+- **Shared slider (`android/.../ui/Theme.kt`)**: rewrote `Art.slider` from crimson-gradient track + protruding white circular knob to an iPhone Control Center-style thick capsule: soft drop shadow, dark translucent glass capsule track with concave inner shading and hairline rim, white filled capsule growing from the left (rounded cap, no separate knob, subtle gloss, press glow), adaptive inline icon at the left end that switches from white to dark ink once the white fill reaches it (dimmed while muted), and a light-card variant for the cream Tablet card. Still returns the anchor x.
+- **Deck (`android/.../ui/DashboardView.kt`)**: Master Audio track is now 36 design px tall (`top+128..164`) with inline `VOLUME`/`MUTE` icon and pressed state; the light TABLET card brightness track is 36 design px (`top+122..158`) with inline sun icon, `lightCard=true`, pressed state and hit rects updated; divider moved to `top+176` and metadata rows to `startY=top+204`, `step=29` so TEMPERATURE/CURRENT/REFRESH/STREAM clear the taller capsule.
+- **Island (`android/.../ui/IslandView.kt`)**: master/brightness tracks are 36 design px (`top+45..79`) with inline icons; Island slider cards no longer draw a duplicate header icon (label moves to `card.left+22`) and pass pressed state from the active drag; app mixer track is 16 design px (`top+38..54`) with pressed state. Hit rects (`top+44..82` on slider cards, app `top+36..bottom-2`) remain aligned with the track geometry.
+- **Version bump**: Android 0.3.6 / versionCode 8 (`build.gradle`, `Proto.kt`), host `kTabletAppVersionCode = 8` and handshake `"0.3.6"` (`limitless.cpp`). No protocol/RPC or host video changes.
+
+### Verified
+- **Build/package**: `gradlew.bat assembleDebug` clean; full `windows\package.ps1` -> `dist\Limitless.exe` **15,199,744 bytes (14.50 MB)** and APK **3,399,714 bytes** (versionCode 8 / 0.3.6); host `/W4` build clean.
+- **Auto-update**: startup log `tablet app outdated (versionCode 7); installing bundled APK versionCode=8` -> `tablet app installed from bundled APK`; `dumpsys package dev.limitless.app` shows `versionCode=8`, `versionName=0.3.6`; control connected and streaming resumed.
+- **Visual (2560x1600 tablet screenshots)**: confirmed iPhone-style dark glass capsule track + white filled capsule + inline icon on Deck Master Audio (0% muted, 63% mid-drag) and light Tablet card brightness (55%, 75%, 100%), Island Master/Brightness (0%, 52%, 70%, 99%, 100%) and expanded App Audio Mixer (100%, 46%); layouts fit without clipping and Deck metadata rows clear the divider.
+- **Interaction (tablet touch via `adb -s dd5697a0 shell input swipe/tap`)**: Deck brightness drag 55->75 then tap 100%; Deck master drag -> 38/47/55/63 then swipe back to 0 (`deck exec: set_volume`/`deck result` logged); Island hover-expand master swipe -> 52 then tap -> 2 -> 0, brightness swipe -> 70 then tap 100; expanded mixer app slider drag 100->55/50/46 then tap 100 (`set_app_volume ok=1 app 9068 volume 100`); Island and Deck percentages stayed in sync.
+- **Streaming sanity**: after switching back to Display, host stats sentFps 114.2-117.2 / tablet presented 114.7-117.2 fps, **0 drops**, E2E ~36 ms at adaptive target 40 Mbps; steady-state sample on the same desktop later ran ~103-106 fps / **0 drops** / E2E 42-49 ms after the adaptive ladder downshifted to 25 Mbps (it cycled 40->25->40 as designed); 2560x1600@120 NVENC HEVC under normal Auto Lite armed path (AC + dGPU).
+- **Docs**: updated `README.md`, `ARCHITECTURE.md`, `PIPELINE.md`, `protocol/protocol.md`, `PROGRESS.md`, `BENCHMARKS.md`.
+
+### Final state
+- Packaged `dist\Limitless.exe` running, tablet 0.3.6/versionCode 8, Display mode streaming ~103-117 fps / 0 drops (adaptive 25/40 Mbps), master volume 0% muted, app volumes 100%, brightness 100%, Island collapsed, immersive OFF, USB2 Auto Lite armed (AC + dGPU normal path).
+
+### Notes
+- UI-only Android change; no extra tablet permissions/debloat/system changes, no protocol changes, no silent codec/frame-rate fallbacks.

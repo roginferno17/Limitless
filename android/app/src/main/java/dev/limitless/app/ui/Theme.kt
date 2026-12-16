@@ -270,47 +270,94 @@ object Art {
     }
 
     /**
-     * Custom dark slider: recessed track, crimson gradient fill and a crisp white knob with soft halo.
-     * `track` is the full hit track; frac is 0..1. Returns the knob center x.
+     * iPhone Control Center style slider: thick glass capsule track, white filled capsule (no
+     * separate knob), soft glow/gloss, and an adaptive icon inside the left end. Used for master
+     * volume / brightness / app volume sliders across Deck and Island.
      */
-    fun slider(c: Canvas, track: RectF, frac: Float, u: Float, active: Boolean = true, dim: Boolean = false): Float {
+    fun slider(
+        c: Canvas, track: RectF, frac: Float, u: Float,
+        active: Boolean = true, dim: Boolean = false,
+        icon: Int = 0, pressed: Boolean = false, lightCard: Boolean = false
+    ): Float {
         val f = frac.coerceIn(0f, 1f)
         val h = track.height()
-        val cy = track.centerY()
         val rad = h / 2f
+        val cy = track.centerY()
+        // soft drop shadow under the glass capsule
         fill.shader = null
         fill.alpha = 255
-        fill.color = if (dim) 0xFF241A1F.toInt() else 0xFF2B1E24.toInt()
+        fill.color = 0x55000000
+        c.drawRoundRect(RectF(track.left, track.top + 2.0f * u, track.right, track.bottom + 3.0f * u), rad, rad, fill)
+        // iOS-style dark translucent capsule track with concave inner shading
+        fill.shader = LinearGradient(
+            0f, track.top, 0f, track.bottom,
+            intArrayOf(if (lightCard) 0xFF221C1F.toInt() else 0xFF211B1E.toInt(),
+                if (lightCard) 0xFF3A3134.toInt() else 0xFF3B3236.toInt()),
+            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.alpha = if (dim) 199 else 255
         c.drawRoundRect(track, rad, rad, fill)
-        val knobR = (h * 0.42f + 7f * u).coerceAtLeast(9f * u)
-        val kx = track.left + knobR * 0.2f + (track.width() - knobR * 0.4f) * f
-        val fillR = RectF(track.left, track.top, maxOf(track.left + h, kx), track.bottom)
-        if (f > 0.001f) {
-            if (active && !dim) {
-                fill.shader = LinearGradient(
-                    track.left, cy, track.right, cy,
-                    intArrayOf(Palette.ACCENT, Palette.ACCENT_BRIGHT, Palette.BURGUNDY_BRIGHT),
-                    floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP
-                )
-                fill.alpha = 255
-                c.drawRoundRect(fillR, rad, rad, fill)
-                fill.shader = null
-            } else {
-                fill.color = if (dim) 0xFF4A3A41.toInt() else 0xFFB0002C.toInt()
-                c.drawRoundRect(fillR, rad, rad, fill)
-            }
+        fill.shader = null
+        fill.alpha = 255
+        c.save()
+        val clip = Path()
+        clip.addRoundRect(track, rad, rad, Path.Direction.CW)
+        c.clipPath(clip)
+        fill.shader = LinearGradient(0f, track.top, 0f, track.top + h * 0.55f,
+            intArrayOf(0x66000000, 0x00000000), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
+        c.drawRect(track.left, track.top, track.right, track.top + h * 0.55f, fill)
+        fill.shader = LinearGradient(0f, track.bottom - h * 0.35f, 0f, track.bottom,
+            intArrayOf(0x00000000, 0x22FFFFFF), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
+        c.drawRect(track.left, track.bottom - h * 0.35f, track.right, track.bottom, fill)
+        fill.shader = null
+        // white filled capsule: grows from left with rounded cap; no protruding knob
+        val fillW = if (f > 0.002f) maxOf(h, track.width() * f).coerceAtMost(track.width()) else 0f
+        if (fillW > 0f) {
+            val fr = RectF(track.left, track.top, track.left + fillW, track.bottom)
+            fill.color = if (dim) 0x2EFFFFFF else if (pressed) 0x4AFFFFFF else 0x30FFFFFF
+            c.drawRoundRect(RectF(fr.left - 2f * u, fr.top - 1.5f * u, fr.right + 2f * u, fr.bottom + 1.5f * u),
+                rad + 2f * u, rad + 2f * u, fill)
+            fill.shader = LinearGradient(
+                0f, track.top, 0f, track.bottom,
+                intArrayOf(0xFFFFFFFF.toInt(), 0xFFF7F6F8.toInt(), 0xFFE3E2E6.toInt()),
+                floatArrayOf(0f, 0.52f, 1f), Shader.TileMode.CLAMP
+            )
+            fill.alpha = if (dim) 153 else 255
+            c.drawRoundRect(fr, rad, rad, fill)
+            fill.shader = null
+            fill.alpha = 255
+            fill.shader = LinearGradient(0f, fr.top, 0f, fr.bottom,
+                intArrayOf(0x55FFFFFF, 0x00FFFFFF), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
+            val hi = 1.6f * u
+            c.drawRoundRect(RectF(fr.left + hi, fr.top + hi, fr.right - hi, fr.bottom - hi),
+                (rad - hi).coerceAtLeast(1f), (rad - hi).coerceAtLeast(1f), fill)
+            fill.shader = null
         }
-        // knob halo + white knob
-        fill.color = 0x33FFFFFF
-        c.drawCircle(kx, cy, knobR + 4f * u, fill)
-        fill.color = 0x66000000
-        c.drawCircle(kx, cy + 2.0f * u, knobR, fill)
-        fill.color = if (dim) 0xFF9C8F94.toInt() else Palette.TEXT
-        c.drawCircle(kx, cy, knobR, fill)
-        stroke.color = 0x24FFFFFF
+        c.restore()
+        // hairline rim
+        stroke.pathEffect = null
+        stroke.color = if (lightCard) 0x3DFFFFFF else 0x36FFFFFF
+        stroke.strokeWidth = 1.1f * u
+        c.drawRoundRect(track, rad, rad, stroke)
+        stroke.color = 0x22FFFFFF
         stroke.strokeWidth = 1.0f * u
-        c.drawCircle(kx, cy, track.height() * 0.5f, stroke)
-        return kx
+        val inset = 1.0f * u
+        c.drawRoundRect(RectF(track.left + inset, track.top + inset, track.right - inset, track.bottom - inset),
+            (rad - inset).coerceAtLeast(1f), (rad - inset).coerceAtLeast(1f), stroke)
+        // icon inside left end; turns dark ink when covered by the white fill (like iOS Control Center)
+        if (icon != 0) {
+            val isz = (h * 0.46f).coerceIn(10f * u, 24f * u)
+            val icx = track.left + h * 0.56f
+            val covered = fillW > icx - track.left - isz * 0.55f
+            val col = when {
+                covered && dim -> 0x991A1518.toInt()
+                covered -> 0xFF1A1518.toInt()
+                dim -> 0x66FFFFFF
+                else -> 0xCCFFFFFF.toInt()
+            }
+            Icons.draw(c, icon, icx, cy, isz, col, (1.9f * u).coerceAtLeast(1f))
+        }
+        return track.left + track.width() * f
     }
 
     /** Small iOS-style switch used in Deck rows. */

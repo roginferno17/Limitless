@@ -154,7 +154,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.3.5 (versionCode 7; letterboxing added in 0.3.4/6) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.3.6 (versionCode 8; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms),
@@ -324,7 +324,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   accent glass states. Content: slim header (brand + live FPS/latency/battery or transient result), **two-tab glass
   mode switch DISPLAY / DECK** (the only mode switcher on the tablet), two compact glass slider cards (Master Volume
   with mute disc + MIX toggle, wired to the real Windows endpoint via `set_volume`/`set_mute` + `AudioLevel` 17;
-  Tablet Brightness local fullscreen window brightness 5-100% persisted), six compact quick tiles (LOCK, SHOT, CAM,
+  Tablet Brightness local fullscreen window brightness 5-100% persisted), both using the shared iPhone
+  Control Center-style capsule slider (dark glass track, white filled capsule, inline icon; Session 51), six compact quick tiles (LOCK, SHOT, CAM,
   AUDIO, TELEPORT, IMMERSIVE with real state) and expandable 2x2 glass App Audio Mixer (4 visible apps of up to 12,
   cached PNG icons, per-app slider + mute, `set_app_volume`/`set_app_mute`). Host knows activation zone + interactive
   rect (`IslandState`, re-sent via `onIslandGeometry` when the mixer toggles); while expanded the host installs
@@ -378,9 +379,10 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
   - inset bottom-right **APP AUDIO MIXER** cutout: white header pill, 3x3 pill grid with volume gradient fill,
     app name + %, active dot, outlined empty slots; horizontal drag sets per-app volume, tap toggles mute; up to 9
     sessions + N MORE;
-  - right column: link pill; overlapping stacked cards = **MASTER AUDIO** (volume %, mute disc, slider, knob capsule),
-    **DISPLAY** (compact LOCK + IMMERSIVE glass toggle buttons), light cream **TABLET** card (brightness slider,
-    battery/charging, temp/current/refresh/stream rows); bottom-right **MEDIA** player (album disc, source pill,
+  - right column: link pill; overlapping stacked cards = **MASTER AUDIO** (volume %, mute disc, iPhone-style
+    white-fill capsule slider with inline volume/mute icon, knob capsule),
+    **DISPLAY** (compact LOCK + IMMERSIVE glass toggle buttons), light cream **TABLET** card (36-px-tall brightness
+    capsule slider with sun icon, battery/charging, temp/current/refresh/stream rows); bottom-right **MEDIA** player (album disc, source pill,
     title/artist/album, seekable progress, fanned NEXT/PREV/PLAY-PAUSE cards);
   - footer echoes link state / action results / `EXPAND BEYOND THE LIMITS.`
 - All deck/tile/card controls are touch-interactive and PC-mouse-interactive; action results echo in the footer.
@@ -391,7 +393,7 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 7 / 0.3.5), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 8 / 0.3.6), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
@@ -408,12 +410,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 7, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 8, `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.3.5 / versionCode 7; handshake appVersion string updated to 0.3.5.
+  app version is 0.3.6 / versionCode 8; handshake appVersion string updated to 0.3.6.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
@@ -448,8 +450,10 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
 - **Android (`ui/Theme.kt`)**: `Art.background()` draws an obsidian vertical gradient, restrained burgundy radial
   glows, vignette and fine grain; `Art.panel()` draws layered dark instrument cards with black shadow, burgundy rim,
   hairline border, inner gradient and top highlight; `Art.inset()` dark nested surfaces; `Art.gradientPanel()`
-  draws the signature crimson -> burgundy gradient card; `Art.slider()` draws recessed dark tracks with crimson
-  gradient fill, halo and white knob; `Art.switch()` draws pill switches; `Art.mark()` is the infinity loop. Used
+  draws the signature crimson -> burgundy gradient card; `Art.slider()` draws iPhone Control Center-style thick
+  capsule sliders (soft shadow, dark translucent glass track with inner shading and rim, white filled capsule with
+  no separate knob, adaptive dark/white inline icon, press glow) used by Deck master/brightness, Island
+  master/brightness and Island app mixer (Session 51); `Art.switch()` draws pill switches; `Art.mark()` is the infinity loop. Used
   across `DashboardView` (Deck) and `IslandView` (liquid-glass panel/tiles/cards). `AppIcons` decodes/caches host-sent mixer PNG icons.
   `Icons` keeps only the icons actually drawn (PLAY added for the media player; dead branches removed in Session 42).
 - **Windows host (`limitless.cpp`)**: Direct2D console recolored to match: obsidian background with a subdued

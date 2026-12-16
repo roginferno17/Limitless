@@ -691,10 +691,12 @@ class DashboardView(context: Context) : View(context) {
             c.drawCircle(mcx, mcy, mr, Art.stroke)
         }
         Icons.draw(c, if (muted) Icons.MUTE else Icons.VOLUME, mcx, mcy, 25f * u, Palette.TEXT, 2.0f * u)
-        val track = RectF(x, top + 138f * u, right, top + 152f * u)
+        val track = RectF(x, top + 128f * u, right, top + 164f * u)
         masterTrack.set(track)
-        hits.add(Hit(K_MASTER_SLIDER, "master", RectF(x - 12f * u, top + 116f * u, right + 12f * u, top + 174f * u)))
-        Art.slider(c, track, if (known) vol / 100f else 0f, u, active = true, dim = muted)
+        hits.add(Hit(K_MASTER_SLIDER, "master", RectF(x - 10f * u, top + 112f * u, right + 10f * u, top + 172f * u)))
+        Art.slider(c, track, if (known) vol / 100f else 0f, u, active = true, dim = muted,
+            icon = if (muted) Icons.MUTE else Icons.VOLUME,
+            pressed = dragKind == 1 || pOf("master") > 0.05f)
     }
 
     private fun drawDeckDisplay(c: Canvas, g: DeckGeo, u: Float) {
@@ -774,12 +776,13 @@ class DashboardView(context: Context) : View(context) {
         val batSub = if (pct < 0) "BATTERY  N/A" else if (AppState.tabletCharging) "BATTERY  CHARGING" else "BATTERY  ON BATTERY"
         Art.text(c, batSub, right, top + 104f * u, 10.5f * u, if (AppState.tabletCharging) Palette.BURGUNDY else deckInkDim, Fonts.mono, Paint.Align.RIGHT, 0.06f)
 
-        val track = RectF(x, top + 128f * u, right, top + 142f * u)
+        val track = RectF(x, top + 122f * u, right, top + 158f * u)
         brightTrack.set(track)
-        hits.add(Hit(K_BRIGHT_SLIDER, "brightness", RectF(x - 14f * u, top + 104f * u, right + 14f * u, top + 166f * u)))
-        Art.slider(c, track, bright / 100f, u, active = true, dim = false)
+        hits.add(Hit(K_BRIGHT_SLIDER, "brightness", RectF(x - 12f * u, top + 106f * u, right + 12f * u, top + 168f * u)))
+        Art.slider(c, track, bright / 100f, u, active = true, dim = false,
+            icon = Icons.BRIGHTNESS, pressed = dragKind == 2 || pOf("brightness") > 0.05f, lightCard = true)
 
-        Art.hr(c, x, right, top + 166f * u, 0x22171013, 1.1f * u)
+        Art.hr(c, x, right, top + 176f * u, 0x22171013, 1.1f * u)
         val temp = if (AppState.tabletTempC > 0f) String.format(Locale.US, "%.1f\u00B0C", AppState.tabletTempC) else "N/A"
         val curUa = AppState.tabletCurrentUa
         val curStr = if (curUa != 0) String.format(Locale.US, "%.2f A", abs(curUa) / 1_000_000.0) else "N/A"
@@ -789,8 +792,8 @@ class DashboardView(context: Context) : View(context) {
             "REFRESH" to String.format(Locale.US, "%d HZ", AppState.refreshHz.roundToInt()),
             "STREAM" to String.format(Locale.US, "%d x %d", AppState.streamWidth, AppState.streamHeight)
         )
-        val startY = top + 196f * u
-        val step = 28.5f * u
+        val startY = top + 204f * u
+        val step = 29f * u
         for ((i, row) in rows.withIndex()) {
             val y = startY + i * step
             if (i > 0) Art.hr(c, x, right, y - 17f * u, 0x1A171013, 1.0f * u)

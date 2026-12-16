@@ -176,8 +176,8 @@ class IslandView(context: Context) : View(context) {
         val cardBottom = p.top + 186f * u
         val masterCard = RectF(innerL, cardTop, innerL + cardW, cardBottom)
         val brightCard = RectF(innerR - cardW, cardTop, innerR, cardBottom)
-        val masterTrack = RectF(masterCard.left + 18f * u, masterCard.top + 62f * u, masterCard.right - 18f * u, masterCard.top + 72f * u)
-        val brightTrack = RectF(brightCard.left + 18f * u, brightCard.top + 62f * u, brightCard.right - 18f * u, brightCard.top + 72f * u)
+        val masterTrack = RectF(masterCard.left + 18f * u, masterCard.top + 45f * u, masterCard.right - 18f * u, masterCard.top + 79f * u)
+        val brightTrack = RectF(brightCard.left + 18f * u, brightCard.top + 45f * u, brightCard.right - 18f * u, brightCard.top + 79f * u)
         val muteCx = masterCard.left + 112f * u
         val muteCy = masterCard.top + 25f * u
         val muteR = 14f * u
@@ -209,7 +209,7 @@ class IslandView(context: Context) : View(context) {
         }
 
         fun appTrack(cell: RectF): RectF =
-            RectF(cell.left + 16f * u, cell.top + 41f * u, cell.right - 16f * u, cell.top + 49f * u)
+            RectF(cell.left + 16f * u, cell.top + 38f * u, cell.right - 16f * u, cell.top + 54f * u)
     }
 
     private data class Quick(
@@ -840,13 +840,12 @@ class IslandView(context: Context) : View(context) {
 
     private fun drawSliderCard(
         c: Canvas, g: Geo, card: RectF, uu: Float, alpha: Float, label: String, value: String, icon: Int,
-        track: RectF, frac: Float, dim: Boolean, hot: Boolean
+        track: RectF, frac: Float, dim: Boolean, hot: Boolean, pressed: Boolean = false
     ) {
         glassFill(c, card, 22f * uu, uu, alpha, false, hot)
-        Icons.draw(c, icon, card.left + 22f * uu, card.top + 25f * uu, 15f * uu, if (dim) withAlpha(Palette.PINK, alpha) else withAlpha(Palette.TEXT_DIM, alpha), 1.7f * uu)
-        Art.textC(c, label, card.left + 36f * uu, card.top + 25f * uu, 9.6f * uu, withAlpha(Palette.TEXT_DIM, alpha), Fonts.monoMedium, spacing = 0.1f)
+        Art.textC(c, label, card.left + 22f * uu, card.top + 25f * uu, 9.6f * uu, withAlpha(Palette.TEXT_DIM, alpha), Fonts.monoMedium, spacing = 0.1f)
         Art.textC(c, value, card.right - 18f * uu, card.top + 26f * uu, 23f * uu, withAlpha(if (dim) Palette.TEXT_DIM else Palette.TEXT, alpha), Fonts.semi, Paint.Align.RIGHT, -0.02f)
-        Art.slider(c, track, frac, uu, active = true, dim = dim)
+        Art.slider(c, track, frac, uu, active = true, dim = dim, icon = icon, pressed = pressed || hot)
     }
 
     override fun onDraw(c: Canvas) {
@@ -945,7 +944,8 @@ class IslandView(context: Context) : View(context) {
         val masterKnown = AppState.masterKnown || dragKind == H_MASTER
         val masterHot = hoverHit?.kind == H_MASTER || downHit?.kind == H_MASTER
         drawSliderCard(c, g, g.masterCard, uu, 1f, "MASTER", if (masterKnown) "$masterVal%" else "--%",
-            if (muted) Icons.MUTE else Icons.VOLUME, g.masterTrack, if (masterKnown) masterVal / 100f else 0f, muted, masterHot)
+            if (muted) Icons.MUTE else Icons.VOLUME, g.masterTrack, if (masterKnown) masterVal / 100f else 0f, muted, masterHot,
+            pressed = dragKind == H_MASTER)
         // mute button
         val mHot = hoverHit?.kind == H_MUTE_MASTER || downHit?.kind == H_MUTE_MASTER
         if (muted) {
@@ -982,7 +982,7 @@ class IslandView(context: Context) : View(context) {
         val brightVal = if (dragKind == H_BRIGHT) dragVal else AppState.tabletBrightness
         val brightHot = hoverHit?.kind == H_BRIGHT || downHit?.kind == H_BRIGHT
         drawSliderCard(c, g, g.brightCard, uu, 1f, "BRIGHTNESS", "$brightVal%", Icons.BRIGHTNESS,
-            g.brightTrack, brightVal / 100f, false, brightHot)
+            g.brightTrack, brightVal / 100f, false, brightHot, pressed = dragKind == H_BRIGHT)
 
         // ---------------- quick action glass tiles
         val quicks = quickItems()
@@ -1059,7 +1059,8 @@ class IslandView(context: Context) : View(context) {
         c.drawCircle(mcx, mcy, mr, borderPaint)
         Icons.draw(c, if (app.muted) Icons.MUTE else Icons.VOLUME, mcx, mcy, 13.5f * uu, Palette.TEXT, 1.7f * uu)
         Art.textC(c, "$vol%", cell.right - 42f * uu, cell.top + 19f * uu, 10.2f * uu, if (app.muted) Palette.TEXT_FAINT else Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.RIGHT, 0.03f)
-        Art.slider(c, g.appTrack(cell), vol / 100f, uu, active = true, dim = app.muted)
+        Art.slider(c, g.appTrack(cell), vol / 100f, uu, active = true, dim = app.muted,
+            icon = 0, pressed = dragKind == H_APP && dragPid == app.pid)
     }
 
     private fun drawAppIcon(c: Canvas, cx: Float, cy: Float, size: Float, app: MixerApp, uu: Float) {
