@@ -17,7 +17,6 @@ object Icons {
     const val CAMERA = 8
     const val SPEAKER = 9
     const val BRIGHTNESS = 10
-    const val TELEPORT = 12
     const val IMMERSIVE = 13
     const val VOLUME = 14
     const val MONITOR = 15
@@ -133,14 +132,7 @@ object Icons {
                     c.drawLine(ox, oy, ix, iy, st)
                 }
             }
-            TELEPORT -> {
-                c.drawRoundRect(RectF(2.4f, 5.2f, 10.2f, 16.4f), 1.8f, 1.8f, st)
-                c.drawRoundRect(RectF(13.8f, 7.6f, 21.6f, 18.8f), 1.8f, 1.8f, st)
-                val p = Path()
-                p.moveTo(8.4f, 12f); p.lineTo(15.8f, 12f)
-                p.moveTo(13.4f, 9.6f); p.lineTo(15.8f, 12f); p.lineTo(13.4f, 14.4f)
-                c.drawPath(p, st)
-            }
+
             IMMERSIVE -> {
                 val s = 5.6f
                 val p = Path()

@@ -31,7 +31,7 @@ import kotlin.math.sin
  * Limitless Island - compact liquid-glass command surface that expands from the top-center
  * hover/tap zone. Only DISPLAY and DECK modes are switchable here (the Control Deck has no mode
  * header of its own). Contains a frosted glass mode switcher, master volume (with mute + mixer),
- * tablet brightness, six quick actions and an expandable per-app mixer.
+ * tablet brightness, five quick actions and an expandable per-app mixer.
  */
 class IslandView(context: Context) : View(context) {
     interface Listener {
@@ -241,7 +241,7 @@ class IslandView(context: Context) : View(context) {
         val muteRect = RectF(muteCx - muteR - 6f * u, muteCy - muteR - 6f * u, muteCx + muteR + 6f * u, muteCy + muteR + 6f * u)
         val mixerBtn = RectF(masterCard.left + 134f * u, masterCard.top + 12f * u, masterCard.left + 198f * u, masterCard.top + 38f * u)
         val quickGap = 10f * u
-        val quickW = (innerW - 5 * quickGap) / 6f
+        val quickW = (innerW - 4 * quickGap) / 5f
         val quickTop = p.top + 198f * u
         val quickH = 80f * u
         val dividerY = p.top + 294f * u
@@ -284,7 +284,6 @@ class IslandView(context: Context) : View(context) {
             Quick("SHOT", "SCREEN", Icons.SHOT, "Screenshot", "screenshot", "{}", 0),
             Quick("CAM", if (cam) "ON" else "OFF", Icons.CAMERA, "Camera override", "camera_override", "{}", if (cam) 1 else 0),
             Quick("AUDIO", if (speaker) "TABLET" else "PC", Icons.SPEAKER, "Tablet audio", "audio_to_tablet", "{}", if (speaker) 1 else 0),
-            Quick("TELEPORT", "SWAP", Icons.TELEPORT, "Swap laptop/tablet windows", "window_teleport", "{}", 0),
             Quick("IMMERSIVE", if (imm) "ON" else "OFF", Icons.IMMERSIVE, "Immersive mode", "immersive", "{}", if (imm) 1 else 0)
         )
     }
@@ -307,7 +306,7 @@ class IslandView(context: Context) : View(context) {
         for (i in 0..1) {
             hits.add(Hit(H_MODE, vals[i].toString(), RectF(g.tabR.left + i * segW, g.tabR.top, g.tabR.left + (i + 1) * segW, g.tabR.bottom)))
         }
-        for (i in 0..5) hits.add(Hit(H_QUICK, i.toString(), g.quickRect(i)))
+        for (i in 0..4) hits.add(Hit(H_QUICK, i.toString(), g.quickRect(i)))
         hits.add(Hit(H_MUTE_MASTER, "", expandRect(g.muteRect, 0f)))
         hits.add(Hit(H_MIXER_TOGGLE, "", expandRect(g.mixerBtn, 5f * uu)))
         hits.add(Hit(H_MASTER, "", RectF(g.masterCard.left + 12f * uu, g.masterCard.top + 44f * uu, g.masterCard.right - 12f * uu, g.masterCard.top + 82f * uu)))

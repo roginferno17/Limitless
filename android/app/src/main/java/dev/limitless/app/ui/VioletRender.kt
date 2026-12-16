@@ -1,4 +1,4 @@
-﻿package dev.limitless.app.ui
+package dev.limitless.app.ui
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -47,7 +47,7 @@ class VioletLayout(val u: Float, val p: RectF) {
     val muteR = 14f * u
     val mixerBtn = RectF(masterCard.left + 134f * u, masterCard.top + 12f * u, masterCard.left + 198f * u, masterCard.top + 38f * u)
     val quickGap = 10f * u
-    val quickW = (innerW - 5 * quickGap) / 6f
+    val quickW = (innerW - 4 * quickGap) / 5f
     val quickTop = p.top + 198f * u
     val quickH = 80f * u
     val dividerY = p.top + 294f * u

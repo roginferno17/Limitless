@@ -352,7 +352,7 @@ class DashboardView(context: Context) : View(context) {
             Fonts.semi, Paint.Align.CENTER, -0.02f
         )
         Art.textC(
-            c, "FOCUSED FOREGROUND APP  \u00B7  SWAP VIA ISLAND",
+            c, "FOCUSED FOREGROUND APP",
             hero.centerX(), iconCy + 184f * u, 14f * u, Palette.ON_GRADIENT_DIM,
             Fonts.mono, Paint.Align.CENTER, 0.12f
         )

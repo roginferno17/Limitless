@@ -154,14 +154,10 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.4.0 (versionCode 12; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry and added chord teleport + Island window/desktop swap on 0.4.0/12) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.4.1 (versionCode 13; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
-  behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms),
-  foreground tracking every 4th tick and `GetCursorInfo` only when connected; Win+D watcher short-circuits on
-  the Win key, polls at 4 ms and tracks foreground every other tick; placement thread sleeps 20 ms while a click/
-  pending/WinD is active and 60 ms idle, refreshes the Win+D window snapshot cache every 300 ms or on new windows;
-  telemetry caches friendly exe names (icons already cached); host console repaints 1 Hz only while visible;
+  behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms) and `GetCursorInfo` only when connected; telemetry caches friendly exe names (icons already cached); host console repaints 1 Hz only while visible;
   GPU/Auto-Lite probe every 5 s only while Auto Lite is enabled (plus immediate probe on toggle); stream pacing
   uses 1 ms capture-pump slices and a 0.15 ms final spin margin. Android: VStats loop writes a reused 52-byte
   packet at ~16 ms (62 Hz) during streaming and 200 ms in Deck/native mode (was 5 ms/200 Hz + per-tick allocations);
@@ -188,51 +184,6 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (no VDD config edit or driver restart needed), updates geometry/DisplayInfo and reconnects the stream with the
   matching dimensions. In native modes the VDD rotates without starting a stream and the next Secondary mode launch
   captures the new orientation. Switching 120 <-> 60 Hz keeps the current resolution and orientation.
-- **Per-display app placement**: a host polling thread (adaptive 30 ms idle / 20 ms hot / 4 ms near-click, woken immediately by the auto-reset `g_clickWake` event on a new click; no hooks/injection) with a read-only UI Automation
-  (`IUIAutomation`) query of the primary/secondary taskbar descendant tree routes new top-level windows to the display
-  they were opened from and moves existing windows only for classified app activations. Each taskbar click query uses
-  an `IUIAutomationCacheRequest` (`TreeScope_Element`, cached bounding rect + automation id via `FindAllBuildCache`)
-  pruned to `UIA_ButtonControlTypeId` (fallback `TrueCondition` if empty/failed), reads `CurrentName` only for the
-  matched app button, and warms both taskbar providers at startup off the critical path (~34-64 ms warm vs
-  ~100-132 ms uncached; first cold query no longer delays the first click). Each left click recorded by the
-  4 ms cursor thread (`GetAsyncKeyState`; mouse and tablet touch clicks, the latter recorded explicitly in `injectTouch`
-  with a synthetic-click guard) is classified into a typed `ClickContext` (`ClickKind`: `TaskbarApp` from `Appid:`
-  buttons with running/pinned state, `TaskbarLauncher` Start/Search, `TaskbarUnknown` conservative fallback when UIA is
-  unavailable, `TaskbarOther` tray/clock/empty, `ShellOverlay`, `Desktop`, or `App`) with separate new-window and
-  existing-window arms, expiries and one-shot consumption. A 40 ms same-point dedupe and 600 ms/4 px double-click
-  detection prevent duplicate observations and distinguish desktop shortcut launches from a single background click.
-  New-window routing precedence: Control Deck launch intent → Tablet/VDD; fresh classified click context → clicked
-  display (a single plain desktop click is weak and defers to same-process windows for background popups, while a
-  desktop double-click keeps explicit launch intent); otherwise another window of the same process (background popups
-  stay with their app), then the foreground app/shell monitor for keyboard launches. Target planning keeps the window
-  fully inside the target work area, centers/clamps as needed and preserves logical size across per-monitor DPI
-  (`dstDpi/srcDpi` scaling via `GetDpiForWindow`/`GetDpiForMonitor`), then reinforces for ~1.4 s with drag guard and
-  cancels reinforcement on any newer click; pending checks defer while a window is animating and verify afterward.
-  Existing-window behavior: clicking an app's taskbar button on the other display moves/restores it
-  there (maximized preserved); clicking the active app's taskbar button on its own display
-  keeps the minimize and leaves the next foreground window untouched, while clicking it on the other display's taskbar
-  restores and moves the app there; grouped taskbar buttons open a thumbnail overlay (`XamlExplorerHostIslandWindow`)
-  and selecting a thumbnail routes the selected window to the clicked display through the ShellOverlay click context.
-  **Overlay/dismissal guards**: transient shell surfaces (Start/Search/Task View/thumbnail overlays vs. system flyouts
-  from ShellExperienceHost/shellhost/textinputhost, which never arm existing-window moves) are tracked; when Start/
-  flyouts are dismissed returning to the prior app, a grouped thumbnail overlay closes back to its pre-overlay app, or
-  Escape is pressed (`GetAsyncKeyState` polled in the 4 ms cursor thread including the pressed-since-last-poll bit, no
-  keyboard hook), the click intent is cancelled and the returned foreground app is never moved. The host's own
-  Limitless window is never moved (clicks on its taskbar button are consumed). Windows open before host start are
-  untouched; elevated windows cannot be moved by the non-elevated host (Windows UIPI) and stay under OS placement
-  (logged as failed).
-- **Smooth cross-display window animation (`windowAnimThread`)**: placement, window teleport chords, Island window/desktop swap and Deck `move_window`
-  submit target plans to a dedicated `WinAnim` thread (`THREAD_PRIORITY_ABOVE_NORMAL`) instead of snapping windows.
-  Jobs run a 250 ms cross-monitor / 190 ms same-monitor / 300 ms teleport `easeInOutCubic` tween paced by a
-  high-resolution waitable timer at the highest refresh of the source/target displays (Laptop 144 Hz / Tablet VDD
-  120 Hz; `g_winAnimWake` wakes new jobs immediately). Each applied frame integrates progress with a capped step
-  (`min(dt, 1.25 * period)`) so `WM_DPICHANGED` or app stalls pause the slide smoothly instead of jumping ahead;
-  intermediate frames use synchronous `SetWindowPos` (`SWP_NOSENDCHANGING`) for back-pressure, final frames place
-  exact geometry, maximized targets enter `ShowWindow(SW_MAXIMIZE)` directly and update `rcNormalPosition` to the
-  scaled centered rect without a normal-rect flash. Cross-DPI moves hold source physical size until the window's DPI
-  switches (matching the OS `WM_DPICHANGED` suggested rect), then morph smoothly from scaled-source size to target
-  size; target maximized extents use destination `rcWork` plus DPI-scaled invisible-frame overshoot. A newer click
-  interrupts/finishes after 50 ms. No hooks/injection; only documented `SetWindowPos`/`SetWindowPlacement`/`ShowWindow`.
 
 ## 7. Input, cursor, Island
 
@@ -260,16 +211,13 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
     screen px / DPI scale, cursor anchored to gesture centroid) with velocity-smoothed kinetic inertia (260 ms decay,
     stops at <0.03 units/ms); 2-finger pinch/spread = `Ctrl + wheel` zoom (1200 units per log distance ratio);
     two-finger tap (<=420 ms, within slop) = right click.
-  - 3-finger swipe up = `Win+Tab` Task View; down = tablet-display-scoped Show Desktop (queues an explicit `WinDPress`
-    for the tablet/VDD display, suppresses key-poll duplicate via `g_winDSkipKeyPollUntilNs`, then `Win+D`); left/right =
+  - 3-finger swipe up = `Win+Tab` Task View; down = standard Windows Show Desktop (`Win+D`); left/right =
     `Alt+Tab` / `Alt+Shift+Tab` recent-app switching; 3-finger tap = `Win+S` Search.
   - 4-finger swipe left/right = `Win+Ctrl+Right/Left` virtual desktops; 4-finger tap = `Win+N` notifications.
   - 1-finger edge swipes from a DPI-scaled 12-DIP edge zone with 22-DIP inward trigger: right edge = `Win+N`
     notifications, left edge = `Win+W` widgets, bottom edge up = `Win` Start/taskbar; taps inside the edge zone still
     click normally.
-  - Gesture recognition uses 5-DIP tap slop, 6-DIP pan slop / 8% pinch ratio commitment, 32-DIP multi-finger swipe
-    threshold, per-gesture timing, and cancels stale click/placement intent via `g_escapeNs` on multi-touch/edge
-    gestures while primary touch-down still calls `recordLaunchClick` for per-display launch routing.
+  - Gesture recognition uses 5-DIP tap slop, 6-DIP pan slop / 8% pinch ratio commitment, 32-DIP multi-finger swipe threshold and per-gesture timing.
   - When Display Lock targets another display (e.g., Laptop): the host never moves, unclips, or clicks the host mouse
     cursor; it delivers the contact to the Tablet/VDD display as synthetic pointer contacts
     (`CreateSyntheticPointerDevice(PT_TOUCH)` + `InjectSyntheticPointerInput`, real virtual-screen pixels), preserving
@@ -320,34 +268,14 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   (sets `g_exiting`, removes the tray icon in `WM_DESTROY` and runs the normal teardown of stream/control sockets,
   keybinds and display lock). `WM_ENDSESSION` sets `g_exiting` so Windows shutdown exits cleanly. No new privilege or
   elevation is involved.
-- **Window teleport chords + Island window swap (Session 56)**:
-  - No global teleport hotkey/keybind and no Deck teleport button: the old `kTeleportHotkeyId` / `KB_WINDOW_TELEPORT`
-    keybind, `WM_HOTKEY` worker, `teleportKey` telemetry field and footer hotkey notice were removed; host Settings now
-    manages four shortcuts and legacy `HKCU\Software\Limitless\teleportHotkey` is ignored/untouched.
-  - Contextual chords are detected in the existing 8 ms `cursorSenderThread` via `GetAsyncKeyState`
-    (`Ctrl+Shift+backtick` / `VK_OEM_3`, Alt/Win excluded; no new mouse/keyboard hook; the thread also polls the right button):
-    **Ctrl+Shift+backtick + left click on the Tablet/VDD display** resolves the clicked app window with `WindowFromPoint` ->
-    `GetAncestor(GA_ROOT)` + bounded owner walk (desktop `Progman`/`WorkerW`, taskbar/shell/overlay classes,
-    minimized/owned/tool/host/cloaked windows excluded) and slides it to Laptop with `windowAnimThread` (300 ms,
-    DPI-aware, maximized/normal preserved). **Ctrl+Shift+backtick + right click on the Laptop/primary display** does the reverse
-    to Tablet. Each chord sets `g_clickInjectGuardNs`/`g_escapeNs` to cancel stale placement/click intent (the
-    tablet-side chord click is consumed instead of forwarded as native touch; the physical laptop right-click itself
-    still reaches the window under the cursor).
-  - `PreparedTeleport` / `buildPreparedTeleport(hwnd, destKind, ...)` compute a reusable plan for an explicit
-    source/destination display kind (`Laptop`=1, `Tablet`=2), submit through the same two-phase DPI-aware animation
-    path, preserve windowed/maximized geometry/proportions and foreground, and update per-display current tracking.
-  - Per-display current state (`g_displayCurrentHwnd[3]` / `g_displayCurrentInit[3]`; `nullptr` = home desktop) is
-    updated by placement-thread click classification (`noteDisplayCurrentFromClick`: Desktop click clears the side, app
-    window click records it, shell clicks wait for foreground), foreground changes in the cursor thread, and after
-    teleport/swap. `currentWindowOnDisplay(kind)` returns the tracked window when still valid/on that display, otherwise
-    falls back to the topmost visible teleportable app on that display, or `nullptr` desktop.
-  - Island `TELEPORT` (`Quick("TELEPORT","SWAP",...,"window_teleport")`) calls `window_teleport {}` ->
-    `swapDisplayWindows()`: it swaps the current Laptop window with the current Tablet window, submitting both 300 ms
-    animations (and updating both slots). If one side is on the home desktop, the other side's window moves to that
-    display and the origin becomes desktop; if both sides are desktop it is a no-op returning `ok=1`
-    (`window swap: no-op (both displays on desktop)`). Status/footer and host log report `Window Teleport: ...` /
-    `window swap: ...`. The teleported/current window stays foreground; cursor, Display Lock and other windows stay
-    untouched.
+- **Vanilla window behavior (Session 57)**: all custom Windows window-management operations were removed.
+  The host no longer intercepts `Win+D` (no watcher, hidden-window state or Show Desktop restoration), no longer
+  routes new windows or taskbar clicks across displays (no placement thread, UIA click classification or overlay
+  guards), and no longer animates/moves/teleports windows (`windowAnimThread`, `PreparedTeleport`, teleport chords,
+  per-display current tracking, Island `TELEPORT`, `window_teleport`/`move_window` RPCs and Deck `move_window`
+  are gone). Windows owns placement, minimize/restore, Show Desktop and DPI transitions natively; the touch
+  gesture engine still sends standard `Win+D` on 3-finger swipe down. Display Lock, Immersive Mode, audio,
+  camera, media, themes, Auto Lite/Power Sync and touch gestures are unchanged.
 - **Immersive Mode (Session 50 full work-area fix)**: host `immersive {}` hides every `Shell_SecondaryTrayWnd` on the
   Tablet/VDD monitor AND expands that monitor's work area to the full monitor rect via
   `SystemParametersInfoW(SPI_SETWORKAREA, 0, &monitorRect, 0)` (no SENDCHANGE so Explorer does not re-assert the
@@ -362,28 +290,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   and `restoreStaleImmersiveOnStartup()` recovers taskbar/work area/maximized windows after an unclean exit. Restored
   on toggle-off, disconnect, control loss and host exit; primary taskbar/windows/cursor untouched. State is pushed via
   `ImmersiveState` (type 18) and telemetry `immersive`, and shown on the Deck DISPLAY card and Island `IMMERSIVE` tile.
-- Win+D (Show Desktop) is **display-centered**: what Windows Win+D actually does is a single global Explorer Show
-  Desktop action (minimizes all visible windows on every monitor, often in two waves with delayed/maximized windows
-  arriving ~0.5–0.7 s later; subsequent presses act globally too; the system owns the chord — `RegisterHotKey` for
-  Win+D fails with `ERROR_HOTKEY_ALREADY_REGISTERED` and no keyboard hook is permitted). The host's dedicated 2 ms
-  `GetAsyncKeyState` watcher (plain Win+D only; Ctrl/Alt/Shift excluded; **no keyboard hook**) captures the cursor
-  monitor and the pre-press foreground window (from the previous poll, so Explorer cannot race it) at the exact press
-  edge and queues a `WinDPress`. The worker freezes the 35 ms top-level window/placement cache (using the previous
-  snapshot if a shell minimize wave already began), assigns each window by **window center** to a display (actual rect
-  when visible, normal placement rect when minimized), and maintains a per-display hidden-window state with exact
-  `WINDOWPLACEMENT` + maximized/rect metadata and the display's saved foreground window. Every press enforces the
-  active display's target (hide its visible windows; or restore its saved windows, unless a new visible window appeared
-  on that hidden display, in which case it hides everything again) while preserving every other display's pre-press
-  state (and any hidden state from an earlier press on it). Hides use `ShowWindowAsync(SW_SHOWMINNOACTIVE)`; restores
-  are non-activating — `SetWindowPlacement(SW_SHOWNOACTIVATE)` for normal windows and
-  `SetWindowPlacement(SW_SHOWMINIMIZED, WPF_RESTORETOMAXIMIZED)` + `ShowWindow(SW_SHOWNOACTIVATE)` for maximized
-  windows (synchronous when responsive, async fallback after `SendMessageTimeout`). Iconic/zoomed/rect state is
-  re-verified across the ~1.1 s settle window to catch Explorer's delayed wave; foreground is restored to the pre-press
-  app or the active display's saved foreground via `BringWindowToTop`/`SetForegroundWindow` with `AttachThreadInput`
-  unless the user clicked during settle. Cursor/`ClipCursor`/Display Lock are never touched. Rapid presses
-  (`retrigger`) share the frozen snapshot and are handled sequentially. Elevated windows on a non-active display may
-  be protected from restore by UIPI (logged `WARNING nonActiveLeftMinimized=...`); graceful host exit restores all
-  windows hidden by our per-display state.
+
 - Island (Session 44 liquid-glass compact redesign, Session 52 smooth transitions): Android overlay view;
   state `HIDDEN -> ARMED(hover 250 ms) -> EXPANDED -> COLLAPSING/EXPANDED <-> EXPANDED+mixer`; compact glass
   pill (214x44 design px) morphs with retargetable near-critically damped spring integration (Choreographer
@@ -404,8 +311,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   switcher on the tablet), two compact glass slider cards (Master Volume with mute disc + MIX toggle, wired to
   the real Windows endpoint via `set_volume`/`set_mute` + `AudioLevel` 17; Tablet Brightness local fullscreen
   window brightness 5-100% persisted), both using the shared iPhone Control Center-style capsule slider (dark
-  glass track, white filled capsule, inline icon; Session 51), six compact quick tiles (LOCK, SHOT, CAM, AUDIO,
-  TELEPORT, IMMERSIVE with real state) and expandable 2x2 glass App Audio Mixer (4 visible apps of up to 12,
+  glass track, white filled capsule, inline icon; Session 51), five compact quick tiles (LOCK, SHOT, CAM, AUDIO,
+  IMMERSIVE with real state) and expandable 2x2 glass App Audio Mixer (4 visible apps of up to 12,
   cached PNG icons, per-app slider + mute, `set_app_volume`/`set_app_mute`). Host knows activation zone + interactive
   rect (`IslandState`, re-sent via `onIslandGeometry` when the mixer toggles); while expanded the host installs
   `WH_MOUSE_LL` in every mode, swallows clicks inside the panel and captures left-button up outside it (slider drags
@@ -424,7 +331,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   artwork: chunky rounded dark-violet glass slabs with thick layered refractive walls (dark optical band, icy
   white-cyan outer rim, cyan->lilac->pink inner refracted rim, bright top-left curved glints + corner star glints,
   diagonal sheen, colored outer bloom and deep purple shadows), glossy circular glass orbs with clear housing rings
-  for the six quick tiles/master mute/app mute, frosted white-lilac active pills for selected tabs/mixer toggle,
+  for the five quick tiles/master mute/app mute, frosted white-lilac active pills for selected tabs/mixer toggle,
   violet glass capsule sliders with luminous lilac fills and glowing inline icons, gradient dividers, subtle
   lavender botanical sprigs/blossoms in the expanded mixer and drifting star sparkles in the shell. Rendering is
   off-thread: `VioletPanelData` snapshots (mode, quick states, slider values/drags, mixer apps/overrides) are built
@@ -462,18 +369,17 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 - RPC over control channel: `{id, op, args}` -> `{id, ok, error}`; whitelist ops only, strict flat JSON schemas.
 - Ops: launch app, open URL/folder, master volume `volume` / `set_volume` / `set_mute` / `mute_toggle` via
   `IAudioEndpointVolume`, `set_app_volume` / `set_app_mute` via `ISimpleAudioVolume`, `audio_to_tablet`,
-  `window_teleport`, `immersive`, media keys (`media`: prev/playpause/next/stop), `media_seek`
+  `immersive`, media keys (`media`: prev/playpause/next/stop), `media_seek`
   (`{"positionMs":0..604800000}` via SMTC `TryChangePlaybackPositionAsync`), screenshot (`screenshot` cursor display,
-  `screenshot_combined` virtual desktop; WIC PNG), task_manager, display_lock, move_window, power_profile,
+  `screenshot_combined` virtual desktop; WIC PNG), task_manager, display_lock, power_profile,
   sleep/restart/shutdown (explicit `{"confirm":true}`), stream_stop/start, mic_mute/asus_profile (N/A).
   Nothing is passed to a shell.
 - Deck (mode 2, reference layout `64b7d277f909aa5b5084805d0926f82f.jpg`, updated Session 44): no mode header/tabs -
   the whole upper area is the rounded obsidian casing (mode switching happens only in the Island):
-  - outer casing; top-left cream spark disc; vertical rail capsule with SHOT / BOTH / LOCK / FULL tiles (four tools after Session 56 removed MOVE),
+  - outer casing; top-left cream spark disc; vertical rail capsule with SHOT / BOTH / LOCK / FULL tiles,
     lower SPKR tile and bottom circular **TASKS** button (`task_manager`; formerly the DISPLAY switcher);
   - large burgundy hero: centered picture glyph + active window name, top status row (LINKED / LIVE FPS + latency),
-    circular camera-override notch button on the left edge; hero subtitle `FOCUSED FOREGROUND APP - SWAP VIA ISLAND`
-    (Session 56 removed the white `WINDOW TELEPORT` pill and hotkey hint; teleport lives in Island + chords);
+    circular camera-override notch button on the left edge; hero subtitle `FOCUSED FOREGROUND APP`
   - inset bottom-right **APP AUDIO MIXER** cutout: white header pill, 3x3 pill grid with volume gradient fill,
     app name + %, active dot, outlined empty slots; horizontal drag sets per-app volume, tap toggles mute; up to 9
     sessions + N MORE;
@@ -491,12 +397,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 12 / 0.4.0), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 13 / 0.4.1), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
   (Release, static MSVC CRT via `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`, only Windows system DLL imports).
-  Output: `dist\Limitless.exe` (~14.7 MB; links `windowsapp.lib` for C++/WinRT SMTC media metadata) + Desktop shortcut `Limitless.lnk`.
+  Output: `dist\Limitless.exe` (~14.5 MB; links `windowsapp.lib` for C++/WinRT SMTC media metadata) + Desktop shortcut `Limitless.lnk`.
 - **Runtime extraction**: `prepareRuntimePayload()` runs before anything else on startup, compares the embedded
   stamp resource with `%LOCALAPPDATA%\Limitless\runtime\.stamp` (or checks file sizes), and writes the payload to
   `runtime\` (`fonts\*`, `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `limitless.apk`, `limitless_camtool.exe`,
@@ -508,12 +414,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 - **Auto-launch / auto-install / auto-reconnect**: launching `Limitless.exe` normally (no arguments) sets
   `g_autoLaunchDesired` and posts `WM_APP+20`; `doLaunch()` verifies the guarded tablet, runs
   `ensureTabletAppInstalled()` (`cmd package list packages --show-versioncode dev.limitless.app`; if missing or
-  versionCode < 12 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
+  versionCode < 13 (`kTabletAppVersionCode`), `adb -s dd5697a0 install -r` the extracted `limitless.apk`), sets forwards, starts the activity
   with the token and connects/streams. The 500 ms timer retries `beginLaunchAsync()` every ~4 s while desired and
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.4.0 / versionCode 12; handshake appVersion string updated to 0.4.0.
+  app version is 0.4.1 / versionCode 13; handshake appVersion string updated to 0.4.1.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
@@ -522,8 +428,7 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
   `cursorSenderThread` polls `GetCursorPos` + `GetAsyncKeyState(VK_LBUTTON)` (documented APIs, no extra hook) and,
   when the cursor is over the confirmed Tablet/VDD display rect and Island is collapsed, sends host `Touch` (type 4)
   down/move/up packets so PC mouse clicks and drags drive the same `DashboardView` controls as finger touch
-  (`MainActivity.onHostTouch` -> `DashboardView.remoteTouch`). Clicks started on the VDD display in native modes
-  are not recorded as desktop launch clicks; mode change/disconnect releases any in-progress drag. The existing
+  (`MainActivity.onHostTouch` -> `DashboardView.remoteTouch`). Clicks are only forwarded to the Deck UI and never used for window placement or animation; mode change/disconnect releases any in-progress drag. The existing
   Island mouse hook also forwards `WM_MOUSEMOVE` while a left-button Island drag is captured, so sliders track the
   cursor continuously; tablet taps outside an open Island panel collapse it and pass the same tap through.
 - Device guard: every ADB invocation is built from `DeviceGuard::tablet()` = `-s dd5697a0` only after verifying
