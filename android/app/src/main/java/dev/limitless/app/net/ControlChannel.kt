@@ -381,6 +381,25 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         send(Proto.T_TOUCH, bb.array())
     }
 
+    /** Atomic multi-pointer touch frame: header (event, changedId, count, reserved) + n * 12 byte entries. */
+    fun sendTouchFrame(event: Int, changedPointerId: Int, ids: IntArray, xs: IntArray, ys: IntArray) {
+        val n = minOf(ids.size, 10)
+        val bb = ByteBuffer.allocate(4 + 12 * n).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put(event.toByte())
+        bb.put(changedPointerId.toByte())
+        bb.put(n.toByte())
+        bb.put(0)
+        for (i in 0 until n) {
+            bb.put(ids[i].toByte())
+            bb.put(0)
+            bb.putShort(512)
+            bb.putShort(xs[i].toShort())
+            bb.putShort(ys[i].toShort())
+            bb.putInt(0)
+        }
+        send(Proto.T_TOUCH_FRAME, bb.array())
+    }
+
     fun sendIslandState(state: Int, x: Int, y: Int, w: Int, h: Int) {
         val bb = ByteBuffer.allocate(10).order(ByteOrder.LITTLE_ENDIAN)
         bb.put(state.toByte())

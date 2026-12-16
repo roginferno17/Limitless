@@ -61,6 +61,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <string>
@@ -153,7 +154,7 @@ struct AppState {
     std::atomic<int> islandRect[4]; // left, top, right, bottom in stream coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 10; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 11; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
 static std::atomic<bool> g_lastLaunchFailed{false};
@@ -304,7 +305,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.3.8", 5);
+            memcpy(hs + 12, "0.3.9", 5);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -2901,6 +2902,7 @@ static std::vector<WinDCacheEntry> g_winDCache;
 static std::vector<WinDCacheEntry> g_winDCachePrev;
 static std::atomic<bool> g_winDBusy{false};
 static HANDLE g_winDKeyEvent = nullptr;
+static std::atomic<uint64_t> g_winDSkipKeyPollUntilNs{0}; // synthetic touch gesture Win+D queues its own press
 
 struct WinDPress {
     uint32_t seq = 0;
@@ -3473,21 +3475,23 @@ static void winDKeyThread() {
     while (g_app.running.load()) {
         bool combo = readWinDCombo();
         if (combo && !prevCombo) {
-            WinDPress press;
-            press.cursor = POINT{};
-            GetCursorPos(&press.cursor);
-            DisplayTarget active;
-            if (resolveDisplayAtPoint(press.cursor, active)) {
-                press.device = active.device;
-                press.label = active.label;
+            if (nowNs() >= g_winDSkipKeyPollUntilNs.load()) {
+                WinDPress press;
+                press.cursor = POINT{};
+                GetCursorPos(&press.cursor);
+                DisplayTarget active;
+                if (resolveDisplayAtPoint(press.cursor, active)) {
+                    press.device = active.device;
+                    press.label = active.label;
+                }
+                press.preFg = lastSeenFg ? lastSeenFg : GetForegroundWindow();
+                {
+                    std::lock_guard<std::mutex> lk(g_winDPressMu);
+                    press.seq = ++g_winDNextSeq;
+                    g_winDPresses.push_back(press);
+                }
+                if (g_winDKeyEvent) SetEvent(g_winDKeyEvent);
             }
-            press.preFg = lastSeenFg ? lastSeenFg : GetForegroundWindow();
-            {
-                std::lock_guard<std::mutex> lk(g_winDPressMu);
-                press.seq = ++g_winDNextSeq;
-                g_winDPresses.push_back(press);
-            }
-            if (g_winDKeyEvent) SetEvent(g_winDKeyEvent);
         }
         prevCombo = combo;
         if (!combo && ((++fgTick & 1) == 0)) {
@@ -5420,18 +5424,135 @@ static bool keyTap(WORD vk) {
     return SendInput(2, in, sizeof(INPUT)) == 2;
 }
 
-struct TouchInjectionState {
+struct TouchContactState {
+    bool active = false;
+    bool ignored = false;
+    POINT start{};
+    POINT cur{};
+    uint64_t downNs = 0;
+};
+
+enum class TouchMode {
+    Idle,
+    SinglePending,
+    SingleDrag,
+    SingleLong,
+    TwoPending,
+    TwoPan,
+    TwoPinch,
+    ThreePending,
+    FourPending,
+    Fired
+};
+
+struct TouchEngineState {
+    TouchContactState contacts[32];
+    TouchMode mode = TouchMode::Idle;
+    int primaryId = -1;
+    double dpiScale = 1.75;
+
+    POINT singleStart{};
+    POINT singleCur{};
+    uint64_t singleDownNs = 0;
+    uint64_t longPressDeadlineNs = 0;
+    int edgeKind = 0; // 0 none, 1 left, 2 right, 3 bottom
+
+    POINT twoStartCentroid{};
+    POINT twoLastCentroid{};
+    double twoStartDist = 1.0;
+    double twoLastDist = 1.0;
+    double twoMaxMove = 0.0;
+    double twoMaxRatioDev = 0.0;
+    uint64_t twoDownNs = 0;
+    double twoVelX = 0.0; // screen px / ms
+    double twoVelY = 0.0;
+    uint64_t twoLastMoveNs = 0;
+    double wheelAccumX = 0.0;
+    double wheelAccumY = 0.0;
+    double zoomAccum = 0.0;
+    double zoomLastLog = 0.0;
+
+    POINT multiStartCentroid{};
+    POINT multiLastCentroid{};
+    double multiMaxMove = 0.0;
+    uint64_t multiDownNs = 0;
+
+    bool pendingTap = false;
+    POINT pendingTapPoint{};
+    uint64_t pendingTapStartNs = 0;
+    int pendingTapKind = 0; // 2 right-click, 3 search, 4 notifications
+
+    bool inertiaActive = false;
+    double inertiaAccumY = 0.0;
+    double inertiaAccumX = 0.0;
+    double inertiaVelY = 0.0; // wheel units / ms
+    double inertiaVelX = 0.0;
+    uint64_t inertiaLastNs = 0;
+    POINT inertiaAnchor{};
+
+    // Mouse-left drag button held by the engine.
     bool mouseDown = false;
+
+    // Locked-away synthetic touch pointer path (cursor/clip untouched).
     bool synthDown = false;
+    int synthPointerId = -1;
     bool synthDeviceTried = false;
     bool synthFailureLogged = false;
     bool synthActiveLogged = false;
     HSYNTHETICPOINTERDEVICE synthDev = nullptr;
     POINT synthLast{};
 };
+
+struct TouchFramePoint {
+    int id = 0;
+    int x = 0;
+    int y = 0;
+    int pressure = 512;
+};
+
+struct TouchFrame {
+    int event = 0; // 0 move, 1 down, 2 up, 3 cancel
+    int changedId = 255;
+    int count = 0;
+    TouchFramePoint pts[10];
+    uint64_t ns = 0;
+};
+
 static std::mutex g_touchMu;
-static TouchInjectionState g_touch;
+static TouchEngineState g_touchEngine;
+static std::mutex g_touchQueueMu;
+static std::deque<TouchFrame> g_touchQueue;
+static HANDLE g_touchWakeEvent = nullptr;
 static std::atomic<bool> g_touchDown{false};
+
+static constexpr uint64_t kTouchLongPressNs = 500000000ULL;
+static constexpr uint64_t kTouchTapMaxNs = 420000000ULL;
+static constexpr double kTouchTapSlopDip = 5.0;
+static constexpr double kTouchPanSlopDip = 6.0;
+static constexpr double kTouchPinchRatio = 0.08;
+static constexpr double kTouchEdgeZoneDip = 12.0;
+static constexpr double kTouchEdgeTriggerDip = 22.0;
+static constexpr double kTouchSwipeThresholdDip = 32.0;
+
+static bool touchAnyActiveLocked(const TouchEngineState& s) {
+    for (int i = 0; i < 32; i++) if (s.contacts[i].active) return true;
+    return false;
+}
+static int touchTrackedIdsLocked(const TouchEngineState& s, int* out, int maxN) {
+    int n = 0;
+    for (int i = 0; i < 32; i++) {
+        const auto& c = s.contacts[i];
+        if (!c.active || c.ignored) continue;
+        if (out && n < maxN) out[n] = i;
+        n++;
+    }
+    return n;
+}
+static void touchRefreshDownFlagLocked() {
+    const auto& s = g_touchEngine;
+    bool any = touchAnyActiveLocked(s) || s.mouseDown || s.synthDown;
+    g_touchDown.store(any);
+}
 
 static bool pointOnTabletDisplay(int sx, int sy) {
     int l = g_geo.capL.load(), t = g_geo.capT.load(), r = g_geo.capR.load(), b = g_geo.capB.load();
@@ -5440,6 +5561,20 @@ static bool pointOnTabletDisplay(int sx, int sy) {
     DisplayTarget disp;
     if (!resolveDisplayAtPoint(POINT{sx, sy}, disp)) return false;
     return disp.kind == 2; // fail closed: never inject onto the Laptop/other display
+}
+
+static bool touchMapPoint(int x, int y, POINT& out) {
+    int sx = 0, sy = 0;
+    if (!streamToScreen(x, y, sx, sy)) return false;
+    if (!pointOnTabletDisplay(sx, sy)) return false;
+    out = POINT{sx, sy};
+    return true;
+}
+
+static double touchDpiScaleAt(POINT pt) {
+    HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    int dpi = monitorDpi(hm);
+    return dpi >= 48 ? (double)dpi / 96.0 : 1.75;
 }
 
 static POINTER_TYPE_INFO makeSyntheticTouch(POINT pt, bool down, bool update) {
@@ -5460,127 +5595,883 @@ static POINTER_TYPE_INFO makeSyntheticTouch(POINT pt, bool down, bool update) {
 }
 
 static bool ensureSyntheticTouchDeviceLocked() {
-    if (g_touch.synthDev) return true;
-    if (g_touch.synthDeviceTried) return false;
-    g_touch.synthDeviceTried = true;
-    g_touch.synthDev = CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE);
-    if (!g_touch.synthDev) {
+    auto& s = g_touchEngine;
+    if (s.synthDev) return true;
+    if (s.synthDeviceTried) return false;
+    s.synthDeviceTried = true;
+    s.synthDev = CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE);
+    if (!s.synthDev) {
         llog("touch: CreateSyntheticPointerDevice failed (err=" + std::to_string(GetLastError()) + "); locked-display touch unavailable");
     }
-    return g_touch.synthDev != nullptr;
+    return s.synthDev != nullptr;
 }
 
-// Caller must hold g_touchMu; returns false when the injection failed.
+// Caller must hold g_dlMu + g_touchMu; returns false when the injection failed.
 static bool injectSyntheticTouchLocked(POINT pt, bool down, bool update) {
-    if (!g_touch.synthDev) return false;
+    auto& s = g_touchEngine;
+    if (!s.synthDev) return false;
     POINTER_TYPE_INFO ti = makeSyntheticTouch(pt, down, update);
-    if (!InjectSyntheticPointerInput(g_touch.synthDev, &ti, 1)) {
-        if (!g_touch.synthFailureLogged) {
-            g_touch.synthFailureLogged = true;
+    if (!InjectSyntheticPointerInput(s.synthDev, &ti, 1)) {
+        if (!s.synthFailureLogged) {
+            s.synthFailureLogged = true;
             llog("touch: InjectSyntheticPointerInput failed (err=" + std::to_string(GetLastError()) + ")");
         }
         return false;
     }
-    g_touch.synthFailureLogged = false;
+    s.synthFailureLogged = false;
     return true;
 }
 
-static void releaseInjectedTouchLocked() {
-    if (g_touch.mouseDown) {
+// Documented SendInput action helpers (no hooks, no injection into games).
+static bool touchVkExtended(WORD vk) {
+    switch (vk) {
+        case VK_LWIN: case VK_RWIN: case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
+        case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT: case VK_INSERT: case VK_DELETE:
+        case VK_RCONTROL: case VK_RMENU: case VK_NUMLOCK: case VK_DIVIDE:
+            return true;
+        default: return false;
+    }
+}
+
+static bool touchSendKeyCombo(std::initializer_list<WORD> keys) {
+    WORD arr[8];
+    int k = 0;
+    for (WORD v : keys) if (k < 8) arr[k++] = v;
+    if (k == 0) return false;
+    INPUT in[16]{};
+    UINT n = 0;
+    for (int i = 0; i < k; i++) {
+        in[n].type = INPUT_KEYBOARD;
+        in[n].ki.wVk = arr[i];
+        in[n].ki.wScan = (WORD)MapVirtualKeyW(arr[i], MAPVK_VK_TO_VSC);
+        if (touchVkExtended(arr[i])) in[n].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+        n++;
+    }
+    for (int i = k - 1; i >= 0; i--) {
+        in[n].type = INPUT_KEYBOARD;
+        in[n].ki.wVk = arr[i];
+        in[n].ki.wScan = (WORD)MapVirtualKeyW(arr[i], MAPVK_VK_TO_VSC);
+        in[n].ki.dwFlags = KEYEVENTF_KEYUP | (touchVkExtended(arr[i]) ? KEYEVENTF_EXTENDEDKEY : 0);
+        n++;
+    }
+    return SendInput(n, in, sizeof(INPUT)) == n;
+}
+
+static void touchSendWheel(int deltaY, int deltaX) {
+    if (deltaY == 0 && deltaX == 0) return;
+    INPUT in[2]{};
+    UINT n = 0;
+    if (deltaY != 0) {
+        in[n].type = INPUT_MOUSE;
+        in[n].mi.dwFlags = MOUSEEVENTF_WHEEL;
+        in[n].mi.mouseData = (DWORD)(LONG)deltaY;
+        n++;
+    }
+    if (deltaX != 0) {
+        in[n].type = INPUT_MOUSE;
+        in[n].mi.dwFlags = MOUSEEVENTF_HWHEEL;
+        in[n].mi.mouseData = (DWORD)(LONG)deltaX;
+        n++;
+    }
+    SendInput(n, in, sizeof(INPUT));
+}
+
+static void touchSendCtrlWheel(int units) {
+    if (units == 0) return;
+    INPUT in[3]{};
+    in[0].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = VK_CONTROL;
+    in[1].type = INPUT_MOUSE;
+    in[1].mi.dwFlags = MOUSEEVENTF_WHEEL;
+    in[1].mi.mouseData = (DWORD)(LONG)units;
+    in[1].mi.dwExtraInfo = 0x4C544D4C; // LIMITLESS gesture marker (ignored by apps)
+    in[2].type = INPUT_KEYBOARD;
+    in[2].ki.wVk = VK_CONTROL;
+    in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(3, in, sizeof(INPUT));
+}
+
+static void touchSendMouseClick(POINT pt, bool rightButton) {
+    SetCursorPos(pt.x, pt.y);
+    g_clickInjectGuardNs.store(std::max(g_clickInjectGuardNs.load(), nowNs() + 350000000ULL));
+    INPUT in[2]{};
+    in[0].type = INPUT_MOUSE;
+    in[0].mi.dwFlags = rightButton ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+    in[1].type = INPUT_MOUSE;
+    in[1].mi.dwFlags = rightButton ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+    SendInput(2, in, sizeof(INPUT));
+}
+
+static void touchSendLeftDownLocked(TouchEngineState& s, POINT pt) {
+    SetCursorPos(pt.x, pt.y);
+    g_clickInjectGuardNs.store(std::max(g_clickInjectGuardNs.load(), nowNs() + 400000000ULL));
+    if (!s.mouseDown) {
         INPUT in{};
         in.type = INPUT_MOUSE;
-        in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
         SendInput(1, &in, sizeof(INPUT));
-        g_touch.mouseDown = false;
+        s.mouseDown = true;
     }
-    if (g_touch.synthDown) {
-        injectSyntheticTouchLocked(g_touch.synthLast, false, false);
-        g_touch.synthDown = false;
-    }
-    g_touchDown.store(g_touch.mouseDown || g_touch.synthDown);
 }
+
+static void touchSendLeftUpLocked(TouchEngineState& s) {
+    if (!s.mouseDown) return;
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof(INPUT));
+    s.mouseDown = false;
+}
+
+static void touchSendWinDTablet(POINT anchor) {
+    WinDPress press;
+    press.cursor = anchor;
+    DisplayTarget active;
+    if (resolveDisplayAtPoint(anchor, active)) {
+        press.device = active.device;
+        press.label = active.label;
+    } else {
+        DisplayTarget tab;
+        if (resolveTabletDisplay(tab)) {
+            press.device = tab.device;
+            press.label = tab.label;
+            press.cursor = POINT{(tab.rect.left + tab.rect.right) / 2, (tab.rect.top + tab.rect.bottom) / 2};
+            anchor = press.cursor;
+        }
+    }
+    press.preFg = GetForegroundWindow();
+    {
+        std::lock_guard<std::mutex> lk(g_winDPressMu);
+        press.seq = ++g_winDNextSeq;
+        g_winDPresses.push_back(press);
+    }
+    if (g_winDKeyEvent) SetEvent(g_winDKeyEvent);
+    // Suppress the key-poll watcher so it does not queue a second (cursor-display) press.
+    g_winDSkipKeyPollUntilNs.store(nowNs() + 300000000ULL);
+    touchSendKeyCombo({VK_LWIN, 'D'});
+}
+
+static void releaseInjectedTouchLocked() {
+    auto& s = g_touchEngine;
+    touchSendLeftUpLocked(s);
+    if (s.synthDown) {
+        injectSyntheticTouchLocked(s.synthLast, false, false);
+        s.synthDown = false;
+        s.synthPointerId = -1;
+    }
+    for (int i = 0; i < 32; i++) s.contacts[i] = TouchContactState{};
+    s.mode = TouchMode::Idle;
+    s.primaryId = -1;
+    s.edgeKind = 0;
+    s.pendingTap = false;
+    s.inertiaActive = false;
+    s.mouseDown = false;
+    touchRefreshDownFlagLocked();
+}
+
 static void releaseInjectedTouch() {
+    {
+        std::lock_guard<std::mutex> q(g_touchQueueMu);
+        g_touchQueue.clear();
+    }
     std::lock_guard<std::mutex> lk(g_touchMu);
     releaseInjectedTouchLocked();
 }
 
-static void injectTouch(int action, int x, int y) {
-    int sx = 0, sy = 0;
-    bool pos = streamToScreen(x, y, sx, sy) && pointOnTabletDisplay(sx, sy);
-    if (action == 0 && pos) {
-        // Record tablet touch launches explicitly too (covers synthetic-pointer touch where
-        // Windows promotes contacts to mouse asynchronously without a matching VK_LBUTTON poll).
-        recordLaunchClick(POINT{sx, sy});
-        g_clickInjectGuardNs.store(nowNs() + 300000000ULL);
+static void touchCancelClickIntent() {
+    g_escapeNs.store(nowNs());
+}
+
+static int touchEdgeKindAt(const TouchEngineState& s, POINT pt) {
+    int l = g_geo.capL.load(), t = g_geo.capT.load(), r = g_geo.capR.load(), b = g_geo.capB.load();
+    if (r <= l || b <= t) return 0;
+    double z = kTouchEdgeZoneDip * s.dpiScale;
+    if ((double)pt.x >= (double)r - z) return 2; // right edge -> notifications
+    if ((double)pt.x <= (double)l + z) return 1; // left edge -> widgets
+    if ((double)pt.y >= (double)b - z) return 3; // bottom edge -> start/taskbar
+    return 0;
+}
+
+static void touchEmitPanDeltaLocked(TouchEngineState& s, double screenDx, double screenDy) {
+    const double unitsPerPx = 1.2 / std::max(0.5, s.dpiScale);
+    s.wheelAccumY += screenDy * unitsPerPx;
+    s.wheelAccumX += -screenDx * unitsPerPx;
+    int dy = (int)std::trunc(s.wheelAccumY);
+    int dx = (int)std::trunc(s.wheelAccumX);
+    if (dy != 0) s.wheelAccumY -= (double)dy;
+    if (dx != 0) s.wheelAccumX -= (double)dx;
+    if (dy != 0 || dx != 0) touchSendWheel(dy, dx);
+}
+
+static void touchEmitPinchRatioLocked(TouchEngineState& s, double ratio) {
+    double lg = std::log(std::max(0.05, ratio));
+    double d = (lg - s.zoomLastLog) * 1200.0;
+    s.zoomLastLog = lg;
+    s.zoomAccum += d;
+    int units = (int)std::trunc(s.zoomAccum);
+    if (units != 0) {
+        s.zoomAccum -= (double)units;
+        touchSendCtrlWheel(units);
     }
-    // Same lock order as the display-lock paths: g_dlMu -> g_touchMu.
-    std::lock_guard<std::mutex> dl(g_dlMu);
-    std::lock_guard<std::mutex> tl(g_touchMu);
-    bool locked = g_dl.active;
-    int lockedKind = locked ? g_dl.kind : 0;
-    bool mouseAllowed = true;
-    bool useSynthetic = false;
-    if (locked) {
-        if (lockedKind == 2) {
-            // Locked to the Tablet/VDD display: the host mouse cursor is already confined to the target
-            // display, so normal mouse injection is allowed only inside the exact lock rectangle.
-            mouseAllowed = pos && sx >= g_dl.rect.left && sx < g_dl.rect.right &&
-                           sy >= g_dl.rect.top && sy < g_dl.rect.bottom;
-        } else {
-            // Locked elsewhere (Laptop/other display): never move, unclip, or click the host mouse cursor.
-            // Deliver the tablet's touch to the Tablet/VDD display as synthetic pointer contacts instead.
-            // Any Windows touch-to-mouse promotion is corrected by displayLockEnforce, which restores the
-            // cursor to its last in-lock position and re-applies ClipCursor every 4 ms.
-            mouseAllowed = false;
-            useSynthetic = true;
+}
+
+static void touchStartInertiaLocked(TouchEngineState& s, uint64_t now) {
+    double speed = std::hypot(s.twoVelX, s.twoVelY); // px/ms
+    if (speed < 0.12) return;
+    const double unitsPerPx = 1.2 / std::max(0.5, s.dpiScale);
+    s.inertiaVelY = s.twoVelY * unitsPerPx;
+    s.inertiaVelX = -s.twoVelX * unitsPerPx;
+    double sp = std::hypot(s.inertiaVelY, s.inertiaVelX);
+    if (sp > 10.0) {
+        s.inertiaVelY *= 10.0 / sp;
+        s.inertiaVelX *= 10.0 / sp;
+    }
+    s.inertiaAccumY = 0.0;
+    s.inertiaAccumX = 0.0;
+    s.inertiaLastNs = now;
+    s.inertiaAnchor = s.twoLastCentroid;
+    s.inertiaActive = true;
+}
+
+static void touchInertiaTickLocked(TouchEngineState& s, uint64_t now) {
+    if (!s.inertiaActive) return;
+    if (now <= s.inertiaLastNs) return;
+    double dtMs = (double)(now - s.inertiaLastNs) / 1e6;
+    if (dtMs > 40.0) dtMs = 40.0;
+    s.inertiaLastNs = now;
+    s.inertiaAccumY += s.inertiaVelY * dtMs;
+    s.inertiaAccumX += s.inertiaVelX * dtMs;
+    int dy = (int)std::trunc(s.inertiaAccumY);
+    int dx = (int)std::trunc(s.inertiaAccumX);
+    if (dy != 0) s.inertiaAccumY -= (double)dy;
+    if (dx != 0) s.inertiaAccumX -= (double)dx;
+    if (dy != 0 || dx != 0) touchSendWheel(dy, dx);
+    double decay = std::exp(-dtMs / 260.0);
+    s.inertiaVelY *= decay;
+    s.inertiaVelX *= decay;
+    if (std::hypot(s.inertiaVelY, s.inertiaVelX) < 0.03) s.inertiaActive = false;
+}
+
+static void touchFinishFiredLocked(TouchEngineState& s, uint64_t now) {
+    if (s.pendingTap) {
+        if (now >= s.pendingTapStartNs && now - s.pendingTapStartNs <= kTouchTapMaxNs + 120000000ULL) {
+            if (s.pendingTapKind == 2) {
+                touchSendMouseClick(s.pendingTapPoint, true);
+                touchCancelClickIntent();
+                llog("touch gesture: two-finger tap -> right click");
+            } else if (s.pendingTapKind == 3) {
+                touchSendKeyCombo({VK_LWIN, 'S'});
+                llog("touch gesture: three-finger tap -> search");
+            } else if (s.pendingTapKind == 4) {
+                touchSendKeyCombo({VK_LWIN, 'N'});
+                llog("touch gesture: four-finger tap -> notifications");
+            }
         }
-    } else {
-        mouseAllowed = pos;
+    }
+    s.pendingTap = false;
+    s.mode = TouchMode::Idle;
+    s.primaryId = -1;
+    s.edgeKind = 0;
+    touchRefreshDownFlagLocked();
+}
+
+static void touchBeginTwoFingerLocked(TouchEngineState& s, uint64_t now) {
+    int ids[2];
+    if (touchTrackedIdsLocked(s, ids, 2) != 2) return;
+    const POINT& a = s.contacts[ids[0]].cur;
+    const POINT& b = s.contacts[ids[1]].cur;
+    POINT ctr{(a.x + b.x) / 2, (a.y + b.y) / 2};
+    double dist = std::max(1.0, std::hypot((double)b.x - a.x, (double)b.y - a.y));
+    s.mode = TouchMode::TwoPending;
+    s.twoStartCentroid = s.twoLastCentroid = ctr;
+    s.twoStartDist = s.twoLastDist = dist;
+    s.twoMaxMove = 0.0;
+    s.twoMaxRatioDev = 0.0;
+    s.twoDownNs = now;
+    s.twoLastMoveNs = now;
+    s.twoVelX = s.twoVelY = 0.0;
+    s.wheelAccumX = s.wheelAccumY = 0.0;
+    s.zoomAccum = 0.0;
+    s.zoomLastLog = 0.0;
+    s.edgeKind = 0;
+    SetCursorPos(ctr.x, ctr.y); // wheel/zoom target window under the gesture centroid
+}
+
+static void touchBeginMultiFingerLocked(TouchEngineState& s, uint64_t now, TouchMode mode) {
+    int ids[4];
+    int n = touchTrackedIdsLocked(s, ids, 4);
+    if (n <= 0) return;
+    long sx = 0, sy = 0;
+    for (int i = 0; i < n && i < 4; i++) {
+        sx += s.contacts[ids[i]].cur.x;
+        sy += s.contacts[ids[i]].cur.y;
+    }
+    POINT ctr{(LONG)(sx / n), (LONG)(sy / n)};
+    s.mode = mode;
+    s.multiStartCentroid = s.multiLastCentroid = ctr;
+    s.multiMaxMove = 0.0;
+    s.multiDownNs = now;
+}
+
+static void touchFireEdgeLocked(TouchEngineState& s, int edge, uint64_t now) {
+    touchCancelClickIntent();
+    s.mode = TouchMode::Fired;
+    s.pendingTap = false;
+    s.edgeKind = 0;
+    if (edge == 2) {
+        touchSendKeyCombo({VK_LWIN, 'N'});
+        llog("touch gesture: edge swipe right -> notifications");
+    } else if (edge == 1) {
+        touchSendKeyCombo({VK_LWIN, 'W'});
+        llog("touch gesture: edge swipe left -> widgets");
+    } else if (edge == 3) {
+        touchSendKeyCombo({VK_LWIN});
+        llog("touch gesture: edge swipe bottom -> start");
+    }
+    touchRefreshDownFlagLocked();
+}
+
+static void touchUpdateSinglePendingMoveLocked(TouchEngineState& s, uint64_t now) {
+    if (s.primaryId < 0) return;
+    POINT cur = s.contacts[s.primaryId].cur;
+    s.singleCur = cur;
+    double dx = (double)cur.x - s.singleStart.x;
+    double dy = (double)cur.y - s.singleStart.y;
+    double dist = std::hypot(dx, dy);
+    double slop = kTouchTapSlopDip * s.dpiScale;
+    if (s.edgeKind != 0) {
+        double inward = 0.0, other = 0.0;
+        if (s.edgeKind == 2) { inward = -dx; other = dy; }
+        else if (s.edgeKind == 1) { inward = dx; other = dy; }
+        else if (s.edgeKind == 3) { inward = -dy; other = dx; }
+        double trigger = kTouchEdgeTriggerDip * s.dpiScale;
+        if (inward >= trigger && inward >= std::abs(other) * 0.9) {
+            int edge = s.edgeKind;
+            touchFireEdgeLocked(s, edge, now);
+            return;
+        }
+        // Keep waiting for inward edge swipe while motion is mostly inward; otherwise allow drag.
+        bool mostlyInward = inward > 0.0 && std::abs(other) <= inward * 1.2 + slop;
+        if (mostlyInward) return;
+        s.edgeKind = 0;
+    }
+    if (dist >= slop) {
+        s.mode = TouchMode::SingleDrag;
+        s.edgeKind = 0;
+        touchSendLeftDownLocked(s, s.singleStart);
+        SetCursorPos(cur.x, cur.y);
+    }
+}
+
+static void touchUpdateTwoMoveLocked(TouchEngineState& s, uint64_t now) {
+    int ids[4];
+    if (touchTrackedIdsLocked(s, ids, 4) != 2) return;
+    const POINT& a = s.contacts[ids[0]].cur;
+    const POINT& b = s.contacts[ids[1]].cur;
+    POINT ctr{(a.x + b.x) / 2, (a.y + b.y) / 2};
+    double dist = std::max(1.0, std::hypot((double)b.x - a.x, (double)b.y - a.y));
+    if (s.mode == TouchMode::TwoPending) {
+        double move = std::hypot((double)ctr.x - s.twoStartCentroid.x, (double)ctr.y - s.twoStartCentroid.y);
+        double ratio = dist / s.twoStartDist;
+        double dev = std::fabs(ratio - 1.0);
+        if (move > s.twoMaxMove) s.twoMaxMove = move;
+        if (dev > s.twoMaxRatioDev) s.twoMaxRatioDev = dev;
+        s.twoLastCentroid = ctr;
+        s.twoLastDist = dist;
+        double deltaDist = std::fabs(dist - s.twoStartDist);
+        if (dev >= kTouchPinchRatio && deltaDist >= move * 0.9) {
+            s.mode = TouchMode::TwoPinch;
+            s.zoomAccum = 0.0;
+            s.zoomLastLog = 0.0;
+            s.twoLastCentroid = ctr;
+            s.twoLastDist = dist;
+            s.twoLastMoveNs = now;
+            llog("touch gesture: two-finger pinch zoom");
+        } else if (move >= kTouchPanSlopDip * s.dpiScale) {
+            s.mode = TouchMode::TwoPan;
+            s.twoLastCentroid = ctr;
+            s.twoLastDist = dist;
+            s.twoLastMoveNs = now;
+            s.twoVelX = s.twoVelY = 0.0;
+            s.wheelAccumX = s.wheelAccumY = 0.0;
+            llog("touch gesture: two-finger pan/scroll");
+        }
+        return;
+    }
+    if (s.mode == TouchMode::TwoPan) {
+        double dx = (double)ctr.x - s.twoLastCentroid.x;
+        double dy = (double)ctr.y - s.twoLastCentroid.y;
+        if (s.twoLastMoveNs && now > s.twoLastMoveNs) {
+            double dtMs = (double)(now - s.twoLastMoveNs) / 1e6;
+            if (dtMs > 0.5 && dtMs < 100.0) {
+                double vx = dx / dtMs;
+                double vy = dy / dtMs;
+                s.twoVelX = s.twoVelX * 0.65 + vx * 0.35;
+                s.twoVelY = s.twoVelY * 0.65 + vy * 0.35;
+            }
+        }
+        s.twoLastMoveNs = now;
+        s.twoLastCentroid = ctr;
+        s.twoLastDist = dist;
+        touchEmitPanDeltaLocked(s, dx, dy);
+        return;
+    }
+    if (s.mode == TouchMode::TwoPinch) {
+        double ratio = dist / s.twoStartDist;
+        touchEmitPinchRatioLocked(s, ratio);
+        s.twoLastCentroid = ctr;
+        s.twoLastDist = dist;
+        s.twoLastMoveNs = now;
+    }
+}
+
+static void touchUpdateMultiMoveLocked(TouchEngineState& s, uint64_t now) {
+    int ids[4];
+    int n = touchTrackedIdsLocked(s, ids, 4);
+    int need = (s.mode == TouchMode::ThreePending) ? 3 : (s.mode == TouchMode::FourPending ? 4 : 0);
+    if (need == 0 || n != need) return;
+    long sx = 0, sy = 0;
+    for (int i = 0; i < n; i++) {
+        sx += s.contacts[ids[i]].cur.x;
+        sy += s.contacts[ids[i]].cur.y;
+    }
+    POINT ctr{(LONG)(sx / n), (LONG)(sy / n)};
+    double dx = (double)ctr.x - s.multiStartCentroid.x;
+    double dy = (double)ctr.y - s.multiStartCentroid.y;
+    double move = std::hypot(dx, dy);
+    if (move > s.multiMaxMove) s.multiMaxMove = move;
+    s.multiLastCentroid = ctr;
+    double swipe = kTouchSwipeThresholdDip * s.dpiScale;
+    if (std::max(std::abs(dx), std::abs(dy)) < swipe) return;
+    bool horizontal = std::abs(dx) >= std::abs(dy) * 1.15;
+    bool vertical = std::abs(dy) >= std::abs(dx) * 1.15;
+    if (!horizontal && !vertical) return;
+    touchCancelClickIntent();
+    if (s.mode == TouchMode::ThreePending) {
+        if (vertical) {
+            if (dy < 0) {
+                touchSendKeyCombo({VK_LWIN, VK_TAB});
+                llog("touch gesture: three-finger swipe up -> task view");
+            } else {
+                touchSendWinDTablet(s.multiStartCentroid);
+                llog("touch gesture: three-finger swipe down -> show desktop");
+            }
+        } else {
+            if (dx < 0) {
+                touchSendKeyCombo({VK_MENU, VK_TAB});
+                llog("touch gesture: three-finger swipe left -> next app");
+            } else {
+                touchSendKeyCombo({VK_MENU, VK_SHIFT, VK_TAB});
+                llog("touch gesture: three-finger swipe right -> previous app");
+            }
+        }
+        s.mode = TouchMode::Fired;
+        s.pendingTap = false;
+        s.edgeKind = 0;
+        touchRefreshDownFlagLocked();
+        return;
+    }
+    if (s.mode == TouchMode::FourPending) {
+        if (!horizontal) return; // 4-finger vertical swipes are not system-standard here
+        if (dx < 0) {
+            touchSendKeyCombo({VK_LWIN, VK_CONTROL, VK_RIGHT});
+            llog("touch gesture: four-finger swipe left -> next desktop");
+        } else {
+            touchSendKeyCombo({VK_LWIN, VK_CONTROL, VK_LEFT});
+            llog("touch gesture: four-finger swipe right -> previous desktop");
+        }
+        s.mode = TouchMode::Fired;
+        s.pendingTap = false;
+        s.edgeKind = 0;
+        touchRefreshDownFlagLocked();
+    }
+}
+
+static void touchProcessLockedAwayFrameLocked(const TouchFrame& f, uint64_t now) {
+    auto& s = g_touchEngine;
+    auto findMapped = [&](int id, POINT& out) -> bool {
+        for (int i = 0; i < f.count && i < 10; i++) {
+            if (f.pts[i].id != id) continue;
+            return touchMapPoint(f.pts[i].x, f.pts[i].y, out);
+        }
+        return false;
+    };
+    POINT pt{};
+    if (f.event == 1) {
+        if (s.synthDown) return; // preserve single-touch synthetic behavior; ignore extra fingers
+        if (!findMapped(f.changedId, pt)) return;
+        recordLaunchClick(pt);
+        g_clickInjectGuardNs.store(std::max(g_clickInjectGuardNs.load(), now + 1800000000ULL));
+        if (!ensureSyntheticTouchDeviceLocked()) return;
+        if (!s.synthActiveLogged) {
+            s.synthActiveLogged = true;
+            llog("touch: display lock excludes tablet; routing touch to tablet/VDD display via synthetic pointer input (cursor lock untouched)");
+        }
+        s.synthLast = pt;
+        s.synthPointerId = f.changedId;
+        if (injectSyntheticTouchLocked(s.synthLast, true, false)) s.synthDown = true;
+        touchRefreshDownFlagLocked();
+        return;
+    }
+    if (f.event == 0) {
+        if (s.synthDown && findMapped(s.synthPointerId, pt)) {
+            s.synthLast = pt;
+            injectSyntheticTouchLocked(s.synthLast, false, true);
+        }
+        return;
+    }
+    if (f.event == 2) {
+        if (s.synthDown && f.changedId == s.synthPointerId) {
+            if (findMapped(f.changedId, pt)) s.synthLast = pt;
+            injectSyntheticTouchLocked(s.synthLast, false, false);
+            s.synthDown = false;
+            s.synthPointerId = -1;
+            touchRefreshDownFlagLocked();
+        }
+        return;
+    }
+    if (f.event == 3) {
+        if (s.synthDown) {
+            injectSyntheticTouchLocked(s.synthLast, false, false);
+            s.synthDown = false;
+            s.synthPointerId = -1;
+        }
+        touchRefreshDownFlagLocked();
+    }
+}
+
+static void touchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
+    auto& s = g_touchEngine;
+    bool lockedAway = g_dl.active && g_dl.kind != 2;
+    if (lockedAway) {
+        touchProcessLockedAwayFrameLocked(f, now);
+        return;
+    }
+    // A new contact interrupts any kinetic scroll.
+    if (f.event == 1 && s.inertiaActive) s.inertiaActive = false;
+
+    POINT mapped[10]{};
+    bool mappedOk[10]{};
+    for (int i = 0; i < f.count && i < 10; i++) {
+        int id = f.pts[i].id;
+        if (id < 0 || id >= 32) continue;
+        POINT pt{};
+        if (!touchMapPoint(f.pts[i].x, f.pts[i].y, pt)) continue;
+        bool ok = true;
+        if (g_dl.active && g_dl.kind == 2) {
+            ok = pt.x >= g_dl.rect.left && pt.x < g_dl.rect.right && pt.y >= g_dl.rect.top && pt.y < g_dl.rect.bottom;
+        }
+        mapped[i] = pt;
+        mappedOk[i] = ok;
+        if (s.contacts[id].active && ok) s.contacts[id].cur = pt;
+    }
+    auto findMapped = [&](int id, POINT& out) -> bool {
+        if (id < 0 || id >= 32) return false;
+        for (int i = 0; i < f.count && i < 10; i++) {
+            if (f.pts[i].id == id && mappedOk[i]) { out = mapped[i]; return true; }
+        }
+        return false;
+    };
+
+    if (f.event == 3) {
+        releaseInjectedTouchLocked();
+        return;
     }
 
-    if (action == 0) {
-        releaseInjectedTouchLocked(); // a new DOWN must never stack on an unreleased button/contact
-        if (!pos) return;
-        if (useSynthetic) {
-            g_clickInjectGuardNs.store(std::max(g_clickInjectGuardNs.load(), nowNs() + 1800000000ULL));
-            if (!ensureSyntheticTouchDeviceLocked()) return;
-            if (!g_touch.synthActiveLogged) {
-                g_touch.synthActiveLogged = true;
-                llog("touch: display lock excludes tablet; routing touch to tablet/VDD display via synthetic pointer input (cursor lock untouched)");
-            }
-            g_touch.synthLast = POINT{sx, sy};
-            if (injectSyntheticTouchLocked(g_touch.synthLast, true, false)) {
-                g_touch.synthDown = true;
-                g_touchDown.store(true);
-            }
-        } else if (mouseAllowed) {
-            SetCursorPos(sx, sy);
-            if (!g_touch.mouseDown) {
-                INPUT in{};
-                in.type = INPUT_MOUSE;
-                in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-                SendInput(1, &in, sizeof(INPUT));
-                g_touch.mouseDown = true;
-                g_touchDown.store(true);
-            }
+    if (f.event == 1) {
+        int id = f.changedId;
+        POINT pt{};
+        if (id < 0 || id >= 32 || s.contacts[id].active || !findMapped(id, pt)) return;
+        bool first = !touchAnyActiveLocked(s);
+        TouchContactState& c = s.contacts[id];
+        c = TouchContactState{};
+        c.active = true;
+        c.ignored = !first;
+        c.start = c.cur = pt;
+        c.downNs = now;
+        if (first) {
+            s.primaryId = id;
+            s.dpiScale = touchDpiScaleAt(pt);
+            s.inertiaActive = false;
+            recordLaunchClick(pt);
+            g_clickInjectGuardNs.store(std::max(g_clickInjectGuardNs.load(), now + 300000000ULL));
+            SetCursorPos(pt.x, pt.y);
+            s.mode = TouchMode::SinglePending;
+            s.singleStart = s.singleCur = pt;
+            s.singleDownNs = now;
+            s.longPressDeadlineNs = now + kTouchLongPressNs;
+            s.edgeKind = touchEdgeKindAt(s, pt);
+            s.pendingTap = false;
+            touchRefreshDownFlagLocked();
+            return;
         }
-    } else if (action == 1) {
-        if (g_touch.synthDown) {
-            if (pos) {
-                g_touch.synthLast = POINT{sx, sy};
-                injectSyntheticTouchLocked(g_touch.synthLast, false, true);
-            }
-        } else if (g_touch.mouseDown && mouseAllowed) {
-            SetCursorPos(sx, sy);
+        int before = touchTrackedIdsLocked(s, nullptr, 0);
+        if (s.mode == TouchMode::SinglePending && before == 1) {
+            c.ignored = false;
+            s.edgeKind = 0;
+            s.pendingTap = false;
+            touchCancelClickIntent();
+            touchBeginTwoFingerLocked(s, now);
+            touchRefreshDownFlagLocked();
+            return;
         }
-    } else if (action == 2 || action == 3) {
-        if (pos) {
-            if (g_touch.synthDown) g_touch.synthLast = POINT{sx, sy};
-            else if (g_touch.mouseDown && mouseAllowed) SetCursorPos(sx, sy);
+        if (s.mode == TouchMode::TwoPending && before == 2) {
+            c.ignored = false;
+            touchCancelClickIntent();
+            touchBeginMultiFingerLocked(s, now, TouchMode::ThreePending);
+            touchRefreshDownFlagLocked();
+            return;
         }
-        // release even if the UP/CANCEL lands outside the active area (letterbox) so the button never sticks
-        releaseInjectedTouchLocked();
+        if (s.mode == TouchMode::ThreePending && before == 3) {
+            c.ignored = false;
+            touchCancelClickIntent();
+            touchBeginMultiFingerLocked(s, now, TouchMode::FourPending);
+            touchRefreshDownFlagLocked();
+            return;
+        }
+        touchRefreshDownFlagLocked();
+        return;
     }
+
+    if (f.event == 0) {
+        switch (s.mode) {
+            case TouchMode::SinglePending:
+                if (s.primaryId >= 0) touchUpdateSinglePendingMoveLocked(s, now);
+                break;
+            case TouchMode::SingleDrag:
+                if (s.primaryId >= 0 && s.contacts[s.primaryId].active) {
+                    POINT cur = s.contacts[s.primaryId].cur;
+                    s.singleCur = cur;
+                    SetCursorPos(cur.x, cur.y);
+                }
+                break;
+            case TouchMode::TwoPending:
+            case TouchMode::TwoPan:
+            case TouchMode::TwoPinch:
+                touchUpdateTwoMoveLocked(s, now);
+                break;
+            case TouchMode::ThreePending:
+            case TouchMode::FourPending:
+                touchUpdateMultiMoveLocked(s, now);
+                break;
+            default:
+                break;
+        }
+        return;
+    }
+
+    if (f.event == 2) {
+        int id = f.changedId;
+        if (id < 0 || id >= 32 || !s.contacts[id].active) return;
+        POINT pt{};
+        if (findMapped(id, pt)) s.contacts[id].cur = pt;
+        const TouchContactState lifting = s.contacts[id];
+        if (lifting.ignored) {
+            s.contacts[id] = TouchContactState{};
+            if (!touchAnyActiveLocked(s)) {
+                if (s.mode == TouchMode::Fired) touchFinishFiredLocked(s, now);
+                else {
+                    s.mode = TouchMode::Idle;
+                    s.primaryId = -1;
+                    s.edgeKind = 0;
+                    s.pendingTap = false;
+                    touchRefreshDownFlagLocked();
+                }
+            } else {
+                touchRefreshDownFlagLocked();
+            }
+            return;
+        }
+        switch (s.mode) {
+            case TouchMode::SinglePending: {
+                if (id != s.primaryId) break;
+                POINT clickPt = s.contacts[id].cur;
+                touchSendMouseClick(clickPt, false);
+                s.contacts[id] = TouchContactState{};
+                s.pendingTap = false;
+                if (touchAnyActiveLocked(s)) {
+                    for (int i = 0; i < 32; i++) if (s.contacts[i].active) s.contacts[i].ignored = true;
+                    s.mode = TouchMode::Fired;
+                } else {
+                    s.mode = TouchMode::Idle;
+                    s.primaryId = -1;
+                }
+                s.edgeKind = 0;
+                touchRefreshDownFlagLocked();
+                return;
+            }
+            case TouchMode::SingleDrag: {
+                if (id == s.primaryId) {
+                    SetCursorPos(lifting.cur.x, lifting.cur.y);
+                    touchSendLeftUpLocked(s);
+                    s.contacts[id] = TouchContactState{};
+                    if (touchAnyActiveLocked(s)) {
+                        for (int i = 0; i < 32; i++) if (s.contacts[i].active) s.contacts[i].ignored = true;
+                        s.mode = TouchMode::Fired;
+                        s.pendingTap = false;
+                    } else {
+                        s.mode = TouchMode::Idle;
+                        s.primaryId = -1;
+                    }
+                    s.edgeKind = 0;
+                    touchRefreshDownFlagLocked();
+                }
+                return;
+            }
+            case TouchMode::SingleLong: {
+                s.contacts[id] = TouchContactState{};
+                if (touchAnyActiveLocked(s)) {
+                    for (int i = 0; i < 32; i++) if (s.contacts[i].active) s.contacts[i].ignored = true;
+                    s.mode = TouchMode::Fired;
+                    s.pendingTap = false;
+                } else {
+                    s.mode = TouchMode::Idle;
+                    s.primaryId = -1;
+                }
+                s.edgeKind = 0;
+                touchRefreshDownFlagLocked();
+                return;
+            }
+            case TouchMode::TwoPending: {
+                // Update sample/final movement before deciding tap.
+                touchUpdateTwoMoveLocked(s, now);
+                if (s.mode != TouchMode::TwoPending) {
+                    // The final up sample crossed the pan/pinch slop: commit as a gesture, never a tap.
+                    if (s.mode == TouchMode::TwoPan) touchStartInertiaLocked(s, now);
+                    s.contacts[id] = TouchContactState{};
+                    for (int i = 0; i < 32; i++) if (s.contacts[i].active) s.contacts[i].ignored = true;
+                    s.pendingTap = false;
+                    s.mode = TouchMode::Fired;
+                    if (!touchAnyActiveLocked(s)) touchFinishFiredLocked(s, now);
+                    touchRefreshDownFlagLocked();
+                    return;
+                }
+                POINT ctr = s.twoLastCentroid;
+                double tapSlop = kTouchTapSlopDip * s.dpiScale;
+                bool cand = (now >= s.twoDownNs && now - s.twoDownNs <= kTouchTapMaxNs &&
+                             s.twoMaxMove <= tapSlop * 1.6 && s.twoMaxRatioDev <= kTouchPinchRatio);
+                s.contacts[id] = TouchContactState{};
+                for (int i = 0; i < 32; i++) if (s.contacts[i].active) s.contacts[i].ignored = true;
+                s.pendingTap = cand;
+                s.pendingTapPoint = ctr;
+                s.pendingTapStartNs = s.twoDownNs;
+                s.pendingTapKind = 2;
+                s.mode = TouchMode::Fired;
+                if (!touchAnyActiveLocked(s)) touchFinishFiredLocked(s, now);
+                touchRefreshDownFlagLocked();
+                return;
+            }
+            case TouchMode::TwoPan:
+            case TouchMode::TwoPinch: {
+                touchUpdateTwoMoveLocked(s, now);
+                if (s.mode == TouchMode::TwoPan) touchStartInertiaLocked(s, now);
+                s.contacts[id] = TouchContactState{};
+                for (int i = 0; i < 32; i++) if (s.contacts[i].active) s.contacts[i].ignored = true;
+                s.pendingTap = false;
+                s.mode = TouchMode::Fired;
+                if (!touchAnyActiveLocked(s)) touchFinishFiredLocked(s, now);
+                touchRefreshDownFlagLocked();
+                return;
+            }
+            case TouchMode::ThreePending:
+            case TouchMode::FourPending: {
+                touchUpdateMultiMoveLocked(s, now);
+                if (s.mode == TouchMode::Fired) {
+                    // A swipe fired during this final sample; remove the lifting contact and drain.
+                    s.contacts[id] = TouchContactState{};
+                    for (int i = 0; i < 32; i++) if (s.contacts[i].active) s.contacts[i].ignored = true;
+                    if (!touchAnyActiveLocked(s)) touchFinishFiredLocked(s, now);
+                    touchRefreshDownFlagLocked();
+                    return;
+                }
+                int kind = (s.mode == TouchMode::ThreePending) ? 3 : 4;
+                double tapSlop = kTouchTapSlopDip * s.dpiScale;
+                bool cand = (now >= s.multiDownNs && now - s.multiDownNs <= kTouchTapMaxNs &&
+                             s.multiMaxMove <= tapSlop * 1.6);
+                POINT ctr = s.multiLastCentroid;
+                s.contacts[id] = TouchContactState{};
+                for (int i = 0; i < 32; i++) if (s.contacts[i].active) s.contacts[i].ignored = true;
+                s.pendingTap = cand;
+                s.pendingTapPoint = ctr;
+                s.pendingTapStartNs = s.multiDownNs;
+                s.pendingTapKind = kind;
+                s.mode = TouchMode::Fired;
+                if (!touchAnyActiveLocked(s)) touchFinishFiredLocked(s, now);
+                touchRefreshDownFlagLocked();
+                return;
+            }
+            case TouchMode::Fired: {
+                s.contacts[id] = TouchContactState{};
+                if (!touchAnyActiveLocked(s)) touchFinishFiredLocked(s, now);
+                touchRefreshDownFlagLocked();
+                return;
+            }
+            default:
+                break;
+        }
+        s.contacts[id] = TouchContactState{};
+        touchRefreshDownFlagLocked();
+    }
+}
+
+static void enqueueTouchFrame(TouchFrame&& frame) {
+    if (!g_touchWakeEvent) return;
+    frame.ns = frame.ns ? frame.ns : nowNs();
+    if (frame.count < 0) frame.count = 0;
+    if (frame.count > 10) frame.count = 10;
+    {
+        std::lock_guard<std::mutex> lk(g_touchQueueMu);
+        while (g_touchQueue.size() >= 512) g_touchQueue.pop_front();
+        g_touchQueue.push_back(frame);
+    }
+    SetEvent(g_touchWakeEvent);
+}
+
+static void touchThread() {
+    setCurrentThreadName(L"Touch");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    while (g_app.running.load()) {
+        std::deque<TouchFrame> frames;
+        {
+            std::lock_guard<std::mutex> q(g_touchQueueMu);
+            frames.swap(g_touchQueue);
+        }
+        for (auto& f : frames) {
+            std::lock_guard<std::mutex> dl(g_dlMu);
+            std::lock_guard<std::mutex> tl(g_touchMu);
+            touchProcessFrameLocked(f, f.ns ? f.ns : nowNs());
+        }
+        DWORD waitMs = 100;
+        {
+            std::lock_guard<std::mutex> dl(g_dlMu);
+            std::lock_guard<std::mutex> tl(g_touchMu);
+            auto& s = g_touchEngine;
+            uint64_t t = nowNs();
+            bool lockedAway = g_dl.active && g_dl.kind != 2;
+            if (!lockedAway && s.mode == TouchMode::SinglePending && t >= s.longPressDeadlineNs) {
+                touchCancelClickIntent();
+                touchSendMouseClick(s.singleCur, true);
+                s.mode = TouchMode::SingleLong;
+                s.edgeKind = 0;
+                llog("touch gesture: long-press -> right click");
+            }
+            if (s.inertiaActive) {
+                touchInertiaTickLocked(s, t);
+                waitMs = 8;
+            }
+            if (!lockedAway && s.mode == TouchMode::SinglePending) {
+                uint64_t deadline = s.longPressDeadlineNs;
+                int64_t diffMs = (int64_t)((deadline > t ? deadline - t : 0) / 1000000ULL);
+                DWORD dm = (DWORD)std::clamp<int64_t>(diffMs, 1, 100);
+                if (dm < waitMs) waitMs = dm;
+            }
+        }
+        if (g_touchWakeEvent) WaitForSingleObject(g_touchWakeEvent, waitMs);
+        else Sleep(waitMs);
+    }
+    std::lock_guard<std::mutex> dl(g_dlMu);
+    std::lock_guard<std::mutex> tl(g_touchMu);
+    releaseInjectedTouchLocked();
 }
 
 static HHOOK g_mouseHook = nullptr;
@@ -6545,7 +7436,8 @@ static void controlReaderThread() {
             g_app.islandRect[1].store(y);
             g_app.islandRect[2].store(x + w);
             g_app.islandRect[3].store(y + h);
-            g_app.islandExpanded.store(expanded);
+            bool wasExpanded = g_app.islandExpanded.exchange(expanded);
+            if (expanded && !wasExpanded) releaseInjectedTouch();
             PostMessageW(g_hwnd, WM_APP + 10, 0, 0);
         } else if (type == 106 && len >= 8) {
             uint32_t reqId = getU32(payload.data());
@@ -6567,15 +7459,51 @@ static void controlReaderThread() {
                  " -> " + (portrait ? "portrait" : "landscape"));
             PostMessageW(g_hwnd, WM_APP + 23, 0, 0);
         } else if (type == 4 && len >= 8) {
-            int action = payload[0];
+            // Legacy single-pointer touch packet (action 0=down 1=move 2=up 3=cancel).
+            int action = payload[0] & 0xFF;
+            int pointerId = len >= 2 ? (payload[1] & 0xFF) : 0;
             int x = (int16_t)getU16(payload.data() + 4);
             int y = (int16_t)getU16(payload.data() + 6);
-            if (g_app.streaming.load() && g_app.mode.load() == 0 && !g_app.islandExpanded.load()) injectTouch(action, x, y);
+            if (g_app.streaming.load() && g_app.mode.load() == 0 && !g_app.islandExpanded.load()) {
+                TouchFrame f;
+                f.event = action == 0 ? 1 : (action == 1 ? 0 : (action == 2 ? 2 : 3));
+                f.changedId = (f.event == 0) ? 255 : pointerId;
+                if (f.event != 3) {
+                    f.count = 1;
+                    f.pts[0].id = pointerId;
+                    f.pts[0].x = x;
+                    f.pts[0].y = y;
+                    f.pts[0].pressure = len >= 10 ? (int)getU16(payload.data() + 8) : 512;
+                }
+                enqueueTouchFrame(std::move(f));
+            }
+        } else if (type == 120 && len >= 4) {
+            // Atomic multi-pointer touch frame: u8 event, u8 changedId, u8 count, u8 reserved,
+            // count * { u8 pointerId; u8 reserved; u16 pressure; i16 x; i16 y; u32 reserved }.
+            int ev = payload[0] & 0xFF;
+            int changed = payload[1] & 0xFF;
+            int count = payload[2] & 0xFF;
+            if (count <= 10 && (uint32_t)len >= 4u + 12u * (uint32_t)count &&
+                g_app.streaming.load() && g_app.mode.load() == 0 && !g_app.islandExpanded.load()) {
+                TouchFrame f;
+                f.event = ev;
+                f.changedId = changed;
+                f.count = ev == 3 ? 0 : count;
+                for (int i = 0; i < count && i < 10; i++) {
+                    uint32_t o = 4u + 12u * (uint32_t)i;
+                    f.pts[i].id = payload[o] & 0xFF;
+                    f.pts[i].pressure = (int)getU16(payload.data() + o + 2);
+                    f.pts[i].x = (int16_t)getU16(payload.data() + o + 4);
+                    f.pts[i].y = (int16_t)getU16(payload.data() + o + 6);
+                }
+                enqueueTouchFrame(std::move(f));
+            }
         } else if (type == 107 && len >= 1) {
             int mode = payload[0];
             if (mode != 0 && mode != 2) mode = 0; // only Display (0) and Control Deck (2); Performance removed
             int old = g_app.mode.exchange(mode);
             if (old != mode) {
+                releaseInjectedTouch();
                 if (mode == 2) setStatus("Tablet in Control Deck mode (native UI)");
                 g_wantStreaming.store(g_app.connected.load() && mode == 0);
                 PostMessageW(g_hwnd, WM_APP + 12, 0, 0); // UI thread reconciles the video worker state
@@ -11067,8 +11995,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     g_clickWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_winAnimWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_touchWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_winDKeyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::thread([]() { cursorSenderThread(); }).detach();
+    std::thread([]() { touchThread(); }).detach();
     std::thread([]() { windowPlacementThread(); }).detach();
     std::thread([]() { windowAnimThread(); }).detach();
     std::thread([]() { winDKeyThread(); }).detach();

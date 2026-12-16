@@ -154,7 +154,7 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   `SOFTWARE H264 FALLBACK (LITE 1080p60)` plus `stream.width/height` and `power.{dgpu,autoLite,liteActive,liteReason}`; host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
-  `[TEST OVERRIDE]`). Android 0.3.8 (versionCode 10; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
+  `[TEST OVERRIDE]`). Android 0.3.9 (versionCode 11; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; experimental PC-selected Violet Glass Island theme added in 0.3.8/10; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
   behavior: cursor thread waitable-timer units fixed (`-80000` = 8 ms / 125 Hz instead of accidental 0.4 ms),
@@ -246,17 +246,36 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   sized ~42 px tall at 2560x1600. The pointer is visible only while the host cursor is inside the VDD monitor bounds, no touch is active, and Windows reports the system cursor as actually shown (`CURSOR_SHOWING` with non-null `hCursor`). When a foreground app/game hides the system cursor (`ShowCursor(FALSE)`, `SetCursor(NULL)`, GLFW cursor-disabled/raw-mouse FPS controls, fullscreen video, etc.) the tablet overlay is suppressed so no artificial arrow floats over game crosshairs; transition logging records hidden/visible. `CursorView` is cursor-only; the old bottom-left stream HUD pill (FPS/latency/drops) was removed in Session 37. Island hover/click/wheel handling works in **every mode** (Secondary Display, Performance,
   Control Deck), so moving the host cursor to the top-center activation zone opens the Island over native
   dashboards too. Clicks on the rest of the native-mode UI still require touch (full pointer bridge remains future work).
-- Touch/pen: Android `MotionEvent` → `InputEvent` → host `Touch` control message (stream space). The host maps
-  the touch to the current Tablet/VDD display rect and **fails closed** unless `MonitorFromPoint` confirms the target is
-  the VDD/tablet monitor — a tablet touch can never be mapped onto the Laptop or another display. Unlocked or locked to
-  Tablet: normal mouse move/down/up injection (`SetCursorPos` + `SendInput`, including drag during `action=1`) inside
-  the VDD/lock rect. When Display Lock targets another display (e.g., Laptop): the host never moves, unclips, or clicks
-  the host mouse cursor; it delivers the same down/update/up stream to the Tablet/VDD display as synthetic pointer
-  contacts (`CreateSyntheticPointerDevice(PT_TOUCH)` + `InjectSyntheticPointerInput`, real virtual-screen pixels), so
-  touches still act on the tablet's displayed desktop without interfering with the lock. Windows touch-to-mouse
-  promotion for legacy apps is compensated by the 4 ms lock watchdog, which restores the cursor to its last in-lock
-  position and re-applies `ClipCursor`. UP/CANCEL and any lock change release the active button/contact so nothing sticks;
-  touching never changes or releases Display Lock.
+- Touch/multi-touch gesture engine (Session 55): Android `MainActivity.onTouchEvent` tracks every forwarded pointer
+  (`LinkedHashMap` pointerId -> stream-space x/y through the aspect-fit viewport) and sends one atomic **TouchFrame**
+  (`T_TOUCH_FRAME` type 120; header event/changedPointerId/count + 12-byte entries) per `MotionEvent`, so all fingers
+  in a frame update together; legacy single-pointer `Touch` type 4 is still accepted. The host dedicated `Touch` thread
+  (`g_touchWakeEvent`, lock-protected frame queue, 8 ms inertia ticks / timed long-press) owns a gesture state machine
+  and **fails closed** for points not confirmed on the Tablet/VDD monitor (never injected onto the Laptop/another
+  display). Unlocked or locked to Tablet, gestures synthesize documented Win32 input only (`SetCursorPos` + `SendInput`,
+  no hooks/game injection):
+  - 1-finger tap = left click, double-tap = double click, drag after 4-DIP slop = left-button drag (cursor moves with
+    the finger), press-and-hold 500 ms = right click context menu; extra fingers during a drag/long-press are ignored.
+  - 2-finger pan = fractional horizontal/vertical wheel scrolling (`MOUSEEVENTF_WHEEL`/`HWHEEL`, 1.2 wheel units per
+    screen px / DPI scale, cursor anchored to gesture centroid) with velocity-smoothed kinetic inertia (260 ms decay,
+    stops at <0.03 units/ms); 2-finger pinch/spread = `Ctrl + wheel` zoom (1200 units per log distance ratio);
+    two-finger tap (<=420 ms, within slop) = right click.
+  - 3-finger swipe up = `Win+Tab` Task View; down = tablet-display-scoped Show Desktop (queues an explicit `WinDPress`
+    for the tablet/VDD display, suppresses key-poll duplicate via `g_winDSkipKeyPollUntilNs`, then `Win+D`); left/right =
+    `Alt+Tab` / `Alt+Shift+Tab` recent-app switching; 3-finger tap = `Win+S` Search.
+  - 4-finger swipe left/right = `Win+Ctrl+Right/Left` virtual desktops; 4-finger tap = `Win+N` notifications.
+  - 1-finger edge swipes from a DPI-scaled 12-DIP edge zone with 22-DIP inward trigger: right edge = `Win+N`
+    notifications, left edge = `Win+W` widgets, bottom edge up = `Win` Start/taskbar; taps inside the edge zone still
+    click normally.
+  - Gesture recognition uses 5-DIP tap slop, 6-DIP pan slop / 8% pinch ratio commitment, 32-DIP multi-finger swipe
+    threshold, per-gesture timing, and cancels stale click/placement intent via `g_escapeNs` on multi-touch/edge
+    gestures while primary touch-down still calls `recordLaunchClick` for per-display launch routing.
+  - When Display Lock targets another display (e.g., Laptop): the host never moves, unclips, or clicks the host mouse
+    cursor; it delivers the contact to the Tablet/VDD display as synthetic pointer contacts
+    (`CreateSyntheticPointerDevice(PT_TOUCH)` + `InjectSyntheticPointerInput`, real virtual-screen pixels), preserving
+    lock status. Windows touch-to-mouse promotion for legacy apps is compensated by the 4 ms lock watchdog, which
+    restores the cursor to its last in-lock position and re-applies `ClipCursor`. UP/CANCEL and any lock/display/mode/
+    stream/Island change release the active button/contact and clear queued frames so nothing sticks.
 - Display Lock: keeps the cursor on one full display (Laptop/primary, Tablet/VDD, or whichever monitor is under the
   cursor) via `ClipCursor(monitorRect)`, re-asserted every 4 ms by the cursor-sender watchdog (clamps `SetCursorPos`,
   restores the clip if Windows/another app releases or narrows it, and remembers the last in-lock cursor position so a
@@ -450,12 +469,12 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
 ## 10. Startup & resilience
 
 - **Single-file packaged exe (Session 41, updated Session 42)**: `windows/package.ps1` builds the Android APK
-  (versionCode 10 / 0.3.8), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
+  (versionCode 11 / 0.3.9), Release `limitless_camtool.exe` + `limitless_vcam_source.dll`, stages fonts, bundled
   platform-tools `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`, APK and adb NOTICE, then configures CMake with
   `-DLIMITLESS_EMBED_RUNTIME=ON` to embed the payload as RCDATA resources (199 stamp, 201-213 payload range; 12
   files: 5 Geist/Geist Mono TTFs, adb + 2 DLLs, APK, camtool, vcam DLL, adb NOTICE) into `Limitless.exe`
   (Release, static MSVC CRT via `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`, only Windows system DLL imports).
-  Output: `dist\Limitless.exe` (~14.6 MB; links `windowsapp.lib` for C++/WinRT SMTC media metadata) + Desktop shortcut `Limitless.lnk`.
+  Output: `dist\Limitless.exe` (~14.7 MB; links `windowsapp.lib` for C++/WinRT SMTC media metadata) + Desktop shortcut `Limitless.lnk`.
 - **Runtime extraction**: `prepareRuntimePayload()` runs before anything else on startup, compares the embedded
   stamp resource with `%LOCALAPPDATA%\Limitless\runtime\.stamp` (or checks file sizes), and writes the payload to
   `runtime\` (`fonts\*`, `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `limitless.apk`, `limitless_camtool.exe`,
@@ -472,7 +491,7 @@ using `SendInput` media VKs (`media`). No media data is fabricated: no active se
   disconnected (tablet plugged in later, debugging prompt accepted, tablet app killed); unexpected control loss
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
-  app version is 0.3.8 / versionCode 10; handshake appVersion string updated to 0.3.8.
+  app version is 0.3.9 / versionCode 11; handshake appVersion string updated to 0.3.9.
 - Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),

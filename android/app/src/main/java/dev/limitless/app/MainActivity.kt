@@ -47,7 +47,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private var lastSavedBrightness = -1
     private val reqSeq = AtomicInteger(1000)
     private var pausedStream = false
-    private var activePointerId = -1
+    // Active forwarded tablet touch contacts: pointerId -> latest stream-space [x, y] (insertion order).
+    private val forwardedPointers = LinkedHashMap<Int, IntArray>()
     private var activityResumed = false
     private var glRunning = true
 
@@ -144,6 +145,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     private fun applyMode(mode: Int) {
         val safeMode = if (mode == Proto.MODE_DECK) Proto.MODE_DECK else Proto.MODE_SECONDARY
+        if (safeMode != Proto.MODE_SECONDARY) cancelForwardedPointers()
         AppState.mode = safeMode
         val secondary = safeMode == Proto.MODE_SECONDARY
         surfaceView.visibility = if (secondary) View.VISIBLE else View.INVISIBLE
@@ -222,6 +224,12 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     // ------------------------------------------------------------ Activity touch → PC mouse (Secondary Display)
+    private fun cancelForwardedPointers() {
+        if (forwardedPointers.isEmpty()) return
+        control?.sendTouchFrame(3, 0, IntArray(0), IntArray(0), IntArray(0))
+        forwardedPointers.clear()
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (AppState.mode != Proto.MODE_SECONDARY) return super.onTouchEvent(event)
         if (!AppState.controlConnected) return super.onTouchEvent(event)
@@ -229,49 +237,76 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         val vh = surfaceView.height.coerceAtLeast(1).toFloat()
         val (sw, sh) = streamSize()
         val vp = streamViewport(vw, vh)
-        fun send(action: Int, x: Float, y: Float) {
-            val sx = ((x - vp[0]) * sw / vp[2]).toInt().coerceIn(0, sw.toInt() - 1)
-            val sy = ((y - vp[1]) * sh / vp[3]).toInt().coerceIn(0, sh.toInt() - 1)
-            control?.sendTouch(action, 0, 0, 0, sx, sy)
-        }
+        val swMax = sw.toInt().coerceAtLeast(1) - 1
+        val shMax = sh.toInt().coerceAtLeast(1) - 1
         fun inViewport(x: Float, y: Float): Boolean =
             x >= vp[0] && x <= vp[0] + vp[2] && y >= vp[1] && y <= vp[1] + vp[3]
+        fun mapToStream(x: Float, y: Float): IntArray {
+            val sx = ((x - vp[0]) * sw / vp[2]).toInt().coerceIn(0, swMax)
+            val sy = ((y - vp[1]) * sh / vp[3]).toInt().coerceIn(0, shMax)
+            return intArrayOf(sx, sy)
+        }
+        fun sendFrame(frameEvent: Int, changed: Int) {
+            val n = minOf(forwardedPointers.size, 10)
+            val ids = IntArray(n); val xs = IntArray(n); val ys = IntArray(n)
+            var i = 0
+            for ((id, p) in forwardedPointers) {
+                if (i >= n) break
+                ids[i] = id; xs[i] = p[0]; ys[i] = p[1]; i++
+            }
+            control?.sendTouchFrame(frameEvent, changed, ids, xs, ys)
+        }
+        fun updateForwardedPositions() {
+            val count = event.pointerCount
+            for (i in 0 until count) {
+                val id = event.getPointerId(i)
+                if (!forwardedPointers.containsKey(id)) continue
+                forwardedPointers[id] = mapToStream(event.getX(i), event.getY(i))
+            }
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (!inViewport(event.x, event.y)) return true
-                activePointerId = event.getPointerId(0)
-                send(0, event.x, event.y)
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val id = activePointerId
-                if (id >= 0) {
-                    val idx = event.findPointerIndex(id)
-                    if (idx >= 0) send(1, event.getX(idx), event.getY(idx))
-                }
+                val idx = event.actionIndex
+                val x = event.getX(idx); val y = event.getY(idx)
+                if (!inViewport(x, y)) return true
+                val id = event.getPointerId(idx)
+                forwardedPointers[id] = mapToStream(x, y)
+                sendFrame(1, id)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // single-pointer forwarding: ignore additional fingers
+                val idx = event.actionIndex
+                val x = event.getX(idx); val y = event.getY(idx)
+                if (!inViewport(x, y)) return true
+                if (forwardedPointers.size >= 10) return true
+                val id = event.getPointerId(idx)
+                forwardedPointers[id] = mapToStream(x, y)
+                sendFrame(1, id)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                updateForwardedPositions()
+                if (forwardedPointers.isNotEmpty()) sendFrame(0, 255)
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                val upId = event.getPointerId(event.actionIndex)
-                if (upId == activePointerId) {
-                    send(2, event.getX(event.actionIndex), event.getY(event.actionIndex))
-                    activePointerId = -1
-                }
+                val idx = event.actionIndex
+                val id = event.getPointerId(idx)
+                if (!forwardedPointers.containsKey(id)) return true
+                forwardedPointers[id] = mapToStream(event.getX(idx), event.getY(idx))
+                sendFrame(2, id)
+                forwardedPointers.remove(id)
             }
             MotionEvent.ACTION_UP -> {
-                val id = activePointerId
-                if (id >= 0) {
-                    val idx = event.findPointerIndex(id)
-                    val x = if (idx >= 0) event.getX(idx) else event.x
-                    val y = if (idx >= 0) event.getY(idx) else event.y
-                    send(2, x, y)
+                val idx = event.actionIndex
+                val id = event.getPointerId(idx)
+                if (forwardedPointers.containsKey(id)) {
+                    forwardedPointers[id] = mapToStream(event.getX(idx), event.getY(idx))
+                    sendFrame(2, id)
+                    forwardedPointers.remove(id)
                 }
-                activePointerId = -1
+                // Defensive: if the system delivered UP without per-pointer ups, cancel stragglers.
+                if (forwardedPointers.isNotEmpty()) cancelForwardedPointers()
             }
             MotionEvent.ACTION_CANCEL -> {
-                if (activePointerId >= 0) send(3, event.x, event.y)
-                activePointerId = -1
+                cancelForwardedPointers()
             }
             else -> return false
         }
@@ -350,6 +385,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     override fun onControlDisconnected() {
         runOnUiThread {
+            cancelForwardedPointers()
             AppState.resetHostState()
             if (island.isOpen()) island.collapseNow()
             island.invalidate()

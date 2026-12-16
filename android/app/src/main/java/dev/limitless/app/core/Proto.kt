@@ -49,6 +49,7 @@ object Proto {
     const val T_DECK_EXEC = 106
     const val T_MODE_CHANGED = 107
     const val T_ORIENTATION = 109
+    const val T_TOUCH_FRAME = 120 // device -> host: atomic multi-pointer touch frame (12 bytes/pointer)
 
     // telemetry envelope types
     const val T_PC_TELEMETRY = 1
@@ -57,5 +58,5 @@ object Proto {
     const val MODE_SECONDARY = 0
     const val MODE_DECK = 2
 
-    const val VERSION_NAME = "0.3.8"
+    const val VERSION_NAME = "0.3.9"
 }
