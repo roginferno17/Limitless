@@ -152,3 +152,11 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
     Foundation; if it is unavailable, the Microsoft H.264 Encoder MFT software fallback is explicitly surfaced in
     logs, host status/UI and telemetry (`SOFTWARE H264 FALLBACK`) - never silent. Streaming stays on the same
     localhost/ADB-forward channels; no new listener or privilege.
+
+19. **Immersive work-area expansion**: Immersive Mode uses documented Win32 APIs only (`ShowWindow` on the
+    secondary taskbar, `SystemParametersInfoW(SPI_SETWORKAREA)` scoped to the Tablet/VDD monitor, and padding-preserving
+    `SetWindowPos` on maximized windows of that monitor). It never persists work-area changes to the registry/system
+    settings (`SPIF_UPDATEINIFILE` and `SPIF_SENDCHANGE` are not used for expansion); the original work rectangle is
+    stored per-user in `HKCU\Software\Limitless\immersiveBackup` while active and restored/deleted on toggle-off,
+    disconnect, control loss, host exit or next-startup crash recovery. Primary taskbar, other displays and cursor are
+    untouched.

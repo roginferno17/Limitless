@@ -182,7 +182,11 @@ static std::atomic<bool> g_immersive{false};
 static std::mutex g_immersiveMu;
 static std::vector<HWND> g_immersiveTaskbars;
 static std::vector<BOOL> g_immersiveTaskbarWasVisible;
+static RECT g_immersiveMonitorRect{};
+static RECT g_immersiveOrigWork{};
+static bool g_immersiveHasOrigWork = false;
 static void sendImmersiveState();
+static void immersiveEnforce(const char* why);
 static void sendAudioLevel(bool force);
 
 // tablet camera override (tablet JPEG stream -> NV12 shared memory -> Windows virtual camera; laptop webcam disabled)
@@ -5181,12 +5185,44 @@ static void updateIslandHookOnUi() {
 }
 
 // ============================================================================ immersive mode
-// Hides the secondary-display taskbar on the Tablet/VDD monitor (Shell_SecondaryTrayWnd) so the
-// tablet gets a clean, distraction-free desktop. The primary taskbar and all windows stay untouched.
+// Hides the secondary-display taskbar on the Tablet/VDD monitor AND expands that monitor's work
+// area to the full monitor rect so maximized windows / the desktop extend all the way to the
+// bottom boundary (no empty taskbar strip). Restores the original work area and taskbar on off,
+// disconnect, control loss, host exit, and recovers after an unclean exit via a registry backup.
 static void sendImmersiveState() {
     if (!g_app.connected.load()) return;
     uint8_t p[4] = {(uint8_t)(g_immersive.load() ? 1 : 0), 0, 0, 0};
     sendCtrl(18, p, 4);
+}
+
+static bool immersiveRectEq(const RECT& a, const RECT& b) {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+static std::string immersiveRectStr(const RECT& r) {
+    return std::to_string(r.left) + "," + std::to_string(r.top) + "-" + std::to_string(r.right) + "," + std::to_string(r.bottom);
+}
+
+static void immersiveBackupSave(const RECT& mon, const RECT& work, bool taskbarVisible) {
+    wchar_t buf[160] = {};
+    swprintf(buf, 160, L"%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%d",
+             mon.left, mon.top, mon.right, mon.bottom, work.left, work.top, work.right, work.bottom, taskbarVisible ? 1 : 0);
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"immersiveBackup", REG_SZ, buf,
+                    (DWORD)((wcslen(buf) + 1) * sizeof(wchar_t)));
+}
+static bool immersiveBackupLoad(RECT& mon, RECT& work, bool& taskbarVisible) {
+    wchar_t buf[160] = {};
+    DWORD sz = sizeof(buf), type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"immersiveBackup", RRF_RT_REG_SZ, &type, buf, &sz) != ERROR_SUCCESS) return false;
+    buf[159] = 0;
+    int vis = 0;
+    if (swscanf(buf, L"%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%d",
+                &mon.left, &mon.top, &mon.right, &mon.bottom,
+                &work.left, &work.top, &work.right, &work.bottom, &vis) != 9) return false;
+    taskbarVisible = vis != 0;
+    return true;
+}
+static void immersiveBackupClear() {
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"immersiveBackup");
 }
 
 struct ImmersiveEnumCtx {
@@ -5205,34 +5241,120 @@ static BOOL CALLBACK immersiveEnumTaskbarsProc(HWND h, LPARAM lp) {
     ctx->handles.push_back(h);
     return TRUE;
 }
+static void immersiveCollectTaskbars(const RECT& tablet, std::vector<HWND>& out) {
+    out.clear();
+    ImmersiveEnumCtx ctx;
+    ctx.tablet = tablet;
+    EnumWindows(immersiveEnumTaskbarsProc, (LPARAM)&ctx);
+    out = std::move(ctx.handles);
+}
 
-static int immersiveHideTaskbarsLocked() {
-    if (g_immersiveTaskbars.empty()) {
-        DisplayTarget t;
-        if (!resolveTabletDisplay(t)) return 0;
-        ImmersiveEnumCtx ctx;
-        ctx.tablet = t.rect;
-        EnumWindows(immersiveEnumTaskbarsProc, (LPARAM)&ctx);
-        for (HWND h : ctx.handles) {
-            if (!IsWindow(h)) continue;
+// Hide every Shell_SecondaryTrayWnd intersecting the tablet monitor (including taskbars that
+// Explorer re-created after the toggle). Returns the number of windows hidden right now.
+static int immersiveHideTaskbarsLocked(const RECT& tablet) {
+    for (size_t i = 0; i < g_immersiveTaskbars.size();) {
+        if (!IsWindow(g_immersiveTaskbars[i])) {
+            g_immersiveTaskbars.erase(g_immersiveTaskbars.begin() + (ptrdiff_t)i);
+            if (i < g_immersiveTaskbarWasVisible.size()) g_immersiveTaskbarWasVisible.erase(g_immersiveTaskbarWasVisible.begin() + (ptrdiff_t)i);
+        } else {
+            i++;
+        }
+    }
+    std::vector<HWND> found;
+    immersiveCollectTaskbars(tablet, found);
+    for (HWND h : found) {
+        if (!IsWindow(h)) continue;
+        bool known = false;
+        for (HWND k : g_immersiveTaskbars) { if (k == h) { known = true; break; } }
+        if (!known) {
             BOOL vis = IsWindowVisible(h);
-            ShowWindow(h, SW_HIDE);
             g_immersiveTaskbars.push_back(h);
             g_immersiveTaskbarWasVisible.push_back(vis);
         }
-        return (int)g_immersiveTaskbars.size();
     }
-    int count = 0;
+    int hidden = 0;
     for (size_t i = 0; i < g_immersiveTaskbars.size(); i++) {
         HWND h = g_immersiveTaskbars[i];
-        if (!IsWindow(h)) continue;
-        if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
-        count++;
+        if (IsWindow(h) && IsWindowVisible(h)) {
+            ShowWindow(h, SW_HIDE);
+            hidden++;
+        }
     }
-    return count;
+    return hidden;
 }
 
-static void immersiveRestoreTaskbarsLocked(const char* why) {
+struct ImmersiveMonitor {
+    HMONITOR hmon = nullptr;
+    RECT full{};
+    RECT work{};
+};
+static bool immersiveResolveTabletMonitor(ImmersiveMonitor& out) {
+    DisplayTarget t;
+    if (!resolveTabletDisplay(t)) return false;
+    POINT c{(t.rect.left + t.rect.right) / 2, (t.rect.top + t.rect.bottom) / 2};
+    HMONITOR hm = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
+    if (!hm) return false;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return false;
+    out.hmon = hm;
+    out.full = mi.rcMonitor;
+    out.work = mi.rcWork;
+    return true;
+}
+
+struct ImmersiveAdjustCtx {
+    RECT mon{};
+    RECT from{};
+    RECT to{};
+    int adjusted = 0;
+};
+static BOOL CALLBACK immersiveAdjustWindowsProc(HWND h, LPARAM lp) {
+    auto* ctx = reinterpret_cast<ImmersiveAdjustCtx*>(lp);
+    if (!h || !IsWindowVisible(h) || IsIconic(h) || !IsZoomed(h)) return TRUE;
+    if (IsHungAppWindow(h)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return TRUE;
+    if (isShellTeleportWindow(h)) return TRUE;
+    HMONITOR hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hm || !GetMonitorInfoW(hm, &mi)) return TRUE;
+    if (!immersiveRectEq(mi.rcMonitor, ctx->mon)) return TRUE;
+    RECT wr{};
+    if (!GetWindowRect(h, &wr)) return TRUE;
+    // Windows maximized windows extend ~12 px beyond the work area (invisible resize border).
+    // Preserve that exact padding when moving between normal work area and full monitor work area.
+    const long long padL = (long long)wr.left - ctx->from.left;
+    const long long padT = (long long)wr.top - ctx->from.top;
+    const long long padR = (long long)wr.right - ctx->from.right;
+    const long long padB = (long long)wr.bottom - ctx->from.bottom;
+    if (llabs(padL) > 64 || llabs(padT) > 64 || llabs(padR) > 64 || llabs(padB) > 64) return TRUE;
+    const LONG nl = (LONG)((long long)ctx->to.left + padL);
+    const LONG nt = (LONG)((long long)ctx->to.top + padT);
+    const LONG nr = (LONG)((long long)ctx->to.right + padR);
+    const LONG nb = (LONG)((long long)ctx->to.bottom + padB);
+    if (nr - nl < 50 || nb - nt < 50) return TRUE;
+    if (labs(wr.left - nl) <= 1 && labs(wr.top - nt) <= 1 && labs(wr.right - nr) <= 1 && labs(wr.bottom - nb) <= 1) return TRUE;
+    if (SetWindowPos(h, nullptr, nl, nt, nr - nl, nb - nt, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) ctx->adjusted++;
+    return TRUE;
+}
+static void adjustMaximizedWindowsOnMonitor(const RECT& mon, const RECT& fromWork, const RECT& toWork, const char* why) {
+    if (immersiveRectEq(fromWork, toWork)) return;
+    ImmersiveAdjustCtx ctx;
+    ctx.mon = mon;
+    ctx.from = fromWork;
+    ctx.to = toWork;
+    EnumWindows(immersiveAdjustWindowsProc, (LPARAM)&ctx);
+    if (ctx.adjusted > 0) {
+        llog("immersive: adjusted " + std::to_string(ctx.adjusted) + " maximized window(s) (" + why + ")");
+    }
+}
+
+// Restore work area + taskbar (caller holds g_immersiveMu).
+static void immersiveRestoreLocked(const char* why) {
+    const bool was = g_immersive.exchange(false);
     int restored = 0;
     for (size_t i = 0; i < g_immersiveTaskbars.size(); i++) {
         HWND h = g_immersiveTaskbars[i];
@@ -5241,32 +5363,140 @@ static void immersiveRestoreTaskbarsLocked(const char* why) {
             restored++;
         }
     }
-    bool was = g_immersive.exchange(false);
+    const bool haveWork = g_immersiveHasOrigWork;
+    const RECT mon = g_immersiveMonitorRect;
+    const RECT orig = g_immersiveOrigWork;
     g_immersiveTaskbars.clear();
     g_immersiveTaskbarWasVisible.clear();
-    if (was || restored) llog(std::string("immersive: restored ") + std::to_string(restored) + " secondary taskbar(s) (" + why + ")");
+    g_immersiveHasOrigWork = false;
+    g_immersiveMonitorRect = RECT{};
+    g_immersiveOrigWork = RECT{};
+    bool workRestored = false;
+    if (haveWork) {
+        RECT target = orig;
+        BOOL ok = SystemParametersInfoW(SPI_SETWORKAREA, 0, &target, SPIF_SENDCHANGE);
+        if (!ok) llog("immersive: work area restore failed err=" + std::to_string(GetLastError()));
+        else workRestored = true;
+        // Put maximized windows back above the restored taskbar (padding-preserving SetWindowPos).
+        adjustMaximizedWindowsOnMonitor(mon, mon, orig, "immersive off");
+    }
+    immersiveBackupClear();
+    if (was || restored > 0 || workRestored) {
+        llog("immersive: restored " + std::to_string(restored) + " taskbar(s), work=" + immersiveRectStr(orig) +
+             (workRestored ? "" : " (work not restored)") + " (" + why + ")");
+    }
 }
 
 static void immersiveReset(const char* why) {
     std::lock_guard<std::mutex> lk(g_immersiveMu);
-    immersiveRestoreTaskbarsLocked(why);
+    immersiveRestoreLocked(why);
+}
+
+static bool immersiveEnableLocked(std::string& msg) {
+    ImmersiveMonitor im;
+    if (!immersiveResolveTabletMonitor(im)) {
+        msg = "immersive mode failed: tablet display not found";
+        return false;
+    }
+    std::vector<HWND> tbs;
+    immersiveCollectTaskbars(im.full, tbs);
+    bool anyVis = false;
+    for (HWND h : tbs) if (IsWindowVisible(h)) anyVis = true;
+    g_immersiveMonitorRect = im.full;
+    g_immersiveOrigWork = im.work;
+    g_immersiveHasOrigWork = true;
+    g_immersiveTaskbars.clear();
+    g_immersiveTaskbarWasVisible.clear();
+    immersiveBackupSave(im.full, im.work, anyVis);
+    RECT fullCopy = im.full;
+    BOOL workOk = SystemParametersInfoW(SPI_SETWORKAREA, 0, &fullCopy, 0);
+    if (!workOk) llog("immersive: SPI_SETWORKAREA(full) failed err=" + std::to_string(GetLastError()));
+    int n = immersiveHideTaskbarsLocked(im.full);
+    g_immersive.store(true);
+    adjustMaximizedWindowsOnMonitor(im.full, im.work, im.full, "immersive on");
+    llog("immersive: ON (taskbar hidden=" + std::to_string(n) + ", work " + immersiveRectStr(im.work) + " -> " +
+         immersiveRectStr(im.full) + (workOk ? "" : " WORK-FAILED") + ")");
+    msg = workOk ? (n > 0 ? "immersive mode on (taskbar gone, full-screen work area)"
+                          : "immersive mode on (full-screen work area; no secondary taskbar found)")
+                 : "immersive mode on (taskbar hidden; work area change failed)";
+    return true;
 }
 
 static bool toggleImmersive(std::string& msg) {
     std::lock_guard<std::mutex> lk(g_immersiveMu);
-    bool next = !g_immersive.load();
-    if (next) {
-        int n = immersiveHideTaskbarsLocked();
-        g_immersive.store(true);
-        msg = n > 0 ? "immersive mode on (secondary taskbar hidden)"
-                    : "immersive mode on (no secondary taskbar found)";
-        llog("immersive: ON (" + std::to_string(n) + " secondary taskbar hidden)");
-    } else {
-        immersiveRestoreTaskbarsLocked("toggle");
-        msg = "immersive mode off (secondary taskbar restored)";
+    if (g_immersive.load()) {
+        immersiveRestoreLocked("toggle");
+        msg = "immersive mode off (taskbar and work area restored)";
+        sendImmersiveState();
+        return true;
     }
-    sendImmersiveState();
-    return true;
+    bool ok = immersiveEnableLocked(msg);
+    if (ok) sendImmersiveState();
+    return ok;
+}
+
+// Periodic safety net while immersive is on: Explorer can re-show/re-register the taskbar or reset
+// the monitor work area (display change, Explorer restart, resume). Re-applies full work area and
+// re-hides secondary taskbars; also handles monitor size changes (resolution/orientation).
+static void immersiveEnforce(const char* why) {
+    std::lock_guard<std::mutex> lk(g_immersiveMu);
+    if (!g_immersive.load() || !g_immersiveHasOrigWork) return;
+    ImmersiveMonitor im;
+    if (!immersiveResolveTabletMonitor(im)) return;
+    bool changed = false;
+    if (!immersiveRectEq(im.full, g_immersiveMonitorRect)) {
+        const RECT oldMon = g_immersiveMonitorRect;
+        const RECT oldWork = g_immersiveOrigWork;
+        RECT nw{};
+        nw.left = im.full.left + (oldWork.left - oldMon.left);
+        nw.top = im.full.top + (oldWork.top - oldMon.top);
+        nw.right = im.full.right + (oldWork.right - oldMon.right);
+        nw.bottom = im.full.bottom + (oldWork.bottom - oldMon.bottom);
+        if (nw.right <= nw.left + 10) { nw.left = im.full.left; nw.right = im.full.right; }
+        if (nw.bottom <= nw.top + 10) { nw.top = im.full.top; nw.bottom = im.full.bottom; }
+        g_immersiveMonitorRect = im.full;
+        g_immersiveOrigWork = nw;
+        bool anyVis = true;
+        for (BOOL v : g_immersiveTaskbarWasVisible) if (v) anyVis = true;
+        immersiveBackupSave(im.full, nw, anyVis);
+        changed = true;
+    }
+    if (!immersiveRectEq(im.work, im.full)) {
+        const RECT oldWork = im.work;
+        RECT fullCopy = im.full;
+        BOOL ok = SystemParametersInfoW(SPI_SETWORKAREA, 0, &fullCopy, 0);
+        if (ok) {
+            adjustMaximizedWindowsOnMonitor(im.full, oldWork, im.full, why);
+            changed = true;
+        }
+    }
+    int n = immersiveHideTaskbarsLocked(im.full);
+    if (n > 0) changed = true;
+    if (changed) llog(std::string("immersive: enforced full work area/taskbar hidden (") + why + ")");
+}
+
+// Crash recovery: called at host startup before the console window is created.
+static void restoreStaleImmersiveOnStartup() {
+    RECT mon{}, work{};
+    bool taskbarVisible = false;
+    if (!immersiveBackupLoad(mon, work, taskbarVisible)) return;
+    if (work.right <= work.left || work.bottom <= work.top) {
+        immersiveBackupClear();
+        return;
+    }
+    if (taskbarVisible) {
+        std::vector<HWND> tbs;
+        immersiveCollectTaskbars(mon, tbs);
+        for (HWND h : tbs) {
+            if (IsWindow(h) && !IsWindowVisible(h)) ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+    }
+    RECT target = work;
+    BOOL ok = SystemParametersInfoW(SPI_SETWORKAREA, 0, &target, SPIF_SENDCHANGE);
+    adjustMaximizedWindowsOnMonitor(mon, mon, work, "startup recovery");
+    immersiveBackupClear();
+    llog("immersive: startup recovery restored taskbar/work area " + immersiveRectStr(work) +
+         (ok ? "" : " (work restore failed err=" + std::to_string(GetLastError()) + ")"));
 }
 
 // ============================================================================ Control Deck ops
@@ -8516,6 +8746,7 @@ static void applyDisplayTransition(bool wantPortrait, const std::string& why) {
     if (vddModeMatches(rw, rh, hz, wantPortrait)) {
         syncGeometryFromVdd();
         if (g_app.connected.load()) sendDisplayInfo();
+        if (g_immersive.load()) immersiveEnforce("display mode");
         if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
@@ -8542,6 +8773,7 @@ static void applyDisplayTransition(bool wantPortrait, const std::string& why) {
         bool vs = startVideoStream();
         llog(std::string("display mode: restarted video stream=") + (vs ? "true" : "false"));
     }
+    if (g_immersive.load()) immersiveEnforce("display mode");
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -9846,6 +10078,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 detectVddDisplay();
                 probeCaptureGpuState("display change");
                 if (oldGpu != g_dgpuActive.load()) applyPowerSync("display change", false);
+                if (g_immersive.load()) immersiveEnforce("display change");
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -9981,6 +10214,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 detectVddDisplay();
                 probeCaptureGpuState("resume");
                 applyPowerSync("resume", true);
+                if (g_immersive.load()) immersiveEnforce("resume");
                 if (!g_app.connected.load() && !g_app.launchBusy.load()) {
                     g_autoLaunchDesired.store(true);
                     g_lastLaunchFailed.store(false);
@@ -10097,6 +10331,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // while visible (hidden-to-tray console does no paint work).
                 static int uiPaintTick = 0;
                 if (((++uiPaintTick) & 1) == 0 && IsWindowVisible(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+                // Immersive safety net (1 Hz while active): re-hide taskbar / re-apply full work area
+                // if Explorer or a display change reset them.
+                static int immEnforceTick = 0;
+                if (((++immEnforceTick) & 1) == 0 && g_immersive.load()) immersiveEnforce("timer");
             }
             (void)once;
             return 0;
@@ -10132,6 +10370,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     MFStartup(MF_VERSION);
     restoreStaleAudioMuteOnStartup();
     restoreStaleCameraOverrideOnStartup();
+    restoreStaleImmersiveOnStartup();
     timeBeginPeriod(1);
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);

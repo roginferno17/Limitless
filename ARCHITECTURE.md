@@ -279,9 +279,19 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   tablet triggers it with Deck hero `WINDOW TELEPORT`, Island `TELEPORT`, or the configurable host global hotkey
   `HKCU\Software\Limitless\teleportHotkey` (default `Ctrl+Alt+T`; editable in host Settings; `WM_HOTKEY` path runs on a worker thread). If the foreground window is the Limitless console, the
   desktop/shell, minimized or otherwise not a normal app window, it falls back to the most recent real app window tracked by the cursor thread (`g_lastAppFg`), then to the topmost visible app window in Z order, so the hotkey/Deck button still teleports the app the user was last using; success/failure is shown in the host console status line (`Window Teleport: ...` / `Window Teleport failed`). The targeted app window, cursor, Display Lock and other windows are untouched; the teleported window stays foreground.
-- **Immersive Mode**: host `immersive {}` toggles hiding/restoring the `Shell_SecondaryTrayWnd` secondary taskbar that
-  sits on the Tablet/VDD monitor (primary taskbar, windows and cursor untouched). The hidden taskbar handles + original
-  visibility are tracked; restored on toggle-off, disconnect, control loss and host exit. State is pushed via
+- **Immersive Mode (Session 50 full work-area fix)**: host `immersive {}` hides every `Shell_SecondaryTrayWnd` on the
+  Tablet/VDD monitor AND expands that monitor's work area to the full monitor rect via
+  `SystemParametersInfoW(SPI_SETWORKAREA, 0, &monitorRect, 0)` (no SENDCHANGE so Explorer does not re-assert the
+  taskbar reservation), so the taskbar is gone completely and maximized apps / desktop extend to the bottom boundary.
+  Existing maximized windows on the tablet monitor are expanded/restored with a padding-preserving `SetWindowPos`
+  (`SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER`; preserves the Windows 11 ~12 px invisible maximize border) instead
+  of unmaximizing. Toggle-off restores the saved original work area (`SPI_SETWORKAREA` + `SPIF_SENDCHANGE`), shows the
+  taskbar(s) that were originally visible, adjusts maximized windows back above the taskbar and clears the backup.
+  A 1 Hz safety net (`immersiveEnforce`) while active plus hooks in `WM_DISPLAYCHANGE`, `applyDisplayTransition` and
+  resume re-hide re-created taskbars and re-apply the full work area if Explorer resets it, preserving normal work
+  margins across resolution/orientation changes. State is backed up in `HKCU\Software\Limitless\immersiveBackup`
+  and `restoreStaleImmersiveOnStartup()` recovers taskbar/work area/maximized windows after an unclean exit. Restored
+  on toggle-off, disconnect, control loss and host exit; primary taskbar/windows/cursor untouched. State is pushed via
   `ImmersiveState` (type 18) and telemetry `immersive`, and shown on the Deck DISPLAY card and Island `IMMERSIVE` tile.
 - Win+D (Show Desktop) is **display-centered**: what Windows Win+D actually does is a single global Explorer Show
   Desktop action (minimizes all visible windows on every monitor, often in two waves with delayed/maximized windows

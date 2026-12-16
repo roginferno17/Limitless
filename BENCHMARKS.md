@@ -549,3 +549,10 @@ Method: same machine/tablet/desktop scene; host CPU = sum of `ProcessThread.Tota
 - **Functionality checks**: cursor overlay rendered on tablet and cursor shape/visibility still updates; tablet touch injection mapped correctly ((1280,800) -> host cursor (3200,800)); Deck native UI screenshot identical layout; host Settings screen opens/renders/returns; host auto-reconnect after APK install and auto-update tablet 6 -> 7 verified; no codec errors/GC logs beyond normal.
 - **Package**: APK 3,548,079 bytes (versionCode 7 / 0.3.5); `dist\Limitless.exe` 15,315,456 bytes (14.61 MB).
 - **Memory**: host ~177 MB WS / ~269 MB private streaming (~80 MB private Deck); tablet ~150 MB RSS including 2560x1600 EGL/SurfaceTexture buffers; unchanged range (not a regression target in this pass).
+
+### Session 50 immersive work-area / taskbar verification (2026-12-16)
+- **Before**: toggle hid `Shell_SecondaryTrayWnd` only; `GetMonitorInfo` work stayed `1920,0-4480,1516` on monitor `1920,0-4480,1600`; maximized Notepad rect `1908,-12-4492,1528` (stopped 84 px above bottom).
+- **After ON**: `immersive: ON (taskbar hidden=1, work 1920,0-4480,1516 -> 1920,0-4480,1600)`; `work=1920,0-4480,1600`, taskbar visible=false; Notepad maximized rect `1908,-12-4492,1612` (fills visible monitor to 1600 boundary); tablet Display screenshot showed Notepad to the bottom edge with no taskbar/strip.
+- **After OFF**: `immersive: adjusted 1 maximized window(s) (immersive off)`, `immersive: restored 1 taskbar(s), work=1920,0-4480,1516 (toggle)`; work=1516, taskbar visible=true, Notepad rect `1908,-12-4492,1528`.
+- **Crash recovery**: killed host while immersive ON -> work remained 1600/taskbar hidden + backup `1920,0,4480,1600,1920,0,4480,1516,1`; restart logged `immersive: startup recovery restored taskbar/work area 1920,0-4480,1516`; work=1516/taskbar visible, backup cleared, host reconnected ~113-115 fps / 0 drops.
+- **Package**: `dist\Limitless.exe` `15,347,712` bytes (14.64 MB); Android unchanged 0.3.5 / versionCode 7; host build clean.
