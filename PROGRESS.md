@@ -1,5 +1,13 @@
 # PROGRESS.md — work log
 
+## 2026-12-25 — Touch inertia, double tap and still fingers (fix pipeline step 1b)
+
+- Cause: lifts were injected as `INRANGE | INCONTACT | UP`. Windows accepted the call but ignored the lift, then timed the contact out 500 ms after the last sample. Lift speed was therefore 0 and no inertia started. Lifts now use `POINTER_FLAG_UP` alone.
+- Each injected frame now lists every finger that is down, and resting fingers are refreshed about every 0.1 s. Before, a still finger was cancelled after 500 ms.
+- Measured with `adb shell input swipe` (250 ms) and a test window, before and after: last sample to lift 500 ms, now at most 11 ms; lift speed 0, now 2.3-2.4 px/ms; glide after lift 0 px, now 606-731 px over 616-684 ms (three swipes). Two double taps in an app without touch support registered as single clicks before and as double clicks now. A finger resting 1.2 s mid-swipe stays one swipe.
+- Two fingers: replaying the old and new frame formats into a test window showed the old one cancelling the still finger and the new one tracking both. Not run through the app: the tablet refuses simulated multi-touch. Real pinch is not verified.
+- Not measured: delay from finger to picture. A swipe still starts only after about 3 dip of movement, which separates it from taps and multi-finger gestures.
+
 ## 2026-12-25 — Tablet touches landing on the laptop (fix pipeline step 1)
 
 - Cause, measured with a test window over both displays: `InjectSyntheticPointerInput` positions are relative to the virtual-screen origin. With the tablet left of the laptop (origin -1920,0), uncorrected taps meant for x=-1620, -960 and -320 all landed at x=1919 on the laptop. Subtracting the origin placed all four test taps exactly.
@@ -7,7 +15,7 @@
 - Verified on `dd5697a0` with the packaged build and `adb shell input`: in the second run, four taps and two drags all landed on the tablet display with matching down and up events. In the first run the test window missed one up and one down event; this did not recur and is unexplained. A long-press right-clicked in the right place.
 - The user confirmed that touch works. Not verified: the tablet on the right (origin 0,0, where the conversion changes nothing). The Android app is unchanged.
 - Restoring the laptop pointer after a touch was built, tested and committed (`bcbcadb`), then removed because the user prefers the pointer to disappear. For reference: `SetCursorPos` and a zero-length `SendInput` move do not bring it back, a real 1 px move does, and an app without touch support moves the pointer about 0.5 s after a tap.
-- Found, not fixed: a double tap reaches an app without touch support as one click. This happens with and without the pointer change.
+- A double tap reached an app without touch support as one click, with and without the pointer change. Fixed in step 1b above.
 
 ## 2026-12-20 — Deck profile clicks from the PC mouse
 

@@ -4072,6 +4072,7 @@ struct NativeTouchState {
     int nextWinId = 1;
     bool disabled = false;
     bool injectFailLogged = false;
+    uint64_t lastInjectNs = 0;
     double dpiScale = 1.75;
     POINT singleStart{};
     POINT singleCur{};
@@ -4217,8 +4218,9 @@ static POINTER_TYPE_INFO makeSyntheticTouchEx(POINT pt, DWORD flags, UINT32 poin
 }
 
 static POINTER_TYPE_INFO makeSyntheticTouch(POINT pt, bool down, bool update) {
-    DWORD flags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT |
-                  (down ? POINTER_FLAG_DOWN : (update ? POINTER_FLAG_UPDATE : POINTER_FLAG_UP));
+    DWORD flags = (down || update) ? POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT |
+                                         (down ? POINTER_FLAG_DOWN : POINTER_FLAG_UPDATE)
+                                   : POINTER_FLAG_UP;
     return makeSyntheticTouchEx(pt, flags, 1, true, (down || update) ? 32000 : 0);
 }
 
@@ -4417,7 +4419,21 @@ static int nativeAllocWinIdLocked(const NativeTouchState& n) {
 static bool nativeInjectInfosLocked(NativeTouchState& n, POINTER_TYPE_INFO* infos, int count) {
     if (count <= 0) return true;
     if (!g_touchEngine.synthDev) return false;
-    if (!InjectSyntheticPointerInput(g_touchEngine.synthDev, infos, (UINT32)count)) {
+    // Windows expects each frame to list every finger that is down, including ones that did not move.
+    POINTER_TYPE_INFO all[24];
+    count = std::min(count, 12);
+    std::copy(infos, infos + count, all);
+    const int given = count;
+    for (int i = 0; i < 32 && count < 24; i++) {
+        const auto& c = n.contacts[i];
+        if (!c.active || !c.injected) continue;
+        bool listed = false;
+        for (int k = 0; k < given; k++) listed = listed || all[k].touchInfo.pointerInfo.pointerId == (UINT32)c.winId;
+        if (!listed) all[count++] = makeSyntheticTouchEx(c.injLast, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+                                                         (UINT32)c.winId, i == n.primaryId, 32000);
+    }
+    n.lastInjectNs = nowNs();
+    if (!InjectSyntheticPointerInput(g_touchEngine.synthDev, all, (UINT32)count)) {
         if (!n.injectFailLogged) {
             n.injectFailLogged = true;
             llog("touch: InjectSyntheticPointerInput failed (err=" + std::to_string(GetLastError()) + ")");
@@ -4691,7 +4707,8 @@ static void nativeQueueUpLocked(NativeTouchState& n, POINTER_TYPE_INFO* arr, int
     if (id < 0 || id >= 32) return;
     auto& c = n.contacts[id];
     if (!c.active || !c.injected) return;
-    DWORD flags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UP;
+    // With INCONTACT set, Windows ignores the lift and times the contact out 500 ms later, which kills inertia.
+    DWORD flags = POINTER_FLAG_UP;
     if (cancel) flags |= POINTER_FLAG_CANCELED;
     arr[cnt++] = makeSyntheticTouchEx(c.cur, flags, (UINT32)c.winId, id == n.primaryId, 0);
     c.injected = false;
@@ -4721,7 +4738,7 @@ static void nativeSendTapLocked(POINT pt) {
     POINTER_TYPE_INFO down = makeSyntheticTouchEx(
         pt, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_DOWN, 1, true, 32000);
     POINTER_TYPE_INFO up = makeSyntheticTouchEx(
-        pt, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_UP, 1, true, 0);
+        pt, POINTER_FLAG_UP, 1, true, 0);
     if (!g_touchEngine.synthDev) return;
     if (!InjectSyntheticPointerInput(g_touchEngine.synthDev, &down, 1)) return;
     InjectSyntheticPointerInput(g_touchEngine.synthDev, &up, 1);
@@ -4738,6 +4755,18 @@ static void nativeTouchTickLocked(uint64_t now) {
             touchSendMouseClick(pt, true);
             llog("touch gesture: long-press -> right click");
             touchRefreshDownFlagLocked();
+        }
+    }
+    // The tablet sends nothing while a finger rests, but Windows drops a contact it hears nothing about for 500 ms.
+    if ((n.mode == NativeTouchMode::SingleNative || n.mode == NativeTouchMode::TwoNative) &&
+        nowNs() - n.lastInjectNs >= 90000000ULL) {
+        for (int i = 0; i < 32; i++) {
+            const auto& c = n.contacts[i];
+            if (!c.active || !c.injected) continue;
+            POINTER_TYPE_INFO ti = makeSyntheticTouchEx(c.injLast, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+                                                        (UINT32)c.winId, i == n.primaryId, 32000);
+            nativeInjectInfosLocked(n, &ti, 1); // adds the other fingers
+            break;
         }
     }
 }

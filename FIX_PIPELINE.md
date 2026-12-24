@@ -32,6 +32,12 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
   The laptop pointer hides after a touch, which is normal Windows behaviour. **The user prefers it that way; do not
   restore it.** A version that did was tried and removed.
 
+- [x] **1b. Swiping does not feel fluid.** *Found and fixed 2026-12-25; the user confirmed it.*
+  Limitless sent each finger lift with contradictory flags, so Windows ignored it and gave up on the finger 500 ms
+  later. Swipes never glided, taps reached older apps late, and double taps failed. A finger that stayed still during a
+  pinch was also cancelled. Simulated swipes now glide; pinch with real fingers is not tested.
+  *Try:* flick a long page, stop it with a tap, pinch, and hold a finger still in the middle of a scroll.
+
 - [ ] **2. Taskbar click pulls a laptop app onto the tablet.** *Found.*
   Leftover feature, still running: the `tbPending` logic in `cursorSenderThread`, `armTabletTaskbarFromTouch`,
   `moveWindowToTabletTaskbar`, `finalizeTaskbarMove` and `moveTaskbarWindowAsync`. Fix: delete all of it.
@@ -119,7 +125,7 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
   - [ ] j. "Reset defaults" deletes custom Island images without asking. *Found.*
   - [ ] k. Webcam shows purple instead of black before the first picture in some apps. *Found.*
   - [ ] l. One touch setup failure disables native touch until restart. Retry instead. *Found.*
-  - [ ] m. Double-tapping an older app gives one click, not a double click. Touch-aware apps not checked. *Found in testing; cause unknown.*
+  - [x] m. Double-tapping an older app gave one click. *Fixed by step 1b; simulated double taps now register.*
 
 ## Part 4: Cleanup and speed
 
