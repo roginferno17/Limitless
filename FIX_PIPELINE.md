@@ -4,7 +4,7 @@ Made 2026-12-25 from the user's problem list plus a code review. Fixes are done 
 install, user tries it, user says next. A step is ticked only after the user has tried it.
 
 Cause labels: **Found** = seen in the code or measured. **Likely** = strong suspect, still to be proven.
-**Unknown** = must be reproduced first. Nothing here has been fixed yet.
+**Unknown** = must be reproduced first. Progress is noted on each step.
 
 ## What the user chose
 
@@ -20,16 +20,18 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
 
 ## Part 0: Safety
 
-- [ ] **0. Save the current state.** About 7,500 added lines from 18-20 December are not committed. Commit them on a
-  separate branch so every fix can be undone by itself. *Needs the user's OK.*
+- [x] **0. Save the current state.** Committed on branch `fix-pipeline` (`1d0a667`), 2026-12-25.
 
 ## Part 1: Daily annoyances
 
-- [ ] **1. Touching the tablet acts on the laptop.** *Likely.*
-  The tablet is set to the left of the laptop, so its positions are negative. Windows expects injected touch positions
-  measured from the top-left of all screens combined; `makeSyntheticTouchEx` passes ordinary screen positions.
-  Fix: subtract the virtual-screen origin there, for the point and contact rectangles. First prove it with one test tap.
-  *Try:* tap, drag, pinch and long-press with the tablet set to left, then right.
+- [x] **1. Touching the tablet acts on the laptop.** *Found and fixed 2026-12-25.*
+  The tablet sits left of the laptop, so its positions are negative. Windows measures injected touches from the
+  top-left of all screens combined, so every tablet touch landed on the laptop's right edge.
+  `makeSyntheticTouchEx` now converts the position. Taps, drags and a long-press sent from the tablet all landed in the
+  right place, and the user confirmed that touch works. Not tested: the tablet set to the right.
+  Follow-up: the laptop pointer vanished after a touch. Windows hides it, and older apps also pull it onto the tablet.
+  It is now put back after each touch. It still hides while a finger is down.
+  *Try:* leave the mouse on the laptop, touch the tablet, and check that the pointer returns to the same place.
 
 - [ ] **2. Taskbar click pulls a laptop app onto the tablet.** *Found.*
   Leftover feature, still running: the `tbPending` logic in `cursorSenderThread`, `armTabletTaskbarFromTouch`,
@@ -118,6 +120,7 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
   - [ ] j. "Reset defaults" deletes custom Island images without asking. *Found.*
   - [ ] k. Webcam shows purple instead of black before the first picture in some apps. *Found.*
   - [ ] l. One touch setup failure disables native touch until restart. Retry instead. *Found.*
+  - [ ] m. Double-tapping an older app gives one click, not a double click. Touch-aware apps not checked. *Found in testing; cause unknown.*
 
 ## Part 4: Cleanup and speed
 

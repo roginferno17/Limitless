@@ -1,5 +1,15 @@
 # PROGRESS.md — work log
 
+## 2026-12-25 — Tablet touches landing on the laptop (fix pipeline step 1)
+
+- Cause, measured with a test window over both displays: `InjectSyntheticPointerInput` positions are relative to the virtual-screen origin. With the tablet left of the laptop (origin -1920,0), uncorrected taps meant for x=-1620, -960 and -320 all landed at x=1919 on the laptop. Subtracting the origin placed all four test taps exactly.
+- `makeSyntheticTouchEx` in `limitless.cpp` now subtracts `SM_XVIRTUALSCREEN` / `SM_YVIRTUALSCREEN`. All native touch paths go through it.
+- Verified on `dd5697a0` with the packaged build and `adb shell input`: in the second run, four taps and two drags all landed on the tablet display with matching down and up events. In the first run the test window missed one up and one down event; this did not recur and is unexplained. A long-press right-clicked in the right place.
+- The user confirmed that touch works. Not verified: the tablet on the right (origin 0,0, where the conversion changes nothing). The Android app is unchanged.
+- Laptop pointer after touch: Windows suppresses the pointer during touch, and apps without touch support also move it to the touched spot, about 0.5 s after a tap. Measured: `SetCursorPos` and a zero-length `SendInput` move do not bring it back; a real 1 px move does. `touchThread` now remembers the laptop position, restores it 120 ms after the touch, and for 1 s undoes a late jump only if the pointer sits within 4 px of the touched spot.
+- Verified with `adb shell input` and a test window, both with and without touch handling: after taps, drags, double taps and long-presses the pointer returned to (700,500) and the clicks still arrived at the touched spot. It returned within about 0.2 s of a tap; an older app can briefly pull it away again about 0.5 s later. It stays hidden while a finger is down. Not verified in a game.
+- Found, not fixed: a double tap reaches an app without touch support as one click. The build without the pointer change behaves the same.
+
 ## 2026-12-20 — Deck profile clicks from the PC mouse
 
 - Reproduced the reported click failure while Fluidity encoded 1600×1000 from a 1920×1200 Windows virtual desktop. The cursor was scaled into stream coordinates, but Deck button events used desktop pixels. Both now use the same mapping.
