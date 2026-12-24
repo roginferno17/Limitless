@@ -4,12 +4,17 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -45,6 +50,379 @@ class IslandView(context: Context) : View(context) {
 
     var listener: Listener? = null
     var modeProvider: () -> Int = { 0 }
+    private val customPillBmps = arrayOfNulls<Bitmap>(5)
+    private val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val lowSatPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0.14f) })
+    }
+    private val inactiveBtnPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0.38f) })
+    }
+    private val pillSrcRect = Rect()
+    private val pillTmpRect = RectF()
+    private var limitlessDragPill = -1
+    private var limitlessDragVal = 0
+    private var limitlessDownBtn = -1
+    private var limitlessDownHeader = -1
+    private var limitlessDownIdle = -1
+    private var limitlessHoverKind = 0 // 0=none, 1=header, 2=pill, 3=action, 4=media, 5=seekbar, 6=idleBtn, 7=mixSlider, 8=mixMute
+    private var limitlessHoverIdx = -1
+    private var limitlessDownMedia = -1
+    private var limitlessDraggingSeek = false
+    private var limitlessHeroWidthFrac = 0f // 0f = compact idle (919 uu), 1f = full music (1280 uu)
+    private var limitlessLastSentPanelW = -1f
+    private var limitlessMixerOpen = false
+    private var limitlessMixerH = 0f
+    private var limitlessMixerVel = 0f
+    private var limitlessLastGeoTargetH = -1f
+    private var limitlessDragMixerPid = -1
+    private var limitlessDragMixerVal = 0
+    private var limitlessDownMixerMutePid = -1
+    private val mixRowScratch = RectF()
+    private val mixTrackScratch = RectF()
+    private val mixMuteScratch = RectF()
+    private val basePanelScratch = RectF()
+    private val ditherHero = DitherMusicHero()
+    private val cardLocalScratch = RectF()
+    private val heroCardScratch = RectF()
+    private val fullRectScratch = RectF()
+    private val heroClipPath = Path()
+    private val orbMatrix = Matrix()
+    private val orbShaders = arrayOfNulls<RadialGradient>(3)
+    private val orbShaderColors = IntArray(3)
+    private val orbAlphas = floatArrayOf(0.92f, 0.85f, 0.80f)
+    private var cachedCardBgShader: LinearGradient? = null
+    private val cachedCardColors = IntArray(3)
+    private val cachedCardRect = RectF()
+
+    fun setSpotifyMedia(
+        active: Boolean,
+        playbackState: Int,
+        artPending: Boolean,
+        title: String,
+        artist: String,
+        posSec: Float,
+        durSec: Int
+    ) {
+        ditherHero.setSpotifyMedia(active, playbackState, artPending, title, artist, posSec, durSec)
+        val hwTarget = if (active) 1f else 0f
+        if (!isOpen() && expand <= 0.01f) {
+            limitlessHeroWidthFrac = hwTarget
+            if (!active) ditherHero.onHostCollapsed()
+        } else if (abs(hwTarget - limitlessHeroWidthFrac) > 0.01f) {
+            startAnim()
+        }
+        if (isOpen()) postInvalidateOnAnimation()
+    }
+
+    fun setSpotifyArt(trackKey: String, thumbBmp: Bitmap?, shaderBmp: Bitmap?) {
+        ditherHero.setSpotifyArt(trackKey, thumbBmp, shaderBmp)
+        if (isOpen()) postInvalidateOnAnimation()
+    }
+
+    fun setSpotifySpectrum(bass: Float, bands: FloatArray) {
+        ditherHero.setSpotifySpectrum(bass, bands)
+    }
+
+    private fun heroCardRectFromPanel(panel: RectF, out: RectF) {
+        val uu = u()
+        out.set(
+            panel.left + 19f * uu,
+            panel.top + 68f * uu,
+            panel.right - 442f * uu,
+            panel.top + (1207f / 3f) * uu
+        )
+    }
+
+    private fun mapCardRectToPanel(panel: RectF, cardLocal: RectF, out: RectF) {
+        heroCardRectFromPanel(panel, heroCardScratch)
+        val sc = (heroCardScratch.height() / DitherMusicHero.CARD_H).coerceAtLeast(0.01f)
+        val ox = heroCardScratch.left
+        val oy = heroCardScratch.top
+        out.set(ox + cardLocal.left * sc, oy + cardLocal.top * sc, ox + cardLocal.right * sc, oy + cardLocal.bottom * sc)
+    }
+
+    private fun limitlessMediaBtnRect(cur: RectF, idx: Int, out: RectF) {
+        ditherHero.getMediaBtnRectInCard(idx, cardLocalScratch)
+        mapCardRectToPanel(cur, cardLocalScratch, out)
+    }
+
+    private fun limitlessSeekbarRect(cur: RectF, out: RectF) {
+        ditherHero.getSeekbarRectInCard(cardLocalScratch)
+        mapCardRectToPanel(cur, cardLocalScratch, out)
+    }
+
+    private fun limitlessIdleBtnRect(basePanel: RectF, idx: Int, out: RectF) {
+        ditherHero.getIdleBtnRectInCard(idx, cardLocalScratch)
+        mapCardRectToPanel(basePanel, cardLocalScratch, out)
+    }
+
+    private fun activeLimitlessMixerApps(): List<MixerApp> = mixerApps().take(6)
+
+    private fun limitlessMixerTargetH(): Float {
+        if (!limitlessStyle || !limitlessMixerOpen) return 0f
+        val n = activeLimitlessMixerApps().size
+        val rowsBottom = if (n == 0) 416f + 62f + 20f else 416f + n * 62f + (n - 1) * 10f + 20f
+        return (rowsBottom - 429.6f).coerceAtLeast(0f)
+    }
+
+    private fun basePanelRectInto(out: RectF): RectF {
+        val uu = u()
+        val pw = activePanelW() * uu
+        val ph = activeBaseH() * uu
+        val left = (width.toFloat() - pw) / 2f
+        out.set(left, TOP * uu, left + pw, TOP * uu + ph)
+        return out
+    }
+
+    private fun lMixRowRect(basePanel: RectF, idx: Int, uu: Float, out: RectF) {
+        val t = basePanel.top + (416f + idx * 72f) * uu
+        out.set(basePanel.left + 19f * uu, t, basePanel.right - 19f * uu, t + 62f * uu)
+    }
+
+    private fun lMixTrackRect(row: RectF, uu: Float, out: RectF) {
+        out.set(row.left + 250f * uu, row.top + 10f * uu, row.right - 134f * uu, row.bottom - 10f * uu)
+    }
+
+    private fun lMixMuteRect(row: RectF, uu: Float, out: RectF) {
+        val cx = row.right - 38f * uu
+        val cy = row.centerY()
+        val r = 20f * uu
+        out.set(cx - r, cy - r, cx + r, cy + r)
+    }
+
+    private fun seekFracFromX(cur: RectF, x: Float): Float {
+        heroCardRectFromPanel(cur, heroCardScratch)
+        val sc = (heroCardScratch.height() / DitherMusicHero.CARD_H).coerceAtLeast(0.01f)
+        return ditherHero.fracFromCardX((x - heroCardScratch.left) / sc)
+    }
+    private var headerSlide = -1f // 0f = Display, 1f = Void (initialized on first draw)
+    private var lastHeaderSlideMs = 0L
+    private val headerPath = Path()
+    private val defaultGradColors = intArrayOf(
+        0xFF140609.toInt(),
+        0xFF72212B.toInt(),
+        0xFF962D38.toInt(),
+        0xFF421218.toInt()
+    )
+    private val curGradColors = defaultGradColors.copyOf()
+    private val targetGradColors = defaultGradColors.copyOf()
+    private val defaultCardColors = intArrayOf(
+        0xFF9E3440.toInt(),
+        0xFF832834.toInt(),
+        0xFF621B24.toInt()
+    )
+    private val curCardColors = defaultCardColors.copyOf()
+    private var gradPhase = 0f
+    private var lastGradMs = 0L
+
+    fun setGradientPalette(active: Boolean, colors: IntArray) {
+        val src = if (active && colors.size >= 4) colors else defaultGradColors
+        for (i in 0..3) targetGradColors[i] = src[i]
+        if (!isOpen() && expand <= 0.01f) {
+            for (i in 0..3) curGradColors[i] = targetGradColors[i]
+        }
+        if (lastGradMs == 0L) lastGradMs = SystemClock.uptimeMillis()
+        if (isOpen()) postInvalidateOnAnimation()
+    }
+
+    private fun lerpColor(a: Int, b: Int, t: Float): Int {
+        val ar = (a ushr 16) and 0xFF
+        val ag = (a ushr 8) and 0xFF
+        val ab = a and 0xFF
+        val br = (b ushr 16) and 0xFF
+        val bg = (b ushr 8) and 0xFF
+        val bb = b and 0xFF
+        val r = if (abs(br - ar) <= 2) br else (ar + (br - ar) * t).roundToInt().coerceIn(0, 255)
+        val g = if (abs(bg - ag) <= 2) bg else (ag + (bg - ag) * t).roundToInt().coerceIn(0, 255)
+        val bl = if (abs(bb - ab) <= 2) bb else (ab + (bb - ab) * t).roundToInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+    }
+
+    private fun drawAppleMusicGradient(c: Canvas, cur: RectF, rad: Float, uu: Float, alpha: Float) {
+        val now = SystemClock.uptimeMillis()
+        val dt = if (lastGradMs == 0L) 0.016f else ((now - lastGradMs).coerceIn(1L, 64L) / 1000f)
+        lastGradMs = now
+        gradPhase += dt * 0.45f
+        val colorT = (dt * 2.8f).coerceIn(0f, 1f)
+        for (i in 0..3) {
+            if (curGradColors[i] != targetGradColors[i]) {
+                curGradColors[i] = lerpColor(curGradColors[i], targetGradColors[i], colorT)
+            }
+        }
+
+        c.save()
+        panelClip.reset()
+        panelClip.addRoundRect(cur, rad, rad, Path.Direction.CW)
+        c.clipPath(panelClip)
+
+        fillPaint.shader = null
+        fillPaint.color = withAlpha(curGradColors[0], alpha)
+        c.drawRect(cur, fillPaint)
+
+        val w = cur.width().coerceAtLeast(1f)
+        val h = cur.height().coerceAtLeast(1f)
+        val cx = cur.centerX()
+        val cy = cur.centerY()
+
+        // 3 drifting Apple-Music-style radial color orbs (unit-radius cached shaders + Matrix)
+        for (i in 0..2) {
+            val cOrb = curGradColors[i + 1]
+            if (orbShaders[i] == null || orbShaderColors[i] != cOrb) {
+                orbShaderColors[i] = cOrb
+                orbShaders[i] = RadialGradient(
+                    0f, 0f, 1f,
+                    intArrayOf(cOrb, cOrb and 0x00FFFFFF),
+                    floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+                )
+            }
+        }
+        drawOrb(c, cur, 0, cx + sin(gradPhase * 0.71f) * w * 0.32f, cy + cos(gradPhase * 0.53f) * h * 0.34f, w * 0.68f, alpha)
+        drawOrb(c, cur, 1, cx + cos(gradPhase * 0.59f + 1.8f) * w * 0.34f, cy + sin(gradPhase * 0.67f + 0.9f) * h * 0.36f, w * 0.62f, alpha)
+        drawOrb(c, cur, 2, cx + sin(gradPhase * 0.43f + 3.4f) * w * 0.28f, cy + cos(gradPhase * 0.79f + 2.2f) * h * 0.32f, w * 0.58f, alpha)
+
+        fillPaint.alpha = 255
+        fillPaint.shader = null
+        c.restore()
+
+        borderPaint.shader = null
+        borderPaint.color = withAlpha(0x38FFFFFF, alpha)
+        borderPaint.strokeWidth = 1.4f * uu
+        c.drawRoundRect(cur, rad, rad, borderPaint)
+    }
+    private fun drawOrb(c: Canvas, bounds: RectF, idx: Int, ox: Float, oy: Float, radius: Float, alpha: Float) {
+        val sh = orbShaders[idx] ?: return
+        val r = radius.coerceAtLeast(1f)
+        orbMatrix.setScale(r, r)
+        orbMatrix.postTranslate(ox, oy)
+        sh.setLocalMatrix(orbMatrix)
+        fillPaint.shader = sh
+        fillPaint.alpha = (orbAlphas[idx] * alpha * 255f).roundToInt().coerceIn(0, 255)
+        c.drawRect(bounds, fillPaint)
+    }
+
+    private var lastVolMs = 0L
+    private var lastAppliedVolStep = -1
+    @Volatile private var pendingVolStep = -1
+    private var volHoldPct = 0
+    private var volHoldUntil = 0L
+    private val volExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    private fun getTabletVolumePct(): Int {
+        if (SystemClock.uptimeMillis() < volHoldUntil) return volHoldPct
+        val max = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val cur = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC)
+        return (cur * 100f / max).roundToInt().coerceIn(0, 100)
+    }
+
+    private fun getLimitlessActiveVolumePct(): Int {
+        return if (AppState.audioToTablet) getTabletVolumePct() else AppState.masterVolume.coerceIn(0, 100)
+    }
+
+    private fun applyLimitlessVolumePct(pct: Int, force: Boolean) {
+        val v = pct.coerceIn(0, 100)
+        if (AppState.audioToTablet) {
+            setTabletVolumePct(v, force)
+        } else {
+            AppState.masterVolume = v
+            sendVolume(v, force)
+        }
+    }
+
+    private fun setTabletVolumePct(pct: Int, force: Boolean = false) {
+        val v = pct.coerceIn(0, 100)
+        val max = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val step = (v * max / 100f).roundToInt().coerceIn(0, max)
+        volHoldPct = v
+        volHoldUntil = SystemClock.uptimeMillis() + 220L
+        val now = SystemClock.uptimeMillis()
+        if (step == lastAppliedVolStep && !force) return
+        if (!force && now - lastVolMs < 28L) return
+        lastVolMs = now
+        lastAppliedVolStep = step
+        val prevPending = pendingVolStep
+        pendingVolStep = step
+        if (prevPending == -1 || force) {
+            volExec.execute {
+                while (true) {
+                    val s = pendingVolStep
+                    pendingVolStep = -1
+                    if (s < 0) break
+                    try {
+                        audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, s, 0)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+    }
+
+    private fun limitlessHeaderBtnRect(cur: RectF, idx: Int, out: RectF) {
+        val uu = u()
+        val xL = 85f / 3f
+        val xM = 463f / 3f
+        val xR = 838f / 3f
+        val skew = 32f / 3f
+        val x0 = if (idx == 0) xL else xM
+        val x1 = if (idx == 0) (xM + skew) else (xR + skew)
+        out.set(
+            cur.left + x0 * uu,
+            cur.top + (42f / 3f) * uu,
+            cur.left + x1 * uu,
+            cur.top + (162f / 3f) * uu
+        )
+    }
+
+    private fun limitlessPillRect(cur: RectF, idx: Int, out: RectF) {
+        val uu = u()
+        val lOff = (if (idx == 0) 1243f else 1241f) / 3f
+        val rOff = 73f / 3f
+        val tOff = (if (idx == 0) 212f else 566f) / 3f
+        val bOff = (if (idx == 0) 496f else 848f) / 3f
+        out.set(
+            cur.right - lOff * uu,
+            cur.top + tOff * uu,
+            cur.right - rOff * uu,
+            cur.top + bOff * uu
+        )
+    }
+
+    private fun limitlessActionBtnRect(cur: RectF, idx: Int, out: RectF) {
+        val uu = u()
+        val rOff = (3840f - 2598f - idx * 405f) / 3f
+        out.set(
+            cur.right - rOff * uu,
+            cur.top + (921f / 3f) * uu,
+            cur.right - (rOff - 119f) * uu,
+            cur.top + (1200f / 3f) * uu
+        )
+    }
+
+    private var listener_dummy = 0
+    private var customOverlayBmp: Bitmap? = null
+    private var overlayX = 0f
+    private var overlayY = 0f
+    private var overlayW = 0f
+    private var overlayH = 0f
+
+    fun setCustomOverlay(bmp: Bitmap?, x: Float, y: Float, w: Float, h: Float) {
+        val old = customOverlayBmp
+        customOverlayBmp = bmp
+        overlayX = x
+        overlayY = y
+        overlayW = w
+        overlayH = h
+        if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+        invalidate()
+    }
+
+    fun setCustomPillBitmap(index: Int, bmp: Bitmap?) {
+        if (index !in 0..4) return
+        val old = customPillBmps[index]
+        customPillBmps[index] = bmp
+        if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+        invalidate()
+    }
 
     var hoverMs = 250
     var dismissMs = 400
@@ -106,6 +484,10 @@ class IslandView(context: Context) : View(context) {
     private var dismissPending = false
     private var touchMode = false
     private var suppressHoverUntilExit = false
+    private var keybindInvocation = false
+    private var limitlessStyle = false
+    private var visitedWhileOpen = false
+    private var lastCursorVisible = false
     private var hoverHit: Hit? = null
     private var downHit: Hit? = null
     private var lastCursorX = -1f
@@ -166,10 +548,14 @@ class IslandView(context: Context) : View(context) {
         return x >= cx - zw / 2f && x <= cx + zw / 2f && y >= 0f && y <= zh
     }
 
+    private fun activePanelW(): Float = if (limitlessStyle) (1280f - 361f * (1f - limitlessHeroWidthFrac)) else PANEL_W
+    private fun activeBaseH(): Float = if (limitlessStyle) 429.6f else BASE_H
+
     private fun inPanelAt(x: Float, y: Float): Boolean {
         val uu = u()
-        val pw = PANEL_W * uu
-        val ph = (BASE_H + if (mixerTarget) MIXER_H else 0f) * uu
+        val pw = activePanelW() * uu
+        val addH = if (limitlessStyle) limitlessMixerTargetH() else if (mixerTarget) MIXER_H else 0f
+        val ph = (activeBaseH() + addH) * uu
         val left = (width.toFloat() - pw) / 2f
         val top = TOP * uu
         return x >= left && x <= left + pw && y >= top && y <= top + ph
@@ -178,8 +564,9 @@ class IslandView(context: Context) : View(context) {
     private fun finalRect(): RectF {
         val uu = u()
         val w = width.toFloat()
-        val pw = PANEL_W * uu
-        val ph = (BASE_H + if (mixerTarget) MIXER_H else 0f) * uu
+        val pw = activePanelW() * uu
+        val addH = if (limitlessStyle) limitlessMixerTargetH() else if (mixerTarget) MIXER_H else 0f
+        val ph = (activeBaseH() + addH) * uu
         val left = (w - pw) / 2f
         return RectF(left, TOP * uu, left + pw, TOP * uu + ph)
     }
@@ -187,27 +574,34 @@ class IslandView(context: Context) : View(context) {
     private fun currentRectInto(out: RectF): RectF {
         val uu = u()
         val w = width.toFloat()
-        val pw = PANEL_W * uu
+        val pw = activePanelW() * uu
         val pillW = PILL_W * uu
         val pillH = PILL_H * uu
         val top = TOP * uu
-        val e = expand.coerceIn(0f, 1.02f)
-        val mx = mixer.coerceIn(0f, 1.02f)
+        val e = if (limitlessStyle) expand.coerceIn(0f, 1f) else expand.coerceIn(0f, 1.02f)
         val curW = pillW + (pw - pillW) * e
-        val curH = pillH + (BASE_H * uu - pillH) * e + MIXER_H * uu * e * mx
+        val curH = if (limitlessStyle) {
+            pillH + (activeBaseH() * uu - pillH) * e + limitlessMixerH.coerceAtLeast(0f) * uu * e
+        } else {
+            val mx = mixer.coerceIn(0f, 1.02f)
+            pillH + (activeBaseH() * uu - pillH) * e + MIXER_H * uu * e * mx
+        }
         val left = (w - curW) / 2f
         out.set(left, top, left + curW, top + curH)
         return out
     }
 
+    private var geoCacheLimitless = false
+
     private fun cachedGeo(): Geo {
         val w = width
         var g = geoCache
-        if (g == null || geoCacheW != w || geoCacheMixer != mixerTarget) {
+        if (g == null || geoCacheW != w || geoCacheMixer != mixerTarget || geoCacheLimitless != limitlessStyle) {
             g = Geo()
             geoCache = g
             geoCacheW = w
             geoCacheMixer = mixerTarget
+            geoCacheLimitless = limitlessStyle
         }
         return g
     }
@@ -336,16 +730,85 @@ class IslandView(context: Context) : View(context) {
     // ------------------------------------------------------------------ hover / animation control
     fun isOpen(): Boolean = state == St.EXPANDED
 
+    fun isHoveringInteractive(): Boolean {
+        if (state != St.EXPANDED) return false
+        return if (limitlessStyle) (limitlessHoverKind != 0 || limitlessDragPill >= 0 || limitlessDraggingSeek || limitlessDragMixerPid >= 0) else (hoverHit != null || dragKind != 0)
+    }
+
+    private fun updateLimitlessHover(x: Float, y: Float, valid: Boolean): Boolean {
+        var nk = 0
+        var ni = -1
+        if (valid && expand > 0.85f) {
+            val basePanel = basePanelRectInto(basePanelScratch)
+            for (i in 0..1) {
+                limitlessHeaderBtnRect(basePanel, i, pillTmpRect)
+                if (pillTmpRect.contains(x, y)) { nk = 1; ni = i; break }
+            }
+            if (nk == 0) {
+                for (i in 0..1) {
+                    limitlessPillRect(basePanel, i, pillTmpRect)
+                    if (pillTmpRect.contains(x, y)) { nk = 2; ni = i; break }
+                }
+            }
+            if (nk == 0) {
+                for (i in 0..2) {
+                    limitlessActionBtnRect(basePanel, i, pillTmpRect)
+                    if (pillTmpRect.contains(x, y)) { nk = 3; ni = i; break }
+                }
+            }
+            if (nk == 0 && ditherHero.isMediaVisible()) {
+                for (i in 0..2) {
+                    limitlessMediaBtnRect(basePanel, i, pillTmpRect)
+                    if (pillTmpRect.contains(x, y)) { nk = 4; ni = i; break }
+                }
+            }
+            if (nk == 0 && ditherHero.isMediaVisible() && ditherHero.currentDurSec() > 0) {
+                limitlessSeekbarRect(basePanel, pillTmpRect)
+                if (pillTmpRect.contains(x, y)) { nk = 5; ni = 0 }
+            }
+            if (nk == 0 && !ditherHero.isMediaVisible()) {
+                for (i in 0..2) {
+                    limitlessIdleBtnRect(basePanel, i, pillTmpRect)
+                    if (pillTmpRect.contains(x, y)) { nk = 6; ni = i; break }
+                }
+            }
+            if (nk == 0 && limitlessMixerOpen && limitlessMixerH > 20f) {
+                val uu = u()
+                val apps = activeLimitlessMixerApps()
+                for ((idx, app) in apps.withIndex()) {
+                    lMixRowRect(basePanel, idx, uu, mixRowScratch)
+                    if (mixRowScratch.contains(x, y)) {
+                        lMixMuteRect(mixRowScratch, uu, mixMuteScratch)
+                        if (mixMuteScratch.contains(x, y)) {
+                            nk = 8; ni = app.pid; break
+                        }
+                        lMixTrackRect(mixRowScratch, uu, mixTrackScratch)
+                        if (mixTrackScratch.contains(x, y)) {
+                            nk = 7; ni = app.pid; break
+                        }
+                    }
+                }
+            }
+        }
+        val changed = (nk != limitlessHoverKind || ni != limitlessHoverIdx)
+        limitlessHoverKind = nk
+        limitlessHoverIdx = ni
+        return changed
+    }
+
     fun forceToggle() {
+        if (!keybindInvocation) return
         if (state == St.EXPANDED) collapseNow() else {
             touchMode = false
             expandNow()
+            visitedWhileOpen = lastCursorVisible &&
+                (inZoneAt(lastCursorX, lastCursorY) || inPanelAt(lastCursorX, lastCursorY))
         }
     }
 
     /** Host right-click "peek": vanish immediately and stay gone until the cursor leaves the Island. */
     fun dismissByHostRightClick() {
-        if (state != St.EXPANDED) return
+        if (keybindInvocation || state != St.EXPANDED) return
         suppressHoverUntilExit = true
         collapseNow()
     }
@@ -360,14 +823,17 @@ class IslandView(context: Context) : View(context) {
         state = St.EXPANDED
         hoverHit = null
         mixerAnimating = false
-        // Pre-rendered while hovering in ARMED; refresh only if content changed since then.
-        val baseSig = contentSignature(false)
-        if (!snapValid || baseSig != lastContentSig) captureAnimSnapshot(false)
+        limitlessLastGeoTargetH = limitlessMixerTargetH()
+        if (!limitlessStyle) {
+            // Pre-rendered while hovering in ARMED; refresh only if content changed since then.
+            val baseSig = contentSignature(false)
+            if (!snapValid || baseSig != lastContentSig) captureAnimSnapshot(false)
+        }
         expandTarget = 1f
         startAnim()
         listener?.onIslandExpanded(finalRect())
         handler.removeCallbacks(ticker)
-        handler.postDelayed(ticker, 70)
+        if (!limitlessStyle) handler.postDelayed(ticker, 70)
         redraw()
     }
 
@@ -379,20 +845,38 @@ class IslandView(context: Context) : View(context) {
         handler.removeCallbacks(autoCollapse)
         dismissPending = false
         val wasCollapsing = state == St.COLLAPSING
-        if (!wasCollapsing) {
-            // Reuse the live content cache unless the visible content changed since its last render.
-            val includeMixerNow = mixer > 0.5f
-            if (!snapValid || contentSignature(includeMixerNow) != lastContentSig) {
-                captureAnimSnapshot(includeMixerNow)
+        visitedWhileOpen = false
+        if (!limitlessStyle) {
+            if (!wasCollapsing) {
+                // Reuse the live content cache unless the visible content changed since its last render.
+                val includeMixerNow = mixer > 0.5f
+                if (!snapValid || contentSignature(includeMixerNow) != lastContentSig) {
+                    captureAnimSnapshot(includeMixerNow)
+                }
+            } else if (!snapValid) {
+                captureAnimSnapshot(mixer > 0.5f)
             }
-        } else if (!snapValid) {
-            captureAnimSnapshot(mixer > 0.5f)
         }
         state = St.COLLAPSING
         mixerAnimating = false
         touchMode = false
         hoverHit = null
         downHit = null
+        limitlessDraggingSeek = false
+        limitlessDragPill = -1
+        limitlessDownBtn = -1
+        limitlessDownHeader = -1
+        limitlessDownIdle = -1
+        limitlessDownMedia = -1
+        limitlessDragMixerPid = -1
+        limitlessDownMixerMutePid = -1
+        limitlessMixerOpen = false
+        limitlessLastGeoTargetH = -1f
+        limitlessHoverKind = 0
+        limitlessHoverIdx = -1
+        ditherHero.onPlayPressed(false)
+        ditherHero.onSeekCancel()
+        ditherHero.onHostCollapsed()
         endDragInternal(false)
         mixerTarget = false
         expandTarget = 0f
@@ -415,6 +899,7 @@ class IslandView(context: Context) : View(context) {
             ((frameTimeNanos - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.032f)
         lastFrameNs = frameTimeNanos
         val mTarget = if (mixerTarget) 1f else 0f
+        val lmTarget = if (limitlessStyle) limitlessMixerTargetH() else 0f
         val mk = springK * 1.25f
         val mc = springC * 1.12f
         val steps = ceil(dt / 0.004f).toInt().coerceIn(1, 8)
@@ -424,20 +909,37 @@ class IslandView(context: Context) : View(context) {
             expand += expandVel * h
             mixerVel += (mk * (mTarget - mixer) - mc * mixerVel) * h
             mixer += mixerVel * h
+            limitlessMixerVel += (mk * (lmTarget - limitlessMixerH) - mc * limitlessMixerVel) * h
+            limitlessMixerH += limitlessMixerVel * h
         }
         if (expand < 0f && expandTarget <= 0f) { expand = 0f; expandVel = 0f }
         if (expand > 1.03f) { expand = 1.03f; if (expandVel > 0f) expandVel = 0f }
         if (mixer < 0f && !mixerTarget) { mixer = 0f; mixerVel = 0f }
         if (mixer > 1.03f) { mixer = 1.03f; if (mixerVel > 0f) mixerVel = 0f }
+        if (limitlessMixerH < 0f && lmTarget <= 0f) { limitlessMixerH = 0f; limitlessMixerVel = 0f }
         val eDone = abs(expand - expandTarget) < 0.0008f && abs(expandVel) < 0.012f
         if (eDone) { expand = expandTarget; expandVel = 0f }
         val mDone = abs(mixer - mTarget) < 0.0008f && abs(mixerVel) < 0.012f
         if (mDone) { mixer = mTarget; mixerVel = 0f; mixerAnimating = false }
-        val busy = !eDone || !mDone
+        val lmDone = abs(limitlessMixerH - lmTarget) < 0.25f && abs(limitlessMixerVel) < 1.5f
+        if (lmDone) { limitlessMixerH = lmTarget; limitlessMixerVel = 0f }
+        val hwTarget = if (limitlessStyle && ditherHero.isMediaVisible()) 1f else 0f
+        val hwDiff = hwTarget - limitlessHeroWidthFrac
+        limitlessHeroWidthFrac = if (abs(hwDiff) < 0.002f) hwTarget else (limitlessHeroWidthFrac + hwDiff * (dt * 12f).coerceIn(0f, 1f))
+        val hwDone = abs(limitlessHeroWidthFrac - hwTarget) < 0.002f
+        if (limitlessStyle && state == St.EXPANDED && (abs(activePanelW() - limitlessLastSentPanelW) > 3f || (hwDone && limitlessLastSentPanelW != activePanelW()))) {
+            limitlessLastSentPanelW = activePanelW()
+            listener?.onIslandGeometry(finalRect())
+        }
+        val busy = !eDone || !mDone || !lmDone || !hwDone
         if (!busy) {
             animating = false
             lastFrameNs = 0L
-            if (expandTarget <= 0f) state = St.HIDDEN
+            if (expandTarget <= 0f) {
+                state = St.HIDDEN
+                limitlessMixerH = 0f
+                limitlessMixerVel = 0f
+            }
         } else {
             Choreographer.getInstance().postFrameCallback(frameCb)
         }
@@ -455,7 +957,7 @@ class IslandView(context: Context) : View(context) {
         if (width == 0) return
         val uu = u()
         val p = finalRect()
-        val fullH = (BASE_H + if (includeMixer) MIXER_H else 0f) * uu
+        val fullH = (activeBaseH() + if (!limitlessStyle && includeMixer) MIXER_H else 0f) * uu
         val w = ceil(p.width()).toInt().coerceAtLeast(1)
         val h = ceil(fullH).toInt().coerceAtLeast(1)
         val bmp: Bitmap
@@ -493,6 +995,7 @@ class IslandView(context: Context) : View(context) {
         var h = 17L
         fun mix(v: Long) { h = h * 31 + v }
         fun mixS(s: String?) { mix((s ?: "").hashCode().toLong()) }
+        mix(if (limitlessStyle) 1L else 0L)
         mix(modeProvider().toLong())
         mix((if (dragKind == H_MASTER) dragVal else AppState.masterVolume).toLong())
         mix(if (AppState.masterMuted) 1L else 0L)
@@ -569,14 +1072,15 @@ class IslandView(context: Context) : View(context) {
     fun onHostCursor(x: Float, y: Float, visible: Boolean) {
         lastCursorX = x
         lastCursorY = y
+        lastCursorVisible = visible
         if (width == 0) return
         val inZone = visible && inZoneAt(x, y)
         val inPanel = visible && inPanelAt(x, y)
         if (suppressHoverUntilExit && !inZone && !inPanel) suppressHoverUntilExit = false
         when (state) {
             St.HIDDEN -> {
-                if (hoverHit != null) { hoverHit = null; redraw() }
-                if (inZone && !suppressHoverUntilExit) {
+                if (hoverHit != null || limitlessHoverKind != 0) { hoverHit = null; limitlessHoverKind = 0; limitlessHoverIdx = -1; redraw() }
+                if (!keybindInvocation && inZone && !suppressHoverUntilExit) {
                     state = St.ARMED
                     // Warm/refresh the content bitmap while hover dwell counts down so expansion starts jank-free.
                     if (!snapValid || contentSignature(false) != lastContentSig) captureAnimSnapshot(false)
@@ -596,32 +1100,61 @@ class IslandView(context: Context) : View(context) {
                     return
                 }
                 val over = inZone || inPanel
-                val h = if (inPanel && expand > 0.85f) hitTest(x, y) else null
-                if (!sameHit(h, hoverHit)) {
-                    hoverHit = h
-                    redraw()
+                if (over && keybindInvocation) visitedWhileOpen = true
+                if (limitlessStyle) {
+                    if (limitlessDragPill >= 0 || limitlessDraggingSeek || limitlessDragMixerPid >= 0) {
+                        dismissPending = false
+                        handler.removeCallbacks(dismissRunnable)
+                        if (limitlessDragMixerPid >= 0 && visible) pointerMove(x, y)
+                        return
+                    }
+                    updateLimitlessHover(x, y, inPanel)
+                } else {
+                    val h = if (inPanel && expand > 0.85f) hitTest(x, y) else null
+                    if (!sameHit(h, hoverHit)) {
+                        hoverHit = h
+                        redraw()
+                    }
                 }
                 if (over) {
                     dismissPending = false
                     handler.removeCallbacks(dismissRunnable)
-                } else if (!pinned && !touchMode && !dismissPending) {
+                } else if (!pinned && !touchMode && !dismissPending && (!keybindInvocation || visitedWhileOpen)) {
                     dismissPending = true
                     handler.postDelayed(dismissRunnable, dismissMs.toLong())
                 }
             }
             St.COLLAPSING -> {
-                if (hoverHit != null) { hoverHit = null; redraw() }
+                if (hoverHit != null || limitlessHoverKind != 0) { hoverHit = null; limitlessHoverKind = 0; limitlessHoverIdx = -1; redraw() }
             }
         }
     }
 
-    fun configure(centerPermille: Int, widthPermille: Int, heightPx: Int, h: Int, d: Int, a: Int) {
+    fun configure(centerPermille: Int, widthPermille: Int, heightPx: Int, h: Int, d: Int, a: Int, keybind: Boolean, limitless: Boolean) {
         if (centerPermille in 150..850) zoneCenterPermille = centerPermille
         if (widthPermille in 50..1000) zoneWidthPermille = widthPermille
         if (heightPx in 8..400) zoneHeightPx = heightPx
         if (h in 30..3000) hoverMs = h
         if (d in 30..5000) dismissMs = d
         if (a in 60..1500) animMs = a
+        if (keybindInvocation != keybind) {
+            keybindInvocation = keybind
+            handler.removeCallbacks(hoverRunnable)
+            if (state == St.ARMED) state = St.HIDDEN
+            if (state == St.EXPANDED) collapseNow()
+            suppressHoverUntilExit = false
+        }
+        if (limitlessStyle != limitless) {
+            limitlessStyle = limitless
+            mixerTarget = false
+            mixer = 0f
+            limitlessMixerOpen = false
+            limitlessMixerH = 0f
+            limitlessMixerVel = 0f
+            snapValid = false
+            geoCache = null
+            redraw()
+        }
         springOmega = 22.5f * (220f / animMs.coerceIn(100, 1200).toFloat())
         springK = springOmega * springOmega
         springC = 2f * 0.88f * springOmega
@@ -639,11 +1172,11 @@ class IslandView(context: Context) : View(context) {
         val x = event.x
         val y = event.y
         if (state == St.EXPANDED && event.actionMasked == MotionEvent.ACTION_DOWN && !finalRect().contains(x, y)) {
-            collapseNow()
+            if (!keybindInvocation) collapseNow()
             return false
         }
         if (state == St.HIDDEN || state == St.COLLAPSING || state == St.ARMED) {
-            if (event.actionMasked == MotionEvent.ACTION_DOWN && zoneRect().contains(x, y)) {
+            if (!keybindInvocation && event.actionMasked == MotionEvent.ACTION_DOWN && zoneRect().contains(x, y)) {
                 if (state == St.COLLAPSING) {
                     handler.removeCallbacks(dismissRunnable)
                     dismissPending = false
@@ -674,6 +1207,117 @@ class IslandView(context: Context) : View(context) {
         if (state != St.EXPANDED) return
         if (!finalRect().contains(x, y)) {
             collapseNow()
+            return
+        }
+        if (limitlessStyle) {
+            val basePanel = basePanelRectInto(basePanelScratch)
+            for (idx in 0..1) {
+                limitlessPillRect(basePanel, idx, pillTmpRect)
+                if (pillTmpRect.contains(x, y)) {
+                    limitlessDownBtn = -1
+                    limitlessDownIdle = -1
+                    limitlessDragPill = idx
+                    if (idx == 0) {
+                        val v = sliderValue(pillTmpRect, x)
+                        limitlessDragVal = v
+                        AppState.tabletBrightness = v
+                        lastBrightMs = SystemClock.uptimeMillis()
+                        listener?.onTabletBrightness(v)
+                    } else {
+                        val v = sliderValue(pillTmpRect, x)
+                        limitlessDragVal = v
+                        applyLimitlessVolumePct(v, true)
+                    }
+                    if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                    redraw()
+                    return
+                }
+            }
+            limitlessDownBtn = -1
+            limitlessDownHeader = -1
+            limitlessDownIdle = -1
+            limitlessDownMedia = -1
+            limitlessDownMixerMutePid = -1
+            for (idx in 0..1) {
+                limitlessHeaderBtnRect(basePanel, idx, pillTmpRect)
+                if (pillTmpRect.contains(x, y)) {
+                    limitlessDownHeader = idx
+                    if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                    redraw()
+                    return
+                }
+            }
+            for (idx in 0..2) {
+                limitlessActionBtnRect(basePanel, idx, pillTmpRect)
+                if (pillTmpRect.contains(x, y)) {
+                    limitlessDownBtn = idx
+                    if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                    redraw()
+                    return
+                }
+            }
+            if (ditherHero.isMediaVisible()) {
+                if (ditherHero.currentDurSec() > 0) {
+                    limitlessSeekbarRect(basePanel, pillTmpRect)
+                    if (pillTmpRect.contains(x, y)) {
+                        limitlessDraggingSeek = true
+                        ditherHero.onSeekStartOrClick(seekFracFromX(basePanel, x))
+                        if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                        redraw()
+                        return
+                    }
+                }
+                for (idx in 0..2) {
+                    limitlessMediaBtnRect(basePanel, idx, pillTmpRect)
+                    if (pillTmpRect.contains(x, y)) {
+                        limitlessDownMedia = idx
+                        if (idx == 1) ditherHero.onPlayPressed(true)
+                        if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                        redraw()
+                        return
+                    }
+                }
+            } else {
+                for (idx in 0..2) {
+                    limitlessIdleBtnRect(basePanel, idx, pillTmpRect)
+                    if (pillTmpRect.contains(x, y)) {
+                        limitlessDownIdle = idx
+                        if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                        redraw()
+                        return
+                    }
+                }
+            }
+            if (limitlessMixerOpen && limitlessMixerH > 20f) {
+                val uu = u()
+                val apps = activeLimitlessMixerApps()
+                for ((idx, app) in apps.withIndex()) {
+                    lMixRowRect(basePanel, idx, uu, mixRowScratch)
+                    if (mixRowScratch.contains(x, y)) {
+                        lMixMuteRect(mixRowScratch, uu, mixMuteScratch)
+                        if (mixMuteScratch.contains(x, y)) {
+                            limitlessDownMixerMutePid = app.pid
+                            if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                            redraw()
+                            return
+                        }
+                        lMixTrackRect(mixRowScratch, uu, mixTrackScratch)
+                        if (mixTrackScratch.contains(x, y)) {
+                            val v = sliderValue(mixTrackScratch, x)
+                            limitlessDragMixerPid = app.pid
+                            limitlessDragMixerVal = v
+                            PcTelemetryStore.patchMixer(app.pid, vol = v)
+                            appOverridePid = app.pid
+                            appOverrideVal = v
+                            appOverrideUntil = SystemClock.uptimeMillis() + 1600
+                            sendAppVolume(app.pid, v, true)
+                            if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                            redraw()
+                            return
+                        }
+                    }
+                }
+            }
             return
         }
         rebuildHits()
@@ -713,6 +1357,65 @@ class IslandView(context: Context) : View(context) {
 
     fun pointerMove(x: Float, y: Float) {
         if (state != St.EXPANDED) return
+        if (limitlessStyle) {
+            val basePanel = basePanelRectInto(basePanelScratch)
+            if (limitlessDraggingSeek) {
+                if (ditherHero.currentDurSec() > 0) {
+                    ditherHero.onSeekMove(seekFracFromX(basePanel, x))
+                    if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                    redraw()
+                }
+                return
+            }
+            if (limitlessDragMixerPid >= 0) {
+                val uu = u()
+                val apps = activeLimitlessMixerApps()
+                val idx = apps.indexOfFirst { it.pid == limitlessDragMixerPid }
+                if (idx >= 0) {
+                    lMixRowRect(basePanel, idx, uu, mixRowScratch)
+                    lMixTrackRect(mixRowScratch, uu, mixTrackScratch)
+                    val v = sliderValue(mixTrackScratch, x)
+                    if (v != limitlessDragMixerVal) {
+                        limitlessDragMixerVal = v
+                        PcTelemetryStore.patchMixer(limitlessDragMixerPid, vol = v)
+                        redraw()
+                    }
+                    sendAppVolume(limitlessDragMixerPid, v, false)
+                }
+                if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                return
+            }
+            if (limitlessDownMedia == 1) {
+                limitlessMediaBtnRect(basePanel, 1, pillTmpRect)
+                ditherHero.onPlayPressed(pillTmpRect.contains(x, y))
+            }
+            if (limitlessDragPill >= 0) {
+                limitlessPillRect(basePanel, limitlessDragPill, pillTmpRect)
+                if (limitlessDragPill == 0) {
+                    val v = sliderValue(pillTmpRect, x)
+                    if (v != limitlessDragVal) {
+                        limitlessDragVal = v
+                        AppState.tabletBrightness = v
+                        redraw()
+                    }
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastBrightMs >= 25) {
+                        lastBrightMs = now
+                        listener?.onTabletBrightness(v)
+                    }
+                } else {
+                    val v = sliderValue(pillTmpRect, x)
+                    if (v != limitlessDragVal) {
+                        limitlessDragVal = v
+                        applyLimitlessVolumePct(v, false)
+                        redraw()
+                    } else if (!AppState.audioToTablet) {
+                        sendVolume(v, false)
+                    }
+                }
+            }
+            return
+        }
         if (dragKind != 0) {
             updateDragAt(x, false)
             return
@@ -726,6 +1429,128 @@ class IslandView(context: Context) : View(context) {
 
     fun pointerUp(x: Float, y: Float) {
         if (state != St.EXPANDED) return
+        if (limitlessStyle) {
+            val basePanel = basePanelRectInto(basePanelScratch)
+            if (limitlessDraggingSeek) {
+                limitlessDraggingSeek = false
+                val targetSec = ditherHero.onSeekEnd(seekFracFromX(basePanel, x))
+                if (ditherHero.currentDurSec() > 0) {
+                    listener?.onIslandAction("Media", "media_seek", "{\"posSec\":$targetSec}")
+                }
+                if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                redraw()
+                return
+            }
+            if (limitlessDragMixerPid >= 0) {
+                val pid = limitlessDragMixerPid
+                val uu = u()
+                val apps = activeLimitlessMixerApps()
+                val idx = apps.indexOfFirst { it.pid == pid }
+                val finalVol = if (idx >= 0) {
+                    lMixRowRect(basePanel, idx, uu, mixRowScratch)
+                    lMixTrackRect(mixRowScratch, uu, mixTrackScratch)
+                    sliderValue(mixTrackScratch, x)
+                } else limitlessDragMixerVal
+                limitlessDragMixerPid = -1
+                PcTelemetryStore.patchMixer(pid, vol = finalVol)
+                appOverridePid = pid
+                appOverrideVal = finalVol
+                appOverrideUntil = SystemClock.uptimeMillis() + 1600
+                sendAppVolume(pid, finalVol, true)
+                if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                redraw()
+                return
+            }
+            if (limitlessDownMixerMutePid >= 0) {
+                val pid = limitlessDownMixerMutePid
+                limitlessDownMixerMutePid = -1
+                val uu = u()
+                val apps = activeLimitlessMixerApps()
+                val idx = apps.indexOfFirst { it.pid == pid }
+                if (idx >= 0) {
+                    lMixRowRect(basePanel, idx, uu, mixRowScratch)
+                    lMixMuteRect(mixRowScratch, uu, mixMuteScratch)
+                    if (mixMuteScratch.contains(x, y)) {
+                        val next = !apps[idx].muted
+                        PcTelemetryStore.patchMixer(pid, muted = next)
+                        listener?.onIslandAction("App mute", "set_app_mute", "{\"pid\":$pid,\"muted\":$next}")
+                    }
+                }
+                if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                redraw()
+                return
+            }
+            if (limitlessDragPill >= 0) {
+                limitlessPillRect(basePanel, limitlessDragPill, pillTmpRect)
+                if (limitlessDragPill == 0) {
+                    val v = sliderValue(pillTmpRect, x)
+                    limitlessDragVal = v
+                    AppState.tabletBrightness = v
+                    listener?.onTabletBrightness(v)
+                } else {
+                    val v = sliderValue(pillTmpRect, x)
+                    limitlessDragVal = v
+                    applyLimitlessVolumePct(v, true)
+                }
+                limitlessDragPill = -1
+                if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                redraw()
+            } else if (limitlessDownHeader in 0..1) {
+                val h = limitlessDownHeader
+                limitlessDownHeader = -1
+                limitlessHeaderBtnRect(basePanel, h, pillTmpRect)
+                if (pillTmpRect.contains(x, y)) {
+                    listener?.onIslandMode(if (h == 0) 0 else 2)
+                }
+                if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                redraw()
+            } else if (limitlessDownBtn in 0..2) {
+                val b = limitlessDownBtn
+                limitlessDownBtn = -1
+                limitlessActionBtnRect(basePanel, b, pillTmpRect)
+                if (pillTmpRect.contains(x, y)) {
+                    when (b) {
+                        0 -> listener?.onIslandAction("Tablet audio", "audio_to_tablet", "{}")
+                        1 -> listener?.onIslandAction("Camera override", "camera_override", "{}")
+                        2 -> listener?.onIslandAction("Snipping", "snipping_tool", "{}")
+                    }
+                }
+                if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                redraw()
+            } else if (limitlessDownIdle in 0..2) {
+                val ib = limitlessDownIdle
+                limitlessDownIdle = -1
+                if (!ditherHero.isMediaVisible()) {
+                    limitlessIdleBtnRect(basePanel, ib, pillTmpRect)
+                    if (pillTmpRect.contains(x, y)) {
+                        when (ib) {
+                            0 -> listener?.onIslandAction("Screen off", "tablet_screen_off", "{}")
+                            1 -> listener?.onIslandAction("Touch lock", "tablet_touch_lock", "{}")
+                            2 -> toggleLimitlessMixer()
+                        }
+                    }
+                }
+                if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                redraw()
+            } else if (limitlessDownMedia in 0..2) {
+                val m = limitlessDownMedia
+                limitlessDownMedia = -1
+                if (m == 1) ditherHero.onPlayPressed(false)
+                limitlessMediaBtnRect(basePanel, m, pillTmpRect)
+                if (pillTmpRect.contains(x, y)) {
+                    when (m) {
+                        0 -> ditherHero.onSkipClicked(false)
+                        1 -> ditherHero.onPlayPauseClicked()
+                        2 -> ditherHero.onSkipClicked(true)
+                    }
+                    val act = when (m) { 0 -> "prev"; 1 -> "play_pause"; else -> "next" }
+                    listener?.onIslandAction("Media", "media_control", "{\"action\":\"$act\"}")
+                }
+                if (touchMode) { handler.removeCallbacks(autoCollapse); handler.postDelayed(autoCollapse, 9000) }
+                redraw()
+            }
+            return
+        }
         if (dragKind != 0) {
             updateDragAt(x, false)
             endDragInternal(true)
@@ -742,6 +1567,17 @@ class IslandView(context: Context) : View(context) {
 
     private fun cancelPointer() {
         downHit = null
+        limitlessDragPill = -1
+        limitlessDownBtn = -1
+        limitlessDownHeader = -1
+        limitlessDownIdle = -1
+        limitlessDownMedia = -1
+        limitlessDragMixerPid = -1
+        limitlessDownMixerMutePid = -1
+        limitlessDraggingSeek = false
+        ditherHero.onPlayPressed(false)
+        ditherHero.onSeekCancel()
+        ditherHero.onHostCollapsed()
         endDragInternal(false)
         redraw()
     }
@@ -840,6 +1676,47 @@ class IslandView(context: Context) : View(context) {
         val x = lastCursorX
         val y = lastCursorY
         if (x < 0f) return
+        if (limitlessStyle) {
+            val basePanel = basePanelRectInto(basePanelScratch)
+            val delta = steps * 5
+            limitlessPillRect(basePanel, 0, pillTmpRect)
+            if (pillTmpRect.contains(x, y)) {
+                val v = (AppState.tabletBrightness + delta).coerceIn(0, 100)
+                AppState.tabletBrightness = v
+                listener?.onTabletBrightness(v)
+                redraw()
+                return
+            }
+            limitlessPillRect(basePanel, 1, pillTmpRect)
+            if (pillTmpRect.contains(x, y)) {
+                val v = (getLimitlessActiveVolumePct() + delta).coerceIn(0, 100)
+                applyLimitlessVolumePct(v, true)
+                redraw()
+                return
+            }
+            if (limitlessMixerOpen && limitlessMixerH > 20f) {
+                val uu = u()
+                val now = SystemClock.uptimeMillis()
+                val apps = activeLimitlessMixerApps()
+                for ((idx, app) in apps.withIndex()) {
+                    lMixRowRect(basePanel, idx, uu, mixRowScratch)
+                    if (mixRowScratch.contains(x, y)) {
+                        lMixMuteRect(mixRowScratch, uu, mixMuteScratch)
+                        if (mixMuteScratch.contains(x, y)) return
+                        val cur = if (appOverridePid == app.pid && now < appOverrideUntil) appOverrideVal else app.vol
+                        val v = (cur + delta).coerceIn(0, 100)
+                        PcTelemetryStore.patchMixer(app.pid, vol = v)
+                        appOverridePid = app.pid
+                        appOverrideVal = v
+                        appOverrideUntil = now + 1200
+                        sendAppVolume(app.pid, v, true)
+                        redraw()
+                        return
+                    }
+                }
+            }
+            return
+        }
         val g = Geo()
         val delta = steps * 5
         if (g.masterCard.contains(x, y)) {
@@ -897,6 +1774,15 @@ class IslandView(context: Context) : View(context) {
                 listener?.onIslandAction("App mute", "set_app_mute", "{\"pid\":$pid,\"muted\":$next}")
             }
         }
+    }
+
+    private fun toggleLimitlessMixer() {
+        limitlessMixerOpen = !limitlessMixerOpen
+        val th = limitlessMixerTargetH()
+        limitlessLastGeoTargetH = th
+        startAnim()
+        listener?.onIslandGeometry(finalRect())
+        redraw()
     }
 
     private fun toggleMixer() {
@@ -1078,7 +1964,8 @@ class IslandView(context: Context) : View(context) {
         val rad = PILL_H * uu / 2f + (30f * uu - PILL_H * uu / 2f) * smoothstep(0.04f, 0.94f, p)
         val a = smoothstep(0f, 0.26f, p)
 
-        drawLiquidPanel(c, cur, rad, uu, a)
+        if (!limitlessStyle) drawLiquidPanel(c, cur, rad, uu, a)
+        else drawAppleMusicGradient(c, cur, rad, uu, a)
 
         // collapsed pill identity: fused with the glass fade so text never pops ahead of the shell
         val pillA = a * (1f - smoothstep(0.03f, 0.38f, p))
@@ -1091,6 +1978,38 @@ class IslandView(context: Context) : View(context) {
             if (AppState.controlConnected) Art.dot(c, cx + 77f * uu, cy, 2.2f * uu, withAlpha(Color.WHITE, 0.68f * pillA))
         }
 
+        if (limitlessStyle) {
+            if (p > 0.02f) {
+                val basePanel = basePanelRectInto(basePanelScratch)
+                val targetMixerH = limitlessMixerTargetH()
+                if (state == St.EXPANDED && abs(targetMixerH - limitlessMixerH) > 0.5f && !animating) {
+                    startAnim()
+                }
+                if (state == St.EXPANDED && targetMixerH != limitlessLastGeoTargetH) {
+                    limitlessLastGeoTargetH = targetMixerH
+                    listener?.onIslandGeometry(finalRect())
+                }
+                val contentScale = (cur.width() / basePanel.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                val alpha = if (animating) smoothstep(0.12f, 0.68f, p) else 1f
+                if (contentScale > 0.02f && alpha > 0.005f) {
+                    c.save()
+                    panelClip.reset()
+                    panelClip.addRoundRect(cur, rad, rad, Path.Direction.CW)
+                    c.clipPath(panelClip)
+                    if (abs(contentScale - 1f) > 0.001f ||
+                        abs(cur.centerX() - basePanel.centerX()) > 0.5f
+                    ) {
+                        c.translate(cur.centerX(), cur.top)
+                        c.scale(contentScale, contentScale)
+                        c.translate(-basePanel.centerX(), -basePanel.top)
+                    }
+                    drawLimitlessContent(c, basePanel, uu, alpha)
+                    c.restore()
+                }
+            }
+            if (state == St.EXPANDED || animating) postInvalidateOnAnimation()
+            return
+        }
         if (animating && snapValid) {
             drawTransitionContent(c, cur, rad, uu, p, g)
         } else if (p > 0.02f) {
@@ -1100,17 +2019,370 @@ class IslandView(context: Context) : View(context) {
                 captureAnimSnapshot(includeMixer)
             }
             drawSnapshotAtOneToOne(c, cur, rad, uu)
-            drawHeaderStatus(c, g, uu)
-            if (hoverHit != null || downHit != null) {
-                c.save()
-                panelClip.reset()
-                panelClip.addRoundRect(cur, rad, rad, Path.Direction.CW)
-                c.clipPath(panelClip)
-                drawHoverOverlay(c, g, uu)
-                c.restore()
+            if (!limitlessStyle) {
+                drawHeaderStatus(c, g, uu)
+                if (hoverHit != null || downHit != null) {
+                    c.save()
+                    panelClip.reset()
+                    panelClip.addRoundRect(cur, rad, rad, Path.Direction.CW)
+                    c.clipPath(panelClip)
+                    drawHoverOverlay(c, g, uu)
+                    c.restore()
+                }
             }
         }
-        if (state == St.EXPANDED && p > 0.9f) rebuildHits()
+        if (state == St.EXPANDED && p > 0.9f && !limitlessStyle) rebuildHits()
+    }
+
+    private fun drawLimitlessContent(c: Canvas, panel: RectF, uu: Float, alpha: Float) {
+        val aInt = (alpha * 255f).toInt().coerceIn(0, 255)
+        contentPaint.alpha = aInt
+        lowSatPaint.alpha = aInt
+        inactiveBtnPaint.alpha = aInt
+
+        // Limitless Island Header: single sharp parallelogram divided by angled '/' slash
+        val curMode = modeProvider()
+        val targetSlide = if (curMode == 2) 1f else 0f
+        val hNow = SystemClock.uptimeMillis()
+        if (headerSlide < 0f) {
+            headerSlide = targetSlide
+        } else {
+            val hDt = ((hNow - lastHeaderSlideMs).coerceIn(1L, 50L) / 1000f)
+            val diff = targetSlide - headerSlide
+            headerSlide = if (abs(diff) < 0.005f) targetSlide else (headerSlide + diff * (hDt * 14f).coerceIn(0f, 1f))
+        }
+        lastHeaderSlideMs = hNow
+
+        val xL = panel.left + (85f / 3f) * uu
+        val xM = panel.left + (463f / 3f) * uu
+        val xR = panel.left + (838f / 3f) * uu
+        val skew = (32f / 3f) * uu
+        val yT = panel.top + (42f / 3f) * uu
+        val yB = panel.top + (162f / 3f) * uu
+
+        val rCorner = (yB - yT) * 0.18f
+        val dxEdge = kotlin.math.hypot(skew, yB - yT)
+        val ux = if (dxEdge > 0.001f) skew / dxEdge else 0f
+        val uy = if (dxEdge > 0.001f) (yB - yT) / dxEdge else 1f
+        fun buildPara(px0: Float, px1: Float, p: Path) {
+            p.reset()
+            p.moveTo(px0 + skew + rCorner, yT)
+            p.lineTo(px1 + skew - rCorner, yT)
+            p.quadTo(px1 + skew, yT, px1 + skew - ux * rCorner, yT + uy * rCorner)
+            p.lineTo(px1 + ux * rCorner, yB - uy * rCorner)
+            p.quadTo(px1, yB, px1 - rCorner, yB)
+            p.lineTo(px0 + rCorner, yB)
+            p.quadTo(px0, yB, px0 + ux * rCorner, yB - uy * rCorner)
+            p.lineTo(px0 + skew - ux * rCorner, yT + uy * rCorner)
+            p.quadTo(px0 + skew, yT, px0 + skew + rCorner, yT)
+            p.close()
+        }
+
+        buildPara(xL, xR, headerPath)
+        c.save()
+        c.clipPath(headerPath)
+        fillPaint.shader = null
+        fillPaint.alpha = 255
+        fillPaint.color = withAlpha(0xFF281217.toInt(), alpha)
+        c.drawPath(headerPath, fillPaint)
+
+        val activeX0 = xL + (xM - xL) * headerSlide
+        val activeX1 = xM + (xR - xM) * headerSlide
+        buildPara(activeX0, activeX1, glassClip)
+        fillPaint.color = withAlpha(0xFFF6F4F5.toInt(), alpha)
+        c.drawPath(glassClip, fillPaint)
+        c.restore()
+
+        borderPaint.shader = null
+        borderPaint.color = withAlpha(0x66FFFFFF, alpha)
+        borderPaint.strokeWidth = 1.4f * uu
+        borderPaint.strokeJoin = Paint.Join.ROUND
+        c.drawPath(headerPath, borderPaint)
+        c.drawLine(xM + skew, yT, xM, yB, borderPaint)
+
+        val textSize = (yB - yT) * 0.42f
+        val textY = (yT + yB) * 0.5f
+        val dispCol = withAlpha(if (headerSlide < 0.5f) 0xFF231015.toInt() else 0xFFF2EAEB.toInt(), alpha)
+        val voidCol = withAlpha(if (headerSlide >= 0.5f) 0xFF231015.toInt() else 0xFFF2EAEB.toInt(), alpha)
+        Art.textC(c, "Display", (xL + xM + skew) * 0.5f, textY, textSize, dispCol, Fonts.semi, Paint.Align.CENTER, 0.02f)
+        Art.textC(c, "Void", (xM + xR + skew) * 0.5f, textY, textSize, voidCol, Fonts.semi, Paint.Align.CENTER, 0.02f)
+
+        // Hero Card: song-dependent static bubble gradient + transparent Bayer dither + Dither Music Player
+        heroCardRectFromPanel(panel, heroCardScratch)
+        val cardRad = heroCardScratch.height() * (112f / 1003f)
+        if (cachedCardBgShader == null ||
+            cachedCardColors[0] != curCardColors[0] ||
+            cachedCardColors[1] != curCardColors[1] ||
+            cachedCardColors[2] != curCardColors[2] ||
+            cachedCardRect != heroCardScratch
+        ) {
+            cachedCardColors[0] = curCardColors[0]
+            cachedCardColors[1] = curCardColors[1]
+            cachedCardColors[2] = curCardColors[2]
+            cachedCardRect.set(heroCardScratch)
+            cachedCardBgShader = LinearGradient(
+                heroCardScratch.left, heroCardScratch.top, heroCardScratch.right, heroCardScratch.bottom,
+                intArrayOf(curCardColors[0], curCardColors[1], curCardColors[2]),
+                floatArrayOf(0f, 0.48f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        heroClipPath.reset()
+        heroClipPath.addRoundRect(heroCardScratch, cardRad, cardRad, Path.Direction.CW)
+        c.save()
+        c.clipPath(heroClipPath)
+        fillPaint.shader = cachedCardBgShader
+        fillPaint.alpha = aInt
+        c.drawRect(heroCardScratch, fillPaint)
+        fillPaint.shader = null
+        fillPaint.alpha = 255
+        ditherHero.draw(c, heroCardScratch, cardRad, curCardColors, alpha, limitlessMixerOpen, activeLimitlessMixerApps().size)
+        c.restore()
+
+        // Upper & Lower pills
+        for (idx in 0..1) {
+            limitlessPillRect(panel, idx, scratchRect)
+            val pRad = scratchRect.height() * (72f / 284f)
+            val pct = if (idx == 0) {
+                if (limitlessDragPill == 0) limitlessDragVal else AppState.tabletBrightness
+            } else {
+                if (limitlessDragPill == 1) limitlessDragVal else getLimitlessActiveVolumePct()
+            }
+            val frac = (pct / 100f).coerceIn(0f, 1f)
+            val custom = customPillBmps[idx]
+            c.save()
+            glassClip.reset()
+            glassClip.addRoundRect(scratchRect, pRad, pRad, Path.Direction.CW)
+            c.clipPath(glassClip)
+            if (custom != null) {
+                pillSrcRect.set(0, 0, custom.width, custom.height)
+                c.drawBitmap(custom, pillSrcRect, scratchRect, lowSatPaint)
+                if (frac > 0.002f) {
+                    val splitX = scratchRect.left + scratchRect.width() * frac
+                    c.save()
+                    c.clipRect(scratchRect.left, scratchRect.top, splitX, scratchRect.bottom)
+                    c.drawBitmap(custom, pillSrcRect, scratchRect, contentPaint)
+                    c.restore()
+                }
+            } else {
+                fillPaint.shader = null
+                fillPaint.color = withAlpha(0xFF281217.toInt(), alpha)
+                c.drawRoundRect(scratchRect, pRad, pRad, fillPaint)
+                val fillW = scratchRect.width() * frac
+                if (fillW > 1f) {
+                    val fw = fillW.coerceAtLeast(pRad * 0.4f).coerceAtMost(scratchRect.width())
+                    pillTmpRect.set(scratchRect.left, scratchRect.top, scratchRect.left + fw, scratchRect.bottom)
+                    fillPaint.color = withAlpha(0xFFF6F4F5.toInt(), alpha)
+                    c.drawRoundRect(pillTmpRect, pRad, pRad, fillPaint)
+                }
+                borderPaint.shader = null
+                borderPaint.color = withAlpha(0x33FFFFFF, alpha)
+                borderPaint.strokeWidth = 1.2f * uu
+                c.drawRoundRect(scratchRect, pRad, pRad, borderPaint)
+
+                val iconR = scratchRect.height() * 0.17f
+                val icx = scratchRect.left + scratchRect.height() * 0.46f
+                val icy = scratchRect.centerY()
+                val iconDark = fillW > (icx - scratchRect.left + iconR * 0.4f)
+                val iconCol = withAlpha(if (iconDark) 0xFF231015.toInt() else 0xFFF2EAEB.toInt(), alpha)
+                borderPaint.color = iconCol
+                borderPaint.strokeWidth = (scratchRect.height() * 0.045f).coerceAtLeast(1.5f)
+                borderPaint.strokeCap = Paint.Cap.ROUND
+                fillPaint.color = iconCol
+                if (idx == 0) {
+                    c.drawCircle(icx, icy, iconR * 0.46f, fillPaint)
+                    for (k in 0 until 8) {
+                        val ang = k * (Math.PI / 4.0)
+                        val r1 = iconR * 0.72f
+                        val r2 = iconR * 1.04f
+                        c.drawLine(
+                            icx + (cos(ang) * r1).toFloat(),
+                            icy + (sin(ang) * r1).toFloat(),
+                            icx + (cos(ang) * r2).toFloat(),
+                            icy + (sin(ang) * r2).toFloat(),
+                            borderPaint
+                        )
+                    }
+                } else {
+                    val sw = iconR * 0.85f
+                    val sh = iconR * 0.75f
+                    glassClip.reset()
+                    glassClip.moveTo(icx - sw * 0.9f, icy - sh * 0.42f)
+                    glassClip.lineTo(icx - sw * 0.38f, icy - sh * 0.42f)
+                    glassClip.lineTo(icx + sw * 0.15f, icy - sh * 0.92f)
+                    glassClip.lineTo(icx + sw * 0.15f, icy + sh * 0.92f)
+                    glassClip.lineTo(icx - sw * 0.38f, icy + sh * 0.42f)
+                    glassClip.lineTo(icx - sw * 0.9f, icy + sh * 0.42f)
+                    glassClip.close()
+                    c.drawPath(glassClip, fillPaint)
+                    if (frac <= 0.01f) {
+                        c.drawLine(icx + sw * 0.35f, icy - sh * 0.42f, icx + sw * 0.95f, icy + sh * 0.42f, borderPaint)
+                        c.drawLine(icx + sw * 0.95f, icy - sh * 0.42f, icx + sw * 0.35f, icy + sh * 0.42f, borderPaint)
+                    } else {
+                        val rA = iconR * 0.58f
+                        val rB = iconR * 0.98f
+                        pillTmpRect.set(icx + sw * 0.05f - rA, icy - rA, icx + sw * 0.05f + rA, icy + rA)
+                        c.drawArc(pillTmpRect, -48f, 96f, false, borderPaint)
+                        if (frac > 0.35f) {
+                            pillTmpRect.set(icx + sw * 0.05f - rB, icy - rB, icx + sw * 0.05f + rB, icy + rB)
+                            c.drawArc(pillTmpRect, -48f, 96f, false, borderPaint)
+                        }
+                    }
+                }
+            }
+            c.restore()
+        }
+
+        // 3 bottom-right action buttons: 0=Speaker, 1=Camera, 2=Snipping
+        for (b in 0..2) {
+            limitlessActionBtnRect(panel, b, scratchRect)
+            val bRad = scratchRect.height() * (72f / 284f)
+            val active = when (b) {
+                0 -> AppState.audioToTablet
+                1 -> AppState.cameraOverride
+                else -> AppState.immersive
+            }
+            val customBtn = customPillBmps[2 + b]
+            c.save()
+            glassClip.reset()
+            glassClip.addRoundRect(scratchRect, bRad, bRad, Path.Direction.CW)
+            c.clipPath(glassClip)
+            if (customBtn != null) {
+                pillSrcRect.set(0, 0, customBtn.width, customBtn.height)
+                c.drawBitmap(customBtn, pillSrcRect, scratchRect, if (active) contentPaint else inactiveBtnPaint)
+                if (active) {
+                    borderPaint.shader = null
+                    borderPaint.color = withAlpha(0xFFFFFFFF.toInt(), alpha)
+                    borderPaint.strokeWidth = 2.6f * uu
+                    c.drawRoundRect(scratchRect, bRad, bRad, borderPaint)
+                }
+            } else {
+                fillPaint.shader = null
+                fillPaint.color = withAlpha(if (active) 0xFFF6F4F5.toInt() else 0xFF281217.toInt(), alpha)
+                c.drawRoundRect(scratchRect, bRad, bRad, fillPaint)
+                borderPaint.shader = null
+                borderPaint.color = withAlpha(if (active) 0x88FFFFFF.toInt() else 0x33FFFFFF, alpha)
+                borderPaint.strokeWidth = 1.2f * uu
+                c.drawRoundRect(scratchRect, bRad, bRad, borderPaint)
+                val iconId = when (b) {
+                    0 -> Icons.SPEAKER
+                    1 -> Icons.CAMERA
+                    else -> Icons.SHOT
+                }
+                val iconCol = withAlpha(if (active) 0xFF231015.toInt() else 0xFFF2EAEB.toInt(), alpha)
+                Icons.draw(c, iconId, scratchRect.centerX(), scratchRect.centerY(), scratchRect.height() * 0.42f, iconCol)
+            }
+            c.restore()
+        }
+
+        if (limitlessMixerH > 8f) {
+            drawLimitlessMixerSection(c, panel, uu, alpha)
+        }
+
+        val ov = customOverlayBmp
+        if (ov != null && overlayW > 0.005f && overlayH > 0.005f) {
+            val ovL = heroCardScratch.right + (overlayX * 1280f - 838f) * uu
+            val ovT = panel.top + overlayY * (1289f / 3f) * uu
+            val ovW = overlayW * 1280f * uu
+            val ovH = overlayH * (1289f / 3f) * uu
+            scratchRect.set(ovL, ovT, ovL + ovW, ovT + ovH)
+            c.drawBitmap(ov, null, scratchRect, contentPaint)
+        }
+
+        contentPaint.alpha = 255
+        lowSatPaint.alpha = 255
+        inactiveBtnPaint.alpha = 255
+    }
+
+    private fun drawLimitlessMixerSection(c: Canvas, basePanel: RectF, uu: Float, alpha: Float) {
+        val apps = activeLimitlessMixerApps()
+        val aInt = (alpha * 255f).toInt().coerceIn(0, 255)
+        if (apps.isEmpty()) {
+            lMixRowRect(basePanel, 0, uu, mixRowScratch)
+            val rRad = 20f * uu
+            fillPaint.shader = null
+            fillPaint.color = withAlpha(0xFF281217.toInt(), alpha * 0.92f)
+            c.drawRoundRect(mixRowScratch, rRad, rRad, fillPaint)
+            borderPaint.shader = null
+            borderPaint.color = withAlpha(0x30FFFFFF, alpha)
+            borderPaint.strokeWidth = 1.1f * uu
+            c.drawRoundRect(mixRowScratch, rRad, rRad, borderPaint)
+            Art.textC(
+                c, "NO ACTIVE AUDIO APPS",
+                mixRowScratch.centerX(), mixRowScratch.centerY(), 12.5f * uu,
+                withAlpha(0xB8FFFFFF.toInt(), alpha), Fonts.monoMedium, Paint.Align.CENTER, 0.10f
+            )
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        for ((idx, app) in apps.withIndex()) {
+            lMixRowRect(basePanel, idx, uu, mixRowScratch)
+            val rRad = 20f * uu
+            fillPaint.shader = null
+            fillPaint.color = withAlpha(0xFF281217.toInt(), alpha * 0.94f)
+            c.drawRoundRect(mixRowScratch, rRad, rRad, fillPaint)
+            borderPaint.shader = null
+            borderPaint.color = withAlpha(0x30FFFFFF, alpha)
+            borderPaint.strokeWidth = 1.1f * uu
+            c.drawRoundRect(mixRowScratch, rRad, rRad, borderPaint)
+
+            drawAppIcon(c, mixRowScratch.left + 32f * uu, mixRowScratch.centerY(), 34f * uu, app, uu)
+            val appName = Art.fit(app.name, 14.5f * uu, Fonts.medium, 0f, 180f * uu)
+            Art.textC(
+                c, appName,
+                mixRowScratch.left + 62f * uu, mixRowScratch.centerY(), 14.5f * uu,
+                withAlpha(0xFFF6F4F5.toInt(), alpha), Fonts.medium
+            )
+
+            val vol = when {
+                limitlessDragMixerPid == app.pid -> limitlessDragMixerVal
+                appOverridePid == app.pid && now < appOverrideUntil -> appOverrideVal
+                else -> app.vol
+            }.coerceIn(0, 100)
+
+            lMixTrackRect(mixRowScratch, uu, mixTrackScratch)
+            val trackH = 12f * uu
+            val trackTop = mixTrackScratch.centerY() - trackH * 0.5f
+            val trackRad = trackH * 0.5f
+            pillTmpRect.set(mixTrackScratch.left, trackTop, mixTrackScratch.right, trackTop + trackH)
+            fillPaint.shader = null
+            fillPaint.color = withAlpha(0x520D0609, alpha)
+            c.drawRoundRect(pillTmpRect, trackRad, trackRad, fillPaint)
+
+            val frac = vol / 100f
+            val fillW = (pillTmpRect.width() * frac).coerceAtLeast(if (frac > 0.01f) trackH else 0f)
+            if (fillW > 0.5f) {
+                pillTmpRect.right = pillTmpRect.left + fillW.coerceAtMost(mixTrackScratch.width())
+                fillPaint.color = withAlpha(if (app.muted) 0x72F6F4F5 else 0xFFF6F4F5.toInt(), alpha)
+                c.drawRoundRect(pillTmpRect, trackRad, trackRad, fillPaint)
+            }
+
+            Art.textC(
+                c, "$vol%",
+                mixRowScratch.right - 72f * uu, mixRowScratch.centerY(), 13.5f * uu,
+                withAlpha(if (app.muted) 0x72FFFFFF else 0xCCF6F4F5.toInt(), alpha),
+                Fonts.monoMedium, Paint.Align.RIGHT, 0.02f
+            )
+
+            lMixMuteRect(mixRowScratch, uu, mixMuteScratch)
+            val mCx = mixMuteScratch.centerX()
+            val mCy = mixMuteScratch.centerY()
+            val mRad = mixMuteScratch.width() * 0.5f
+            fillPaint.shader = null
+            fillPaint.color = withAlpha(if (app.muted) 0xFFF6F4F5.toInt() else 0x33FFFFFF, alpha)
+            c.drawCircle(mCx, mCy, mRad, fillPaint)
+            borderPaint.shader = null
+            borderPaint.color = withAlpha(if (app.muted) 0x99FFFFFF.toInt() else 0x3DFFFFFF, alpha)
+            borderPaint.strokeWidth = 1.1f * uu
+            c.drawCircle(mCx, mCy, mRad, borderPaint)
+            Icons.draw(
+                c, if (app.muted) Icons.MUTE else Icons.VOLUME,
+                mCx, mCy, 18f * uu,
+                withAlpha(if (app.muted) 0xFF231015.toInt() else 0xFFF2EAEB.toInt(), alpha),
+                1.8f * uu
+            )
+        }
+        fillPaint.alpha = aInt
     }
 
     /** Draw the cached panel content during open/close/mixer transitions without slicing text. */
@@ -1132,7 +2404,7 @@ class IslandView(context: Context) : View(context) {
         }
         val alpha = smoothstep(0.18f, 0.78f, p)
         if (alpha <= 0.005f) return
-        val logicalH = (BASE_H + if (mixer > 0.5f) MIXER_H else 0f) * uu
+        val logicalH = (activeBaseH() + if (!limitlessStyle && mixer > 0.5f) MIXER_H else 0f) * uu
         val s = min(cur.width() / sw, cur.height() / logicalH).coerceIn(0f, 1f)
         if (s <= 0.01f) return
         val dw = sw * s
@@ -1145,14 +2417,16 @@ class IslandView(context: Context) : View(context) {
         // rounded clipPath during morph so 120 Hz transitions avoid stencil/mask GPU cost.
         c.drawBitmap(bmp, null, dstRect, contentPaint)
         // Keep live status riding along with the scaled/faded content during open/close.
-        val contentLeft = (width.toFloat() - PANEL_W * uu) / 2f
-        val contentTop = TOP * uu
-        c.save()
-        c.translate(left, top)
-        c.scale(s, s)
-        c.translate(-contentLeft, -contentTop)
-        drawHeaderStatus(c, g, uu, alpha)
-        c.restore()
+        if (!limitlessStyle) {
+            val contentLeft = (width.toFloat() - activePanelW() * uu) / 2f
+            val contentTop = TOP * uu
+            c.save()
+            c.translate(left, top)
+            c.scale(s, s)
+            c.translate(-contentLeft, -contentTop)
+            drawHeaderStatus(c, g, uu, alpha)
+            c.restore()
+        }
         contentPaint.alpha = 255
     }
 
@@ -1279,8 +2553,7 @@ class IslandView(context: Context) : View(context) {
                 val areaTop = g.gridTop
                 val areaBottom = p.top + (BASE_H + MIXER_H - 16f) * uu
                 glassFill(c, RectF(g.innerL, areaTop, g.innerR, areaBottom), 20f * uu, uu, 1f, false, false)
-                Art.textC(c, "NO ACTIVE AUDIO APPS", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f - 8f * uu, 12.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.CENTER, 0.12f)
-                Art.textC(c, "PLAY AUDIO ON THE PC", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f + 12f * uu, 9.2f * uu, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.CENTER, 0.1f)
+                Art.textC(c, "NO ACTIVE AUDIO APPS", g.innerL + g.innerW / 2f, (areaTop + areaBottom) / 2f, 12.5f * uu, Palette.TEXT_DIM, Fonts.monoMedium, Paint.Align.CENTER, 0.12f)
             } else {
                 val now = SystemClock.uptimeMillis()
                 for ((idx, app) in apps.take(4).withIndex()) {
@@ -1295,7 +2568,7 @@ class IslandView(context: Context) : View(context) {
         if (alpha <= 0.01f) return
         val hy = g.headerCy
         val nowMs = SystemClock.uptimeMillis()
-        val resultFresh = nowMs < resultUntil && resultText.isNotEmpty()
+        val resultFresh = !resultOk && nowMs < resultUntil && resultText.isNotEmpty()
         if (resultFresh) {
             statusCacheText = resultText.uppercase(Locale.US)
             statusCacheAt = 0L
@@ -1304,7 +2577,7 @@ class IslandView(context: Context) : View(context) {
             statusCacheAt = nowMs
         }
         val status = statusCacheText
-        val statusCol = if (resultFresh) (if (resultOk) Palette.PINK else Palette.ERROR) else Palette.TEXT_DIM
+        val statusCol = if (resultFresh) Palette.ERROR else Palette.TEXT_DIM
         val maxStatusW = g.innerW - 190f * uu
         val shown = Art.fit(status, 9.8f * uu, Fonts.mono, 0.08f, maxStatusW)
         val sw = Art.measure(shown, 9.8f * uu, Fonts.mono, 0.08f)
@@ -1467,6 +2740,8 @@ class IslandView(context: Context) : View(context) {
             c.clipPath(glassClip)
             c.drawBitmap(bmp, null, dst, iconPaint)
             c.restore()
+        } else if (app.pid == 0 || app.app == "system_sounds") {
+            Icons.draw(c, Icons.SPEAKER, cx, cy, size * 0.56f, Palette.TEXT, 1.8f * uu)
         } else {
             val ch = (app.name.firstOrNull() ?: '?').uppercaseChar().toString()
             Art.textC(c, ch, cx, cy, 11f * uu, Palette.TEXT, Fonts.semi, Paint.Align.CENTER)

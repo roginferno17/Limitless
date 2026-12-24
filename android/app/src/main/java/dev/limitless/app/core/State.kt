@@ -31,6 +31,11 @@ object AppState {
     val stats = StreamStats()
 
     @Volatile var surface: Surface? = null
+    @Volatile var hdrSurface: Surface? = null
+    @Volatile var hdrModeActive: Boolean = false
+    @Volatile var testDirectSdr: Boolean = false
+    val useNativeVideoSurface: Boolean get() = hdrModeActive || testDirectSdr
+    @Volatile var onHdrModeChange: ((Boolean) -> Unit)? = null
     /** Lockstep presentation hook: the video renderer calls this once per display vsync to release
      *  the next decoded frame into the SurfaceTexture (ordered, one frame per vsync, no drops). */
     @Volatile var releaseNextDecoded: (() -> Boolean)? = null
@@ -73,6 +78,10 @@ object AppState {
     @Volatile var audioFxKnown: Boolean = false
     /** Tablet panel brightness override (percent 1..100), applied to this fullscreen window. */
     @Volatile var tabletBrightness: Int = 50
+    /** True while tablet screen is blacked out via Limitless Idle Moon button. */
+    @Volatile var screenOff: Boolean = false
+    /** True while physical finger touch on Limitless Android app is disabled (re-enabled via PC mouse click or disconnect). */
+    @Volatile var touchLock: Boolean = false
     @Volatile var controlConnected: Boolean = false
     @Volatile var tabletBatteryPct: Int = -1
     @Volatile var tabletCharging: Boolean = false
@@ -111,5 +120,7 @@ object AppState {
         displayLockTarget = ""
         audioFxKnown = false
         masterKnown = false
+        screenOff = false
+        touchLock = false
     }
 }

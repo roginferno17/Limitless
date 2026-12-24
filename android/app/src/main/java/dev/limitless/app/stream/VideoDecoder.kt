@@ -21,7 +21,6 @@ import java.util.ArrayDeque
  * MediaCodec input buffer (only captureUs is kept per seq), avoiding per-frame allocations/GC.
  */
 class VideoDecoder(
-    private val surface: Surface,
     private val stats: StreamStats,
     private val onNeedIdr: (Int) -> Unit
 ) {
@@ -42,6 +41,7 @@ class VideoDecoder(
     private val thread = HandlerThread("LimitlessDecoder", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
     private var codec: MediaCodec? = null
+    private var codecHdr10: Boolean = false
     private var inputIdx: Int = -1
     private var configData: ByteArray? = null
     private var configDirty: Boolean = false
@@ -140,8 +140,16 @@ class VideoDecoder(
                 stats.awaitKey = true
             }
             stats.lastSeq = frame.seq
+            val isHdr = (frame.flags and Proto.FLAG_HDR10) != 0 && frame.codec != 2
+            if (codec != null && isHdr != codecHdr10) {
+                Log.i(TAG, "HDR mode changed $codecHdr10 -> $isHdr; resetting decoder")
+                releaseCodecLocked()
+                recyclePendingLocked()
+                configDirty = configData != null
+                stats.awaitKey = true
+            }
             if (codec == null) {
-                if (!initCodecLocked(frame)) {
+                if (!initCodecLocked(frame, isHdr)) {
                     releaseFrame(frame)
                     return
                 }
@@ -182,7 +190,23 @@ class VideoDecoder(
         }
     }
 
-    private fun initCodecLocked(frame: Frame): Boolean {
+    private fun initCodecLocked(frame: Frame, isHdr: Boolean): Boolean {
+        if (isHdr != AppState.hdrModeActive) {
+            AppState.onHdrModeChange?.invoke(isHdr)
+        }
+        val nativeSurface = isHdr || AppState.testDirectSdr
+        val deadline = AppState.nowUs() + 250_000L
+        var targetSurface: Surface?
+        do {
+            targetSurface = if (nativeSurface) AppState.hdrSurface else AppState.surface
+            if (targetSurface?.isValid == true) break
+            if (stopped || AppState.nowUs() >= deadline) {
+                Log.w(TAG, "Video surface not ready; awaiting IDR")
+                onNeedIdr(1)
+                return false
+            }
+            try { lock.wait(8) } catch (_: InterruptedException) { return false }
+        } while (true)
         val mime = if (frame.codec == 2) "video/avc" else "video/hevc"
         // Hardware decoder entry points exposed by this HyperOS build (c2.qti.* names fail to initialize here).
         val preferred = if (frame.codec == 2) "OMX.qcom.video.decoder.avc" else "OMX.qcom.video.decoder.hevc"
@@ -204,12 +228,17 @@ class VideoDecoder(
             ll = true
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
             fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Int.MAX_VALUE)
+            if (isHdr) {
+                fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "format keys: $t")
         }
         try {
             c.setCallback(callback, handler)
-            c.configure(fmt, surface, null, 0)
+            c.configure(fmt, targetSurface, null, 0)
             c.start()
         } catch (t: Throwable) {
             Log.e(TAG, "configure/start failed: $t")
@@ -221,6 +250,7 @@ class VideoDecoder(
             return false
         }
         codec = c
+        codecHdr10 = isHdr
         inputIdx = -1
         configDirty = configData != null
         stats.codecName = c.name
@@ -228,7 +258,7 @@ class VideoDecoder(
         stats.height = frame.height
         stats.awaitKey = true
         stats.lastError = null
-        Log.i(TAG, "decoder started ${c.name} ${frame.width}x${frame.height} mime=$mime lowLatency=$ll")
+        Log.i(TAG, "decoder started ${c.name} ${frame.width}x${frame.height} mime=$mime hdr10=$isHdr nativeSurface=$nativeSurface lowLatency=$ll")
         return true
     }
 
@@ -348,7 +378,7 @@ class VideoDecoder(
         }
     }
 
-    /** Release the next decoded frame (FIFO) to the SurfaceTexture. Called once per display vsync. */
+    /** Release the latest decoded frame to the SurfaceTexture, draining any stale queued frames. Called once per display vsync. */
     fun releaseNextFrame(): Boolean {
         val mc: MediaCodec
         val obIndex: Int

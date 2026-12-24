@@ -7,6 +7,58 @@ band + per-frame noise patch) streamed over the Limitless v1 protocol via `adb f
 device clock + PING/PONG offset − host `captureUs` (EMA), measured at decode-complete. External glass-to-glass
 (240 fps camera) not yet measured. No fabricated numbers.
 
+## 2026-12-20 — PC mouse profile switching
+
+With Fluidity active, a PC mouse click at the visible Quality control failed on the previous build. The Deck treated VDD pixel coordinates as 1600×1000 stream coordinates. After the input fix, PC mouse clicks at the same tablet control positions selected Quality Preferred and Fluidity Preferred. The tablet acknowledged 1920×1200 at 60 fps / 40 Mbps and 1600×1000 at 120 fps / 25 Mbps respectively. The Fluidity test reopened the Island before clicking the Deck control. Fluidity was left active. This was an input and profile verification, with no new performance benchmark.
+
+## 2026-12-20 — Native tablet drag and one-tap profile verification
+
+The reported session ended in Quality Preferred. The host and Qualcomm hardware decoder agreed on 1920×1200 at 60 fps. On the updated build, tapping Quality and Fluidity on the tablet entered Display automatically. The tablet acknowledged 1920×1200 at 60 fps and 40 Mbps for Quality and 1600×1000 at 120 fps and 25 Mbps for Fluidity. The Windows virtual display stayed 1920×1200.
+
+| Fluidity test at 1600×1000 | Median sent fps | Median p95 send gap | Median internal frame age |
+|---|---:|---:|---:|
+| Previous build, native title-bar drag on the tablet | 104.9 | 17.0 ms | 49.6 ms |
+| Deployed build, same test | 118.9 | 9.7 ms | 31.9 ms |
+
+The motion fixture used a native Windows title-bar drag confined to the signed VDD on the tablet, with about 1,900 mouse positions over 11 seconds per run. Medians use the active one-second windows. The deployed comparison added zero reported decoder drops and typically deferred or skipped no capture slots because of decoder credits. The final Android GL latch samples during the drag were about 115–120 new textures/s. Internal frame age is the host capture-to-decoder-release estimate, so it excludes panel scanout. Cross-monitor drags and game frame-time impact remain unmeasured. The [DXGI Desktop Duplication documentation](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) describes how cursor-only reports differ from desktop image updates.
+
+Raw traces and the prior package are in `%TEMP%\limitless-live-followup-20261220-204238`. After deployment, the tablet acknowledged Fluidity again with diagnostics disabled and the user's saved Normal bitrate intact.
+
+## 2026-12-20 — Intel stream recovery and Deck profile verification
+
+Measured on the Xiaomi Pad 5 over the existing wired ADB tunnel. A borderless D3D11 motion pattern rendered on the VDD for fourteen seconds per run. The host logs DXGI captures, sent frames, encoded video link bytes, and send intervals. Android reports MediaCodec handoffs and, in SDR GL mode, separately counts new SurfaceTexture images. These are internal measurements. Physical panel presentation and glass-to-glass latency were outside the capture.
+
+| Case | Median sent fps | Median decoder handoff fps | Decoder drops added |
+|---|---:|---:|---:|
+| Original package, animated wallpaper running, 1920×1200 and 40 Mbps target | 60.7 | 58.1 | 20 |
+| Recovered pipeline, animated wallpaper running, 1920×1200 and 40 Mbps target, five-credit trial | 75.0 | 74.4 | 0 |
+| Recovered pipeline, wallpaper temporarily paused, 1920×1200 and 40 Mbps, six credits | 119.9 | 120.0 | 0 |
+| Forced USB2 Lite, wallpaper temporarily paused, 1920×1200 and 10 Mbps | 59.8 | 59.4 | 0 |
+
+- The six-credit run sent 118.0–120.9 fps in steady one-second samples, with a median of 119.9 fresh DXGI captures/s and a median host p95 send gap of 10.51 ms. SDR GL latched 118.85–120.20 images/s during the corresponding steady motion. The strict 10 ms send-gap gate remains open. The original and recovered loaded runs used the same pattern and target, but source presentations varied with GPU contention. Wallpaper Engine reached approximately 85% of the Intel 3D engine in one separate sample. The [Wallpaper Engine command line](https://help.wallpaperengine.io/functionality/cli.html) paused it only for the isolated tests. Playback was restored afterward.
+- In the intermediate SDR GL build, about 116 frames/s reached the decoder handoff but roughly 94–103 new textures/s latched during steady motion. With the same host format and diagnostic native SDR SurfaceView, the median decoder handoff was 118 fps. HDR10 Main10 reached a median 120 handoffs/s. HDR also used a distinct P010 host path, so these comparisons do not attribute the entire difference to Android composition. The final GL implementation latches the previous buffer before releasing the next and retains SDR GL as the default. The native runs report decoder handoffs. Native panel-present timing remains unverified. [Android HDR playback guidance](https://developer.android.com/media/grow/hdr-playback)
+- Tablet touch selected each Deck profile and returned to Display. The host emitted 1600×1000 at 120 fps and 25 Mbps CBR for Fluidity, 1920×1200 at 60 fps and 40 Mbps CBR for Quality, and 1920×1200 at 120 fps with the saved bitrate for Normal. The VDD stayed 1920×1200 on the Intel adapter across those AC profile changes. A motion sample measured 12.1 Mbps median with Fluidity and 36.0 Mbps with Quality under the wallpaper load. The reduced-resolution encode and lower cap affected the actual wire traffic. Those runs intentionally changed both resolution and target FPS.
+- Forced Lite used Intel Quick Sync H.264 with D3D11 input and the Qualcomm hardware AVC decoder. Median video link throughput was 10.0 Mbps and the tablet reported a 120 Hz panel while receiving about 60 fps. Removing the forced policy brought back the AC HEVC stream. Physical charger removal and reconnect, a native cross-monitor drag trace, the rotation matrix, and the required three-run PresentMon gaming comparison are pending.
+- Raw logs, control code for the motion window and HDR toggle, and the pre-change Windows and APK builds are in `%TEMP%\limitless-before-recovery-20261220-195635`.
+
+## Intel Iris Xe route (2026-12-18)
+
+- **Headless hardware check:** the Intel Media Foundation HEVC encoder produced 120 D3D11-input frames at 1920×1200 in 0.998 s. Intel H.264 produced 60 D3D11-input frames at 1920×1080 in 0.991 s. These are synthetic encoder checks.
+- **Live AC sample:** confirmed the signed VDD output, D3D11 conversion and Quick Sync HEVC on Iris Xe at 1920×1200 with a 120 fps target. A short steady sample reported roughly 116–120 fps sent, 117–119 fps at the tablet decoder handoff, 0 decoder drops and roughly 22–33 ms internal latency. The sampled Limitless process GPU engines showed activity on the Intel adapter LUID only. Game frame-time impact is unmeasured.
+- **Simulated battery:** the VDD changed to 1920×1080 at 60 Hz and Quick Sync H.264 delivered about 59–60 fps at a 10 Mbps target with 0 reported decoder drops in the observed samples. Android requested its 60 Hz mode, while the physical panel still reported 120 Hz in the sampled state. The stream and virtual display used the 60 fps profile. Physical AC disconnect/reconnect is unmeasured.
+
+- **Battery 1920×1200@60 USB2 Lite check (2026-12-18, `LIMITLESS_FORCE_LITE=1`):** VDD switched `2560x1600@120Hz -> 1920x1200@60Hz rc=0`; host streamed `INTEL QSV H264 1920x1200 @ 60 FPS, 10 Mbps CBR, CPU NV12 staging` with `conv=0.70–0.85 ms`, `enc=4.03–4.49 ms`, `mbps=7.6–8.8`, `devFps=46.5–50.7`, `e2e=39.8–43.1 ms`, `drops=0`, `skip=0` in steady state and no worker exit.
+
+## Island invocation check (2026-12-18)
+
+- The packaged Windows host installed Android 0.4.12 and resumed streaming at the existing resolution and refresh target. The Settings picker applied Keybind, and tablet screenshots confirmed that Ctrl+Alt+I opened and closed the Island. No performance benchmark was run.
+
+## Gaming workload investigation (2026-12-18)
+
+- **Observed:** the installed VDD configuration advertises 1600×1000 at 60 and 120 Hz. The running host log identifies the 1920×1200 VDD capture adapter as the RTX 4060 Laptop GPU.
+- **Measured on the existing host build:** four one-second Windows GPU Engine samples for Limitless showed averages of 67.51% on its busier 3D engine and 28.46% on a Video Encode engine on the same adapter LUID. These values are per engine and are not additive. No game frame-time trace was taken.
+- **Calculated:** 1600×1000 processes 30.6% fewer pixels per frame than 1920×1200 and 60.9% fewer than 2560×1600. GPU utilization, tablet cadence, Quick Sync Lite savings and game frame-time changes for the new build remain unmeasured.
+
 ## Environment
 | Field | Value |
 |---|---|

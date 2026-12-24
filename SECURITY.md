@@ -145,9 +145,9 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
 18. **USB2 Auto Lite mode**: host DXGI adapter/output enumeration is read-only and used only to decide whether the
     capture/VDD output is on a discrete GPU; the setting is a single per-user DWORD
     `HKCU\Software\Limitless\autoLiteMode` (default ON). Switching modes uses the same documented
-    `ChangeDisplaySettingsEx` VDD control as Power Sync/Resolution (1920x1080@60 simple mode only); the VDD settings
-    config (`driver/limitless_vdd_settings.xml`, installed to `C:\VirtualDisplayDriver\vdd_settings.xml`) adds the
-    1920x1080@60 mode under the existing signed-driver approval (no driver binary/signature, Secure Boot, HVCI or
+    `ChangeDisplaySettingsEx` VDD control as Power Sync/Resolution (1920x1200@60 simple mode only); the VDD settings
+    config (`driver/limitless_vdd_settings.xml`, installed to `C:\VirtualDisplayDriver\vdd_settings.xml`) keeps the
+    1920x1200@60 mode under the existing signed-driver approval (no driver binary/signature, Secure Boot, HVCI or
     Defender changes). Encoding uses the installed Intel Quick Sync Video H.264 Encoder MFT (hardware iGPU) via Media
     Foundation; if it is unavailable, the Microsoft H.264 Encoder MFT software fallback is explicitly surfaced in
     logs, host status/UI and telemetry (`SOFTWARE H264 FALLBACK`) - never silent. Streaming stays on the same

@@ -323,6 +323,13 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             return p
         }
 
+        private var lastLatchedTimestamp = Long.MIN_VALUE
+        private var pendingLatchNs = 0L
+        private var latchWindowNs = 0L
+        private var latchCount = 0
+        private var missedLatchCount = 0
+        private val reportLatch = Log.isLoggable("LimitlessCadence", Log.DEBUG)
+
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
@@ -334,6 +341,12 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
             val st = SurfaceTexture(textureId)
             st.setDefaultBufferSize(bufferWidth, bufferHeight)
             surfaceTexture = st
+            pendingLatchNs = 0L
+            lastLatchedTimestamp = Long.MIN_VALUE
+            firstReleasedNs = 0L
+            latchCount = 0
+            missedLatchCount = 0
+            latchWindowNs = 0L
             outputSurface = Surface(st)
             program = buildProgram()
             aPosition = GLES20.glGetAttribLocation(program, "aPosition")
@@ -372,46 +385,53 @@ class VideoGlView(context: Context) : GLSurfaceView(context) {
                 }
                 updateViewport()
             }
-            // Release one decoded buffer and latch it in the same vsync when available: saves a
-            // full display frame of latency vs releasing one vsync ahead. If the decoder queue is
-            // momentarily empty, redraw the existing texture (never swap an unrendered buffer).
-            val released = AppState.releaseNextDecoded?.invoke() ?: false
-            if (released) {
+            // Latch the previously released buffer before releasing its successor. A
+            // same-tick release can be too late for updateTexImage, and releasing again
+            // before latching allows SurfaceTexture to skip the earlier image.
+            val drawNs = System.nanoTime()
+            if (pendingLatchNs != 0L) {
                 try {
                     st.updateTexImage()
-                    // Always refresh the transform with the latched buffer: the first decoded
-                    // buffer after startup/reconnect can publish identity before the real Y-flip/
-                    // crop matrix arrives. Never commit that identity matrix (it flips the desktop);
-                    // keep the last good matrix, or wait for the first usable transform.
-                    st.getTransformMatrix(fetchedMatrix)
-                    var usable = isUsableTransform(fetchedMatrix)
-                    if (!usable) {
-                        if (!hasFrame) {
-                            val now = System.nanoTime()
-                            if (firstReleasedNs == 0L) firstReleasedNs = now
-                            // Safety valve for a hypothetical decoder that never sets a transform.
-                            if (now - firstReleasedNs > 750_000_000L) usable = true
-                        }
-                        if (!rejectedTransformLogged) {
+                    val timestamp = st.timestamp
+                    if (timestamp != 0L && timestamp != lastLatchedTimestamp) {
+                        pendingLatchNs = 0L
+                        lastLatchedTimestamp = timestamp
+                        if (reportLatch) latchCount++
+                        st.getTransformMatrix(fetchedMatrix)
+                        val usable = isUsableTransform(fetchedMatrix)
+                        if (!usable && !rejectedTransformLogged) {
                             rejectedTransformLogged = true
                             Log.i("LimitlessGl", "deferred unready transform: " + fetchedMatrix.joinToString(","))
                         }
-                    }
-                    if (usable) {
-                        var changed = false
-                        for (i in 0 until 16) {
-                            if (fetchedMatrix[i] != loggedTransform[i]) { changed = true; break }
-                        }
-                        if (changed) {
-                            for (i in 0 until 16) {
-                                stMatrix[i] = fetchedMatrix[i]
-                                loggedTransform[i] = fetchedMatrix[i]
+                        if (usable || (!hasFrame && drawNs - firstReleasedNs > 750_000_000L)) {
+                            if (!fetchedMatrix.contentEquals(loggedTransform)) {
+                                fetchedMatrix.copyInto(stMatrix)
+                                fetchedMatrix.copyInto(loggedTransform)
+                                Log.i("LimitlessGl", "video transform: " + stMatrix.joinToString(","))
                             }
-                            Log.i("LimitlessGl", "video transform: " + stMatrix.joinToString(","))
+                            hasFrame = true
                         }
-                        hasFrame = true
+                    } else if (reportLatch) {
+                        missedLatchCount++
                     }
-                } catch (_: Throwable) {
+                } catch (_: IllegalStateException) {
+                    pendingLatchNs = 0L
+                }
+                // A codec reset or a destroyed producer can discard a queued buffer.
+                if (pendingLatchNs != 0L && drawNs - pendingLatchNs >= 50_000_000L) pendingLatchNs = 0L
+            }
+            if (pendingLatchNs == 0L && AppState.releaseNextDecoded?.invoke() == true) {
+                pendingLatchNs = drawNs
+                if (firstReleasedNs == 0L) firstReleasedNs = drawNs
+            }
+            if (reportLatch) {
+                if (latchWindowNs == 0L) latchWindowNs = drawNs
+                if (drawNs - latchWindowNs >= 1_000_000_000L) {
+                    val fps = latchCount * 1_000_000_000.0 / (drawNs - latchWindowNs)
+                    Log.d("LimitlessCadence", "textureLatchFps=$fps missedLatchTicks=$missedLatchCount")
+                    latchWindowNs = drawNs
+                    latchCount = 0
+                    missedLatchCount = 0
                 }
             }
             if (hasFrame) {

@@ -6,7 +6,7 @@
     </monitors>
 
     <gpu>
-        <friendlyname>default</friendlyname>
+        <friendlyname>Intel(R) Iris(R) Xe Graphics</friendlyname>
     </gpu>
 
     <global>

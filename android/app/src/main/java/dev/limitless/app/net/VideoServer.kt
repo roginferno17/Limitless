@@ -79,12 +79,11 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
 
     private fun handleConn(sock: Socket) {
         var waited = 0
-        while (AppState.surface == null && waited < 10000) {
+        while (AppState.surface == null && AppState.hdrSurface == null && waited < 10000) {
             Thread.sleep(20)
             waited += 20
         }
-        val surface = AppState.surface
-        if (surface == null) {
+        if (AppState.surface == null && AppState.hdrSurface == null) {
             Log.e(TAG, "no surface available; closing video connection")
             try {
                 sock.close()
@@ -93,7 +92,7 @@ class VideoServer(private val port: Int, @Volatile var token: Int, private val o
             return
         }
         AppState.resetStats()
-        val dec = VideoDecoder(surface, AppState.stats, onNeedIdr)
+        val dec = VideoDecoder(AppState.stats, onNeedIdr)
         val prev = decoder
         decoder = dec
         AppState.releaseNextDecoded = { dec.releaseNextFrame() }

@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
@@ -41,9 +42,22 @@ import kotlin.math.roundToInt
 class MainActivity : Activity(), ControlListener, IslandView.Listener, DashboardView.Listener {
     private lateinit var root: FrameLayout
     private lateinit var surfaceView: VideoGlView
+    private lateinit var hdrSurfaceView: android.view.SurfaceView
+    private var hdrVsyncRunning = false
+    private val hdrVsyncCb = object : android.view.Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!hdrVsyncRunning) return
+            AppState.releaseNextDecoded?.invoke()
+            android.view.Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
     private lateinit var dashboard: DashboardView
     private lateinit var cursorView: CursorView
     private lateinit var island: IslandView
+    private lateinit var blackoutView: View
+    private var blackoutDownX = 0f
+    private var blackoutDownY = 0f
+    private var blackoutDownMs = 0L
     private var control: ControlChannel? = null
     private var telemetry: TelemetryChannel? = null
     private var video: VideoServer? = null
@@ -78,6 +92,24 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     private class VpTransform(val x: Float, val y: Float, val sx: Float, val sy: Float, val topLimit: Float)
     @Volatile private var vpTransform: VpTransform? = null
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val artExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "LimitlessArt").apply { isDaemon = true }
+    }
+    private val spotifyArtGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val spectrumLock = Any()
+    private var pendBass = 0f
+    private val pendBands = FloatArray(24)
+    private val uiBands = FloatArray(24)
+    private val spectrumPosted = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val applySpectrumRunnable = Runnable {
+        spectrumPosted.set(false)
+        val b: Float
+        synchronized(spectrumLock) {
+            b = pendBass
+            System.arraycopy(pendBands, 0, uiBands, 0, 24)
+        }
+        if (::island.isInitialized) island.setSpotifySpectrum(b, uiBands)
+    }
     private val islandHideRunnable = Runnable {
         if (!island.isOpen()) {
             islandShowing = false
@@ -121,6 +153,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         Fonts.init(this)
         val token = intent?.getIntExtra("token", 0) ?: 0
         AppState.token = token
+        AppState.testDirectSdr = intent?.getBooleanExtra("testDirectSdr", false) ?: false
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyDisplayMode()
         initTabletBrightness()
@@ -131,6 +164,23 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         // GPU RGB path: MediaCodec -> SurfaceTexture -> GLSurfaceView textured quad.
         // This avoids the NV12 HWC video overlay path which latched at only 60-90 fps on this panel.
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
+        hdrSurfaceView = android.view.SurfaceView(this).apply {
+            setZOrderMediaOverlay(true)
+            visibility = if (AppState.testDirectSdr) View.VISIBLE else View.GONE
+            holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+                    AppState.hdrSurface = holder.surface
+                }
+                override fun surfaceChanged(holder: android.view.SurfaceHolder, format: Int, width: Int, height: Int) {
+                    AppState.hdrSurface = holder.surface
+                }
+                override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                    AppState.hdrSurface = null
+                }
+            })
+        }
+        root.addView(hdrSurfaceView, FrameLayout.LayoutParams(-1, -1))
+        AppState.onHdrModeChange = { hdr -> runOnUiThread { applyHdrMode(hdr) } }
         dashboard = DashboardView(this)
         dashboard.listener = this
         dashboard.visibility = View.GONE
@@ -140,9 +190,51 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         island = IslandView(this)
         island.listener = this
         island.modeProvider = { AppState.mode }
+        for (i in 0..4) {
+            try {
+                val f = java.io.File(filesDir, "pill_$i.png")
+                if (f.exists() && f.length() > 0) {
+                    val opts = android.graphics.BitmapFactory.Options().apply {
+                        inScaled = false
+                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                    }
+                    android.graphics.BitmapFactory.decodeFile(f.absolutePath, opts)?.let {
+                        island.setCustomPillBitmap(i, it)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            val ovf = java.io.File(filesDir, "overlay.png")
+            if (ovf.exists() && ovf.length() > 0) {
+                val sp = getSharedPreferences("limitless", MODE_PRIVATE)
+                val ox = sp.getFloat("overlayX", 0f)
+                val oy = sp.getFloat("overlayY", 0f)
+                val ow = sp.getFloat("overlayW", 0f)
+                val oh = sp.getFloat("overlayH", 0f)
+                if (ow > 0.005f && oh > 0.005f) {
+                    val opts = android.graphics.BitmapFactory.Options().apply {
+                        inScaled = false
+                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                    }
+                    android.graphics.BitmapFactory.decodeFile(ovf.absolutePath, opts)?.let {
+                        island.setCustomOverlay(it, ox, oy, ow, oh)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
         root.addView(island, FrameLayout.LayoutParams(-1, -1))
         // Keep the pointer above the Island panel so the user can see/aim at Island controls.
         cursorView.bringToFront()
+        blackoutView = View(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+        }
+        root.addView(blackoutView, FrameLayout.LayoutParams(-1, -1))
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             ensureViewport()
         }
@@ -191,17 +283,16 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     private fun applyTabletBrightness(pct: Int) {
-        val v = pct.coerceIn(5, 100)
+        val v = pct.coerceIn(0, 100)
+        val screenVal = 0.02f + 0.98f * (v / 100f)
         try {
-            if (window.attributes.screenBrightness == v / 100f) {
-                AppState.tabletBrightness = v
-                return
-            }
             AppState.tabletBrightness = v
-            val lp = window.attributes
-            lp.screenBrightness = v / 100f
-            window.attributes = lp
-            Log.i(TAG, "tablet brightness -> $v%")
+            if (!AppState.screenOff && window.attributes.screenBrightness != screenVal) {
+                val lp = window.attributes
+                lp.screenBrightness = screenVal
+                window.attributes = lp
+                Log.i(TAG, "tablet brightness -> $v%")
+            }
             if (lastSavedBrightness < 0 || kotlin.math.abs(v - lastSavedBrightness) >= 2) {
                 lastSavedBrightness = v
                 getSharedPreferences("limitless", MODE_PRIVATE).edit().putInt("tabletBrightness", v).apply()
@@ -211,21 +302,106 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         }
     }
 
+    private fun setTabletScreenOff(off: Boolean) {
+        if (AppState.screenOff == off) return
+        AppState.screenOff = off
+        if (off) {
+            cancelForwardedPointers()
+            if (island.isOpen()) island.collapseNow()
+            try {
+                val lp = window.attributes
+                lp.screenBrightness = 0.0f
+                window.attributes = lp
+            } catch (_: Throwable) {
+            }
+            blackoutView.animate().cancel()
+            blackoutView.alpha = 0f
+            blackoutView.visibility = View.VISIBLE
+            blackoutView.animate().alpha(1f).setDuration(140L).start()
+        } else {
+            blackoutView.animate().cancel()
+            blackoutView.visibility = View.GONE
+            blackoutView.alpha = 1f
+            try {
+                val lp = window.attributes
+                lp.screenBrightness = 0.02f + 0.98f * (AppState.tabletBrightness.coerceIn(0, 100) / 100f)
+                window.attributes = lp
+            } catch (_: Throwable) {
+            }
+        }
+        updateGlRunning()
+        control?.sendScreenOffState(off)
+        island.invalidate()
+        dashboard.invalidate()
+    }
+
+    private val swipeInterpolator = android.view.animation.PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
+    private var modeSwiping = false
+
     private fun applyMode(mode: Int) {
         val safeMode = if (mode == Proto.MODE_DECK) Proto.MODE_DECK else Proto.MODE_SECONDARY
+        val prevMode = AppState.mode
+        if (prevMode != safeMode) {
+            if (prevMode == Proto.MODE_DECK) dashboard.remoteTouch(3, 0f, 0f)
+            if (island.isOpen()) island.collapseNow()
+        }
         if (safeMode != Proto.MODE_SECONDARY) cancelForwardedPointers()
         AppState.mode = safeMode
         ensureViewport()
         val secondary = safeMode == Proto.MODE_SECONDARY
-        surfaceView.visibility = if (secondary) View.VISIBLE else View.INVISIBLE
-        dashboard.visibility = if (secondary) View.GONE else View.VISIBLE
-        dashboard.invalidate()
+        surfaceView.animate().cancel()
+        dashboard.animate().cancel()
+        val direct = AppState.useNativeVideoSurface
+        hdrSurfaceView.visibility = if (secondary && direct) View.VISIBLE else View.GONE
+        if (secondary && direct) updateHdrViewport()
+        val w = root.width.toFloat()
+        if (!direct && w > 10f && prevMode != safeMode && ::surfaceView.isInitialized && ::dashboard.isInitialized) {
+            modeSwiping = true
+            surfaceView.visibility = View.VISIBLE
+            dashboard.visibility = View.VISIBLE
+            dashboard.invalidate()
+            updateGlRunning()
+            val dur = 360L
+            if (!secondary) {
+                // Display -> Void: Void enters right-to-left, Display exits right-to-left
+                dashboard.translationX = w
+                surfaceView.translationX = 0f
+                dashboard.animate().translationX(0f).setDuration(dur).setInterpolator(swipeInterpolator).withLayer().start()
+                surfaceView.animate().translationX(-w).setDuration(dur).setInterpolator(swipeInterpolator).withEndAction {
+                    modeSwiping = false
+                    if (AppState.mode == Proto.MODE_DECK) {
+                        surfaceView.visibility = View.INVISIBLE
+                        surfaceView.translationX = 0f
+                        updateGlRunning()
+                    }
+                }.start()
+            } else {
+                // Void -> Display: Display enters left-to-right, Void exits left-to-right
+                surfaceView.translationX = -w
+                dashboard.translationX = 0f
+                surfaceView.animate().translationX(0f).setDuration(dur).setInterpolator(swipeInterpolator).start()
+                dashboard.animate().translationX(w).setDuration(dur).setInterpolator(swipeInterpolator).withLayer().withEndAction {
+                    modeSwiping = false
+                    if (AppState.mode == Proto.MODE_SECONDARY) {
+                        dashboard.visibility = View.GONE
+                        dashboard.translationX = 0f
+                    }
+                }.start()
+            }
+        } else {
+            modeSwiping = false
+            surfaceView.translationX = 0f
+            dashboard.translationX = 0f
+            surfaceView.visibility = if (secondary && !direct) View.VISIBLE else View.INVISIBLE
+            dashboard.visibility = if (secondary) View.GONE else View.VISIBLE
+            dashboard.invalidate()
+            updateGlRunning()
+        }
         // Pointer overlay is shown in every mode; secondary Display renders it inside the GL video
         // surface, while Deck / expanded Island use this native View above the other layers.
         cursorView.visibility = View.VISIBLE
         updateCursorLayers()
         if (secondary) applyRefresh(AppState.hostRefreshHz)
-        updateGlRunning()
     }
 
     private fun updateCursorLayers() {
@@ -244,7 +420,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             lastCursorShape = cs
         }
         val secondary = AppState.mode == Proto.MODE_SECONDARY
-        val useGl = secondary && !islandShowing && !island.isOpen()
+        val useGl = secondary && !AppState.useNativeVideoSurface && !islandShowing && !island.isOpen()
         glCursorActive = useGl
         if (useGl) {
             // Clear any stale native-overlay cursor first; the GL renderer draws it every vsync.
@@ -256,13 +432,60 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         }
     }
 
-    /** Continuous GL rendering only runs while the activity is resumed and in Secondary Display. */
+    private fun applyHdrMode(hdr: Boolean) {
+        if (AppState.hdrModeActive == hdr) return
+        AppState.hdrModeActive = hdr
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                window.colorMode = if (hdr) android.content.pm.ActivityInfo.COLOR_MODE_HDR
+                                   else android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT
+            }
+        } catch (_: Throwable) {
+        }
+        if (::hdrSurfaceView.isInitialized) {
+            hdrSurfaceView.visibility = if (AppState.mode == Proto.MODE_SECONDARY && AppState.useNativeVideoSurface) View.VISIBLE else View.GONE
+            updateHdrViewport()
+        }
+        if (::surfaceView.isInitialized) {
+            surfaceView.visibility = if (AppState.mode == Proto.MODE_SECONDARY && !AppState.useNativeVideoSurface) View.VISIBLE else View.INVISIBLE
+        }
+        updateGlRunning()
+        updateCursorLayers()
+    }
+
+    private fun updateHdrViewport() {
+        if (!::hdrSurfaceView.isInitialized || !AppState.useNativeVideoSurface) return
+        ensureViewport()
+        val lp = hdrSurfaceView.layoutParams as? FrameLayout.LayoutParams ?: return
+        val w = vpW.roundToInt().coerceAtLeast(1)
+        val h = vpH.roundToInt().coerceAtLeast(1)
+        val l = vpX.roundToInt()
+        val t = vpY.roundToInt()
+        if (lp.width != w || lp.height != h || lp.leftMargin != l || lp.topMargin != t) {
+            lp.width = w
+            lp.height = h
+            lp.leftMargin = l
+            lp.topMargin = t
+            hdrSurfaceView.layoutParams = lp
+        }
+    }
+
+    /** Continuous GL rendering only runs while the activity is resumed and in Secondary Display (SDR). */
     private fun updateGlRunning() {
         if (!::surfaceView.isInitialized) return
-        val want = activityResumed && AppState.mode == Proto.MODE_SECONDARY
-        if (want == glRunning) return
-        glRunning = want
-        if (want) surfaceView.onResume() else surfaceView.onPause()
+        val activeDisp = activityResumed && !AppState.screenOff && (AppState.mode == Proto.MODE_SECONDARY || modeSwiping)
+        val wantGl = activeDisp && !AppState.useNativeVideoSurface
+        if (wantGl != glRunning) {
+            glRunning = wantGl
+            if (wantGl) surfaceView.onResume() else surfaceView.onPause()
+        }
+        val wantHdrVsync = activeDisp && AppState.useNativeVideoSurface
+        if (wantHdrVsync != hdrVsyncRunning) {
+            hdrVsyncRunning = wantHdrVsync
+            val ch = android.view.Choreographer.getInstance()
+            ch.removeFrameCallback(hdrVsyncCb)
+            if (wantHdrVsync) ch.postFrameCallback(hdrVsyncCb)
+        }
     }
 
     /** Adaptive Power Sync: switch Surface frame rate + tablet panel refresh (120 <-> 60 Hz). */
@@ -283,9 +506,14 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
                     lp.preferredDisplayModeId = target.modeId
                     window.attributes = lp
                 }
-                AppState.refreshHz = target.refreshRate
             }
-            Log.i(TAG, "host refresh request ${h}Hz (panel mode=${target?.modeId} ${target?.refreshRate}Hz)")
+            root.postDelayed({
+                @Suppress("DEPRECATION")
+                val actual = (display ?: windowManager.defaultDisplay).refreshRate
+                AppState.refreshHz = actual
+                Log.i(TAG, "stream target=${AppState.hostRefreshHz} fps, panel=${actual}Hz")
+            }, 500)
+            Log.i(TAG, "host refresh request ${h}Hz (requested mode=${target?.modeId})")
         } catch (t: Throwable) {
             Log.w(TAG, "applyRefresh: $t")
         }
@@ -329,6 +557,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             }
         }
         vpTransform = VpTransform(vpX, vpY, vpW / vpStreamW, vpH / vpStreamH, vh * 0.22f)
+        updateHdrViewport()
     }
 
     // ------------------------------------------------------------ Activity touch → PC mouse (Secondary Display)
@@ -338,7 +567,42 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         forwardedPointers.clear()
     }
 
+    private fun isPhysicalPointerMouse(ev: MotionEvent): Boolean {
+        if (ev.isFromSource(InputDevice.SOURCE_MOUSE)) return true
+        return ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (AppState.screenOff) {
+            // When screen is blacked out, consume all touches/clicks; a deliberate tap or mouse click
+            // wakes the screen cleanly without registering a click on any element underneath.
+            if (!AppState.touchLock || isPhysicalPointerMouse(ev)) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        blackoutDownX = ev.x
+                        blackoutDownY = ev.y
+                        blackoutDownMs = android.os.SystemClock.uptimeMillis()
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        val dt = android.os.SystemClock.uptimeMillis() - blackoutDownMs
+                        val dx = ev.x - blackoutDownX
+                        val dy = ev.y - blackoutDownY
+                        if (dt < 600L && (dx * dx + dy * dy) < 1600f) {
+                            setTabletScreenOff(false)
+                        }
+                    }
+                }
+            }
+            return true
+        }
+        if (AppState.touchLock && !isPhysicalPointerMouse(ev)) {
+            return true
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (AppState.screenOff || (AppState.touchLock && !isPhysicalPointerMouse(event))) return true
         if (AppState.mode != Proto.MODE_SECONDARY) return super.onTouchEvent(event)
         if (!AppState.controlConnected) return super.onTouchEvent(event)
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -490,40 +754,63 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             // Fallback when the direct control-thread update had no layout-ready transform yet.
             surfaceView.updateGlCursor(vx, vy, visible, shape)
         }
-        if (!glCursorActive) cursorView.updateCursor(vx, vy, visible, shape)
         // Island hover/pointer handling works in every mode (Secondary Display, Performance, Deck).
         island.onHostCursor(vx, vy, visible)
+        val effectiveShape = if (island.isOpen() && island.isHoveringInteractive()) 2 else shape
+        if (!glCursorActive) cursorView.updateCursor(vx, vy, visible, effectiveShape)
     }
 
-    override fun onHostTouch(action: Int, x: Int, y: Int) {
+    override fun onHostTouch(action: Int, x: Int, y: Int, deck: Boolean) {
         runOnUiThread {
+            if (AppState.screenOff) {
+                if (action == 2) setTabletScreenOff(false)
+                return@runOnUiThread
+            }
             ensureViewport()
             val vx = vpX + x * vpW / vpStreamW
             val vy = vpY + y * vpH / vpStreamH
-            if (island.isOpen()) {
+            if (deck) {
+                // The host already routed this gesture at button-down. Keep that target
+                // even if the pointer crosses the Island before the button is released.
+                if (AppState.mode == Proto.MODE_DECK) dashboard.remoteTouch(action, vx, vy)
+            } else if (island.isOpen()) {
                 when (action) {
                     0 -> island.pointerDown(vx, vy)
                     1 -> island.pointerMove(vx, vy)
                     2 -> island.pointerUp(vx, vy)
                 }
-            } else if (AppState.mode != Proto.MODE_SECONDARY) {
-                // PC mouse over the tablet display drives the native Control Deck UI too.
+            } else if (AppState.mode == Proto.MODE_DECK) {
+                // Older hosts send unmarked Deck clicks while the Island is closed.
                 dashboard.remoteTouch(action, vx, vy)
             }
         }
     }
 
-    override fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int) {
-        runOnUiThread { island.configure(zoneCenterPermille, zoneWidthPermille, zoneHeightPx, hoverMs, dismissMs, animMs) }
+    override fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int, keybind: Boolean, limitlessStyle: Boolean) {
+        runOnUiThread { island.configure(zoneCenterPermille, zoneWidthPermille, zoneHeightPx, hoverMs, dismissMs, animMs, keybind, limitlessStyle) }
+    }
+
+    override fun onScreenOffWake() {
+        runOnUiThread {
+            if (AppState.screenOff) setTabletScreenOff(false)
+        }
     }
 
     override fun onControlDisconnected() {
+        spotifyArtGen.incrementAndGet()
         runOnUiThread {
             cancelForwardedPointers()
+            if (AppState.screenOff) setTabletScreenOff(false)
+            if (AppState.hdrModeActive) applyHdrMode(false)
             AppState.resetHostState()
+            island.setSpotifyMedia(false, 0, false, "", "", 0f, 0)
+            island.setGradientPalette(false, IntArray(0))
             if (island.isOpen()) island.collapseNow()
             island.invalidate()
-            dashboard.invalidate()
+            streamProfileRequest = 0
+            showAppliedProfile = false
+            streamProfileLite = false
+            dashboard.clearStreamProfile()
         }
     }
 
@@ -591,6 +878,132 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         runOnUiThread { island.onWheel(steps) }
     }
 
+    private fun prepareScaledBitmap(src: android.graphics.Bitmap, maxDim: Int): android.graphics.Bitmap {
+        val w = src.width.coerceAtLeast(1)
+        val h = src.height.coerceAtLeast(1)
+        val maxSide = maxOf(w, h)
+        if (maxSide <= maxDim && src.config == android.graphics.Bitmap.Config.ARGB_8888) return src
+        val scale = if (maxSide > maxDim) maxDim.toFloat() / maxSide else 1f
+        val tw = (w * scale).roundToInt().coerceAtLeast(1)
+        val th = (h * scale).roundToInt().coerceAtLeast(1)
+        val scaled = android.graphics.Bitmap.createScaledBitmap(src, tw, th, true)
+        if (scaled.config == android.graphics.Bitmap.Config.ARGB_8888) return scaled
+        val copy = scaled.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+        if (scaled !== src && copy != null) scaled.recycle()
+        return copy ?: scaled
+    }
+
+    private var lastSpotifyTrackKey = ""
+
+    override fun onSpotifyMedia(
+        active: Boolean,
+        playbackState: Int,
+        hasArt: Boolean,
+        title: String,
+        artist: String,
+        posSec: Int,
+        posTenths: Int,
+        durSec: Int,
+        artBytes: ByteArray
+    ) {
+        val exactPos = posSec.coerceAtLeast(0) + posTenths.coerceIn(0, 9) / 10f
+        val willDecode = active && hasArt && artBytes.isNotEmpty()
+        val trackKey = if (active) "$title\u0000$artist" else ""
+        if (!active || trackKey != lastSpotifyTrackKey) {
+            spotifyArtGen.incrementAndGet()
+            lastSpotifyTrackKey = trackKey
+        }
+        runOnUiThread {
+            island.setSpotifyMedia(active, playbackState, willDecode, title, artist, exactPos, durSec)
+        }
+        if (!willDecode) return
+        val gen = spotifyArtGen.incrementAndGet()
+        artExecutor.execute {
+            if (gen != spotifyArtGen.get()) return@execute
+            val decoded = try {
+                android.graphics.BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size)
+            } catch (_: Throwable) {
+                null
+            } ?: return@execute
+            if (gen != spotifyArtGen.get()) {
+                decoded.recycle()
+                return@execute
+            }
+            val thumbBmp = prepareScaledBitmap(decoded, 224)
+            val shaderBmp = prepareScaledBitmap(decoded, 128)
+            if (thumbBmp !== decoded && shaderBmp !== decoded) decoded.recycle()
+            if (gen != spotifyArtGen.get()) {
+                if (thumbBmp !== shaderBmp) thumbBmp.recycle()
+                shaderBmp.recycle()
+                return@execute
+            }
+            runOnUiThread {
+                if (gen == spotifyArtGen.get()) {
+                    island.setSpotifyArt(trackKey, thumbBmp, shaderBmp)
+                } else {
+                    if (thumbBmp !== shaderBmp) thumbBmp.recycle()
+                    shaderBmp.recycle()
+                }
+            }
+        }
+    }
+
+    override fun onSpotifySpectrum(bass: Int, bands: ByteArray) {
+        synchronized(spectrumLock) {
+            pendBass = (bass and 0xFF) / 255f
+            for (i in 0 until 24) pendBands[i] = (bands[i].toInt() and 0xFF) / 255f
+        }
+        if (spectrumPosted.compareAndSet(false, true)) {
+            uiHandler.post(applySpectrumRunnable)
+        }
+    }
+
+    override fun onIslandGradient(active: Boolean, colors: IntArray) {
+        runOnUiThread { island.setGradientPalette(active, colors) }
+    }
+
+    override fun onIslandOverlay(x: Float, y: Float, w: Float, h: Float, pngBytes: ByteArray) {
+        try {
+            val f = java.io.File(filesDir, "overlay.png")
+            val sp = getSharedPreferences("limitless", MODE_PRIVATE)
+            if (pngBytes.isEmpty() || w <= 0.005f || h <= 0.005f) {
+                if (f.exists()) f.delete()
+                sp.edit().remove("overlayX").remove("overlayY").remove("overlayW").remove("overlayH").apply()
+                runOnUiThread { island.setCustomOverlay(null, 0f, 0f, 0f, 0f) }
+            } else {
+                f.writeBytes(pngBytes)
+                sp.edit().putFloat("overlayX", x).putFloat("overlayY", y).putFloat("overlayW", w).putFloat("overlayH", h).apply()
+                val opts = android.graphics.BitmapFactory.Options().apply {
+                    inScaled = false
+                    inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                }
+                val bmp = android.graphics.BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size, opts)
+                runOnUiThread { island.setCustomOverlay(bmp, x, y, w, h) }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onPillImage(index: Int, pngBytes: ByteArray) {
+        val idx = index.coerceIn(0, 4)
+        try {
+            val f = java.io.File(filesDir, "pill_$idx.png")
+            if (pngBytes.isEmpty()) {
+                if (f.exists()) f.delete()
+                runOnUiThread { island.setCustomPillBitmap(idx, null) }
+            } else {
+                f.writeBytes(pngBytes)
+                val opts = android.graphics.BitmapFactory.Options().apply {
+                    inScaled = false
+                    inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                }
+                val bmp = android.graphics.BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size, opts)
+                runOnUiThread { island.setCustomPillBitmap(idx, bmp) }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_CAMERA) {
@@ -605,16 +1018,56 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         }
     }
 
+    private var streamProfileRequest = 0
+    private var showAppliedProfile = false
+    private var streamProfileLite = false
+
+    private fun profileNotice(message: String) {
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
     override fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {
         runOnUiThread {
             dashboard.setDeckResult(ok, msg)
             island.onDeckResult(ok, msg)
+            if (reqId != 0 && reqId == streamProfileRequest) {
+                streamProfileRequest = 0
+                when {
+                    !ok -> profileNotice(msg)
+                    streamProfileLite -> profileNotice("Profile saved for plugged-in use. USB2 Lite is active.")
+                    AppState.mode == Proto.MODE_DECK -> {
+                        showAppliedProfile = true
+                        island.collapseNow()
+                        setMode(Proto.MODE_SECONDARY, true)
+                    }
+                }
+            } else if (reqId == 0 && !ok && showAppliedProfile) {
+                profileNotice(msg)
+            }
         }
     }
 
     override fun onHotkey(id: Int) {
         runOnUiThread {
+            if (AppState.screenOff) setTabletScreenOff(false)
             if (id == 1) island.forceToggle()
+        }
+    }
+
+    override fun onStreamProfile(selected: Int, lite: Boolean, available: Boolean, acknowledged: Boolean, width: Int, height: Int,
+                                 fps: Int, targetMbps: Int, measuredMbpsX100: Int) {
+        runOnUiThread {
+            streamProfileLite = lite
+            dashboard.updateStreamProfile(selected, lite, available, width, height, fps, targetMbps, measuredMbpsX100)
+            if (acknowledged && showAppliedProfile && AppState.mode == Proto.MODE_SECONDARY) {
+                showAppliedProfile = false
+                val name = if (lite) "USB2 Lite" else when (selected) {
+                    1 -> "Fluidity Preferred"
+                    2 -> "Quality Preferred"
+                    else -> "Normal"
+                }
+                profileNotice("$name · ${width}×${height} · $fps fps · $targetMbps Mbps target")
+            }
         }
     }
 
@@ -638,8 +1091,20 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     override fun onIslandAction(label: String, op: String, argsJson: String) {
-        if (op == "camera_override") requestCameraToggle()
-        else sendDeck(label, op, argsJson)
+        when (op) {
+            "tablet_screen_off" -> setTabletScreenOff(!AppState.screenOff)
+            "tablet_touch_lock" -> {
+                AppState.touchLock = !AppState.touchLock
+                if (AppState.touchLock) cancelForwardedPointers()
+                island.invalidate()
+                dashboard.invalidate()
+            }
+            "camera_override" -> requestCameraToggle()
+            else -> {
+                if (op == "snipping_tool") island.collapseNow()
+                sendDeck(label, op, argsJson)
+            }
+        }
     }
 
     override fun onTabletBrightness(pct: Int) {
@@ -651,6 +1116,10 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             pendingCameraToggle = true
             requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
         } else {
+            // Immediate visual feedback while host completes PnP webcam swap + virtual camera start
+            AppState.cameraOverride = !AppState.cameraOverride
+            island.invalidate()
+            dashboard.invalidate()
             sendDeck("Camera override", "camera_override", "{}")
         }
     }
@@ -689,8 +1158,26 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
 
     // ------------------------------------------------------------ DashboardView.Listener
     override fun onDeck(label: String, op: String, argsJson: String) {
-        if (op == "camera_override") requestCameraToggle()
-        else sendDeck(label, op, argsJson)
+        when (op) {
+            "camera_override" -> requestCameraToggle()
+            "stream_profile" -> {
+                if (!AppState.controlConnected || control == null) {
+                    profileNotice("PC is disconnected")
+                    return
+                }
+                val id = reqSeq.incrementAndGet()
+                streamProfileRequest = id
+                control?.sendDeckExec(id, op, argsJson)
+                dashboard.setDeckResult(true, "Applying $label")
+                root.postDelayed({
+                    if (streamProfileRequest == id) {
+                        streamProfileRequest = 0
+                        profileNotice("The PC did not confirm the profile")
+                    }
+                }, 3000)
+            }
+            else -> sendDeck(label, op, argsJson)
+        }
     }
 
     override fun onDeckBrightness(pct: Int) {
@@ -742,6 +1229,13 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.hasExtra("testDirectSdr")) {
+            val direct = intent.getBooleanExtra("testDirectSdr", false)
+            if (direct != AppState.testDirectSdr) {
+                AppState.testDirectSdr = direct
+                applyMode(AppState.mode)
+            }
+        }
         val token = intent.getIntExtra("token", 0)
         // Launcher/recents intents carry no token extra: never overwrite a live session token with 0
         if (token != 0 && token != AppState.token) {
@@ -847,7 +1341,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             @Suppress("DEPRECATION")
             val d = display ?: windowManager.defaultDisplay
             val modes = d.supportedModes
-            val target = modes.filter { Math.abs(it.refreshRate - 120f) < 1.5f }
+            val wantHz = AppState.hostRefreshHz.toFloat()
+            val target = modes.filter { Math.abs(it.refreshRate - wantHz) < 1.5f }
                 .maxByOrNull { it.physicalWidth.toLong() * it.physicalHeight.toLong() }
                 ?: modes.maxByOrNull { it.refreshRate }
             if (target != null) {
@@ -889,6 +1384,8 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         AppState.surface = null
         AppState.onFrameRendered = null
         uiHandler.removeCallbacks(applyCursorRunnable)
+        uiHandler.removeCallbacks(applySpectrumRunnable)
+        artExecutor.shutdownNow()
         super.onDestroy()
     }
 

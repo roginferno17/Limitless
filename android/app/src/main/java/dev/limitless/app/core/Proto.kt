@@ -21,6 +21,7 @@ object Proto {
 
     const val FLAG_KEY = 1
     const val FLAG_CONFIG = 2
+    const val FLAG_HDR10 = 4
 
     // control message types (host -> device)
     const val T_PING = 1
@@ -40,6 +41,13 @@ object Proto {
     const val T_IMMERSIVE_STATE = 18 // host -> device: u8 active; u8 reserved[3]
     const val T_ISLAND_SCROLL = 19 // host -> device: i16 wheel steps over Island panel
     const val T_AUDIO_FX_STATE = 20 // host -> device: u8 enabled; u8 profile; u8 values[5] (0..100); u8 reserved
+    const val T_PILL_IMAGE = 22 // host -> device: u8 pillIndex (0=upper, 1=lower); u8 reserved[3]; u8 pngBytes[]
+    const val T_ISLAND_GRADIENT = 23 // host -> device: u8 active; u8 reserved[3]; u32 c0..c3 (ARGB)
+    const val T_ISLAND_OVERLAY = 24 // host -> device: f32 x,y,w,h (normalized to panel); u8 pngBytes[]
+    const val T_SPOTIFY_MEDIA = 25 // host -> device: u8 active; u8 hasArt; u16 tLen; u16 aLen; u8 playbackState; u8 posTenths; u32 posSec; u32 durSec; utf8 title, artist; artBytes
+    const val T_SPOTIFY_SPECTRUM = 26 // host -> device: u8 bass (0..255); u8 bands[24] (0..255)
+    const val T_STREAM_PROFILE = 28
+    const val T_SCREEN_OFF_WAKE = 27 // host -> device: wake tablet screen from Moon mode
 
     // control message types (device -> host)
     const val T_PONG = 101
@@ -50,6 +58,7 @@ object Proto {
     const val T_DECK_EXEC = 106
     const val T_MODE_CHANGED = 107
     const val T_ORIENTATION = 109
+    const val T_SCREEN_OFF_STATE = 110 // device -> host: u8 off; u8 reserved[3]
     const val T_TOUCH_FRAME = 120 // device -> host: atomic multi-pointer touch frame (12 bytes/pointer)
 
     // telemetry envelope types

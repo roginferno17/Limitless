@@ -19,6 +19,18 @@ object Icons {
     const val MONITOR = 15
     const val CHEVRON = 16
     const val SPARK = 17
+    const val MOON = 18
+    const val HAND = 19
+    const val MIXER = 20
+    const val THERMO = 21
+    const val CHIP = 22
+    const val WEATHER_SUN = 23
+    const val WEATHER_CLOUD = 24
+    const val WEATHER_PARTLY = 25
+    const val WEATHER_RAIN = 26
+    const val WEATHER_STORM = 27
+    const val WEATHER_FOG = 28
+    const val WEATHER_SNOW = 29
 
     private val st = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -88,6 +100,59 @@ object Icons {
         quadTo(11.0f, 10.9f, 12f, 2.6f)
         close()
     }
+    private val moonPath = Path().apply {
+        moveTo(19.6f, 14.2f)
+        cubicTo(18.0f, 18.2f, 13.7f, 20.6f, 9.3f, 19.6f)
+        cubicTo(5.0f, 18.6f, 2.4f, 14.5f, 3.4f, 10.2f)
+        cubicTo(4.2f, 6.7f, 7.2f, 4.1f, 10.8f, 3.6f)
+        cubicTo(8.5f, 6.4f, 8.7f, 10.6f, 11.4f, 13.2f)
+        cubicTo(13.6f, 15.3f, 16.9f, 15.7f, 19.6f, 14.2f)
+        close()
+    }
+    private val handPath = Path().apply {
+        // Stylized open palm + fingers for Touch Lock
+        moveTo(6.2f, 14.5f)
+        lineTo(4.5f, 11.8f)
+        cubicTo(3.9f, 10.9f, 4.8f, 9.7f, 5.9f, 10.3f)
+        lineTo(7.4f, 11.8f)
+        lineTo(7.4f, 5.6f)
+        cubicTo(7.4f, 4.4f, 9.2f, 4.4f, 9.2f, 5.6f)
+        lineTo(9.2f, 10.6f)
+        lineTo(10.6f, 4.0f)
+        cubicTo(10.6f, 2.8f, 12.6f, 2.8f, 12.6f, 4.0f)
+        lineTo(12.6f, 10.5f)
+        lineTo(14.0f, 4.7f)
+        cubicTo(14.0f, 3.5f, 16.0f, 3.5f, 16.0f, 4.7f)
+        lineTo(16.0f, 11.1f)
+        lineTo(17.4f, 6.8f)
+        cubicTo(17.4f, 5.7f, 19.2f, 5.9f, 19.1f, 7.2f)
+        lineTo(18.6f, 15.2f)
+        cubicTo(18.3f, 18.8f, 15.4f, 21.0f, 11.8f, 21.0f)
+        cubicTo(8.8f, 21.0f, 7.0f, 18.4f, 6.2f, 14.5f)
+        close()
+    }
+    private val chipBody = roundRect(6.4f, 6.4f, 17.6f, 17.6f, 2.0f)
+    private val chipCore = roundRect(9.4f, 9.4f, 14.6f, 14.6f, 1.0f)
+    private val cloudPath = Path().apply {
+        moveTo(7.2f, 18.2f)
+        lineTo(17.4f, 18.2f)
+        cubicTo(19.9f, 18.2f, 21.6f, 16.5f, 21.6f, 14.3f)
+        cubicTo(21.6f, 12.3f, 20.1f, 10.7f, 18.1f, 10.4f)
+        cubicTo(17.5f, 7.2f, 14.8f, 5.2f, 11.8f, 5.4f)
+        cubicTo(8.9f, 5.6f, 6.8f, 7.9f, 6.4f, 10.8f)
+        cubicTo(4.2f, 11.2f, 2.6f, 12.9f, 2.6f, 15.0f)
+        cubicTo(2.6f, 16.9f, 4.4f, 18.2f, 7.2f, 18.2f)
+        close()
+    }
+    private val stormBolt = Path().apply {
+        moveTo(13.2f, 14.2f)
+        lineTo(10.8f, 18.2f)
+        lineTo(13.0f, 18.2f)
+        lineTo(11.6f, 21.8f)
+        lineTo(15.2f, 17.0f)
+        lineTo(13.0f, 17.0f)
+        close()
+    }
 
     fun draw(c: Canvas, kind: Int, cx: Float, cy: Float, size: Float, color: Int, sw: Float = 2.2f) {
         val k = size / 24f
@@ -148,6 +213,68 @@ object Icons {
             }
             CHEVRON -> c.drawPath(chevronPath, st)
             SPARK -> c.drawPath(sparkPath, fl)
+            MOON -> c.drawPath(moonPath, st)
+            HAND -> c.drawPath(handPath, st)
+            MIXER -> {
+                c.drawLine(6.2f, 4.2f, 6.2f, 19.8f, st)
+                c.drawLine(12.0f, 4.2f, 12.0f, 19.8f, st)
+                c.drawLine(17.8f, 4.2f, 17.8f, 19.8f, st)
+                c.drawCircle(6.2f, 9.0f, 2.1f, fl)
+                c.drawCircle(12.0f, 15.2f, 2.1f, fl)
+                c.drawCircle(17.8f, 7.6f, 2.1f, fl)
+            }
+            THERMO -> {
+                c.drawLine(12f, 4.2f, 12f, 13.8f, st)
+                c.drawCircle(12f, 16.8f, 3.2f, st)
+                c.drawCircle(12f, 16.8f, 1.4f, fl)
+                c.drawLine(15.8f, 6.6f, 18.0f, 6.6f, st)
+                c.drawLine(15.8f, 10.2f, 17.6f, 10.2f, st)
+            }
+            CHIP -> {
+                c.drawPath(chipBody, st)
+                c.drawPath(chipCore, fl)
+                for (p in floatArrayOf(9.4f, 14.6f)) {
+                    c.drawLine(p, 3.8f, p, 6.4f, st)
+                    c.drawLine(p, 17.6f, p, 20.2f, st)
+                    c.drawLine(3.8f, p, 6.4f, p, st)
+                    c.drawLine(17.6f, p, 20.2f, p, st)
+                }
+            }
+            WEATHER_SUN -> {
+                c.drawCircle(12f, 12f, 4.4f, st)
+                c.drawPath(brightnessRays, st)
+            }
+            WEATHER_CLOUD -> {
+                c.drawPath(cloudPath, st)
+            }
+            WEATHER_PARTLY -> {
+                c.drawCircle(7.4f, 8.0f, 3.0f, st)
+                c.drawLine(7.4f, 2.8f, 7.4f, 4.0f, st)
+                c.drawLine(2.4f, 8.0f, 3.6f, 8.0f, st)
+                c.drawLine(3.9f, 4.5f, 4.9f, 5.5f, st)
+                c.drawPath(cloudPath, st)
+            }
+            WEATHER_RAIN -> {
+                c.drawPath(cloudPath, st)
+                c.drawLine(8.2f, 19.6f, 7.2f, 22.0f, st)
+                c.drawLine(12.2f, 19.6f, 11.2f, 22.0f, st)
+                c.drawLine(16.2f, 19.6f, 15.2f, 22.0f, st)
+            }
+            WEATHER_STORM -> {
+                c.drawPath(cloudPath, st)
+                c.drawPath(stormBolt, fl)
+            }
+            WEATHER_FOG -> {
+                c.drawLine(4.0f, 8.0f, 18.0f, 8.0f, st)
+                c.drawLine(6.0f, 12.2f, 20.0f, 12.2f, st)
+                c.drawLine(4.0f, 16.4f, 17.0f, 16.4f, st)
+            }
+            WEATHER_SNOW -> {
+                c.drawPath(cloudPath, st)
+                c.drawCircle(8.4f, 20.8f, 1.0f, fl)
+                c.drawCircle(12.2f, 21.4f, 1.0f, fl)
+                c.drawCircle(16.0f, 20.8f, 1.0f, fl)
+            }
         }
         c.restore()
     }

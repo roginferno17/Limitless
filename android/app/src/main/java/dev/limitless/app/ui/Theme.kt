@@ -13,13 +13,14 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 
-/** Bundled Geist / Geist Mono faces (assets/fonts). */
+/** Bundled Geist / Geist Mono / Instrument Serif faces (assets/fonts). */
 object Fonts {
     lateinit var regular: Typeface
     lateinit var medium: Typeface
     lateinit var semi: Typeface
     lateinit var mono: Typeface
     lateinit var monoMedium: Typeface
+    lateinit var serif: Typeface
 
     fun init(ctx: Context) {
         if (::regular.isInitialized) return
@@ -29,6 +30,11 @@ object Fonts {
         semi = Typeface.createFromAsset(a, "fonts/Geist-SemiBold.ttf")
         mono = Typeface.createFromAsset(a, "fonts/GeistMono-Regular.ttf")
         monoMedium = Typeface.createFromAsset(a, "fonts/GeistMono-Medium.ttf")
+        serif = try {
+            Typeface.createFromAsset(a, "fonts/InstrumentSerif-Regular.ttf")
+        } catch (_: Throwable) {
+            Typeface.SERIF
+        }
     }
 }
 

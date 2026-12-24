@@ -56,6 +56,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 
 ## 4. Video pipeline (host)
 
+The default route on this laptop requires the signed VDD output to belong to Iris Xe. DXGI rejects other outputs for this route. D3D11 converts the desktop texture to NV12 on Iris Xe and copies it into Media Foundation's reusable GPU sample pool for Intel hardware encoding. AC uses the selected 16:10 resolution and refresh policy, with HEVC preferred and a logged Intel H.264 alternative at the same refresh. Battery automatically selects 1920×1200 H.264 at 60 fps and 10 Mbps using lightweight CPU NV12 staging with static-frame reuse. If GPU samples fail negotiation, the host reports CPU staging and continues to require a hardware encoder. The legacy NVIDIA path remains available with `--nvenc` and a VDD output on the discrete adapter.
+
 1. **Capture** `IDXGIOutputDuplication` on the VDD monitor output → BGRA D3D11 texture (same adapter as VDD render adapter).
    The stream worker pumps Duplication during its pacing idle window into a 2-slot BGRA ring (both slots hold the
    newest 2 queued frames; 2-frame prefill); each 8.33ms send slot converts one queued frame to NV12 via a pre-created VideoProcessor input
@@ -122,9 +124,9 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
 - Mode switching (Adaptive Power Sync / settings): `ChangeDisplaySettingsEx` on the VDD monitor only
   (preserves the current resolution, changes Hz) — atomic, keeps arrangement.
 - **Resolution selector (Session 40)**: host console `RESOLUTION` row switches the VDD/stream between
-  `1920x1200` (balanced/default) and `2560x1600 MAX` (Xiaomi Pad 5 native panel max: physical 1600x2560 at
-  120/60 Hz = 2560x1600 landscape; 16:10, no letterbox; VDD exposes 2560x1600@120/60). Choice persists in
-  `HKCU\Software\Limitless\resolutionMode` (DWORD 0/1). `vddApplyDisplayMode(baseW, baseH, hz, portrait, changed)`
+  `1920x1200` (balanced/default), `2560x1600 MAX` (native panel), and `1600x1000` (gaming). All are 16:10
+  and support the existing 120/60 Hz policy. Choice persists in
+  `HKCU\Software\Limitless\resolutionMode` (DWORD 0/1/2 respectively). `vddApplyDisplayMode(baseW, baseH, hz, portrait, changed)`
   finds the matching VDD DEVMODE, builds the landscape/portrait target (DMDO_90 with swapped dims) and applies
   `ChangeDisplaySettingsEx(CDS_UPDATEREGISTRY)` preserving position/refresh; `vddModeMatches()` avoids redundant
   switches; `syncGeometryFromVdd()` reads the actual current VDD DEVMODE dims instead of hardcoding 1920x1200.
@@ -139,11 +141,10 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   60.0 fps / ~35 ms E2E. Session 65 also dequeues the newest GPU capture-ring frame (skipping stale queued frames).
 - Adaptive Power Sync: `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST`;
   AC lost → 60 Hz VDD mode + 60 fps encode + tablet DisplayInfo(60) → panel mode 60; AC restored → 120. Events, no polling.
-- **USB2 Auto Lite mode (Session 48)**: host Settings `USB2 AUTO LITE MODE` toggle (`HKCU\Software\Limitless\autoLiteMode`,
-  default ON). When enabled and (`AC lost` OR the capture/VDD display output is not on a discrete GPU) the host switches
-  the extension to a fixed simple profile: VDD `1920x1080@60` (portrait `1080x1920`), stream 60 FPS only, 10 Mbps CBR
-  H.264 via Intel Quick Sync Video H.264 Encoder MFT (Media Foundation async MFT on the iGPU; CPU AVX2 BGRA->NV12 + CPU
-  capture staging), and tablet `DisplayInfo(60)` -> H.264 hardware decoder `OMX.qcom.video.decoder.avc`. Designed for the
+- **USB2 Auto Lite mode (Session 48, updated 2026-12-18)**: host Settings `USB2 AUTO LITE MODE` toggle (`HKCU\Software\Limitless\autoLiteMode`,
+  default ON). When on battery (on the default Intel route, or battery/non-dGPU on `--nvenc`) the host switches
+  the extension to a lightweight 16:10 simple profile: VDD `1920x1200@60` (portrait `1200x1920`), stream 60 FPS only, 10 Mbps CBR
+  H.264 via Intel Quick Sync Video H.264 Encoder MFT (CPU AVX2 BGRA->NV12 + CPU capture staging with static-frame reuse, 4 ms wait slice without spin-wait, 60 Hz cursor polling), and tablet `DisplayInfo(60)` -> H.264 hardware decoder `OMX.qcom.video.decoder.avc`. Designed for the
   USB 2.0 HS link (~10 Mbps vs ~263 Mbps tunnel). `probeCaptureGpuState()` enumerates DXGI adapters/outputs (VDD preferred,
   else primary/secondary) at startup, display/power events and every ~3 s; `g_dgpuActive` is true only when that output's
   adapter is NVIDIA/AMD (or Intel Arc). `applyPowerSync()` computes effective target FPS/resolution; entering/leaving Lite
@@ -152,8 +153,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   ON) restores the saved `resolutionMode` and Power Sync FPS/NVENC pipeline. Lite encodes H.264 (`VFrame` codec=2) with
   SPS/PPS CONFIG packets before first/key frames. Hardware label `INTEL QSV H264`; if QSV MFT creation/init fails, Microsoft
   H.264 Encoder MFT software fallback is used and explicitly surfaced in log/status/UI (`SOFTWARE H264 FALLBACK`)
-  - never silent (recorded in BENCHMARKS.md). The active encoder label (`INTEL QSV H264 (LITE 1080p60)` /
-  `SOFTWARE H264 FALLBACK (LITE 1080p60)` / `NVENC HEVC`) is surfaced in host logs/status/UI rather than telemetry
+  - never silent (recorded in BENCHMARKS.md). The active encoder label (`INTEL QSV H264 (LITE 1200p60)` /
+  `SOFTWARE H264 FALLBACK (LITE 1200p60)` / `NVENC HEVC`) is surfaced in host logs/status/UI rather than telemetry
   (Session 63 trimmed telemetry to fields consumed by the native UI); host
   UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
   overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
@@ -205,6 +206,8 @@ Details in `protocol/protocol.md`. Video is the only high-bandwidth channel and 
   captures the new orientation. Switching 120 <-> 60 Hz keeps the current resolution and orientation.
 
 ## 7. Input, cursor, Island
+
+Windows Settings offers one active Island invocation mode. Dynamic accepts cursor hover and tablet touch as before. Keybind registers the chosen Windows shortcut (default Ctrl+Alt+I) and ignores automatic opening. A shortcut-opened Island stays open until the same shortcut is pressed again or the host cursor enters and then leaves the activation zone and panel. Settings persist the mode and shortcut and send the mode with IslandConfig on apply and reconnect.
 
 - Cursor: host polls `GetCursorPos` and `GetCursorInfo` every 4 ms (high-res waitable timer, 250 Hz) and sends `CursorState{x,y,visible,shape}`
   on change (position/visibility/shape) in VDD-local px while connected in **every mode**. In normal Display mode

@@ -21,11 +21,13 @@ import kotlin.concurrent.thread
 interface ControlListener {
     fun onSetMode(mode: Int) {}
     fun onCursor(x: Int, y: Int, visible: Boolean, shape: Int) {}
-    fun onHostTouch(action: Int, x: Int, y: Int) {}
+    fun onHostTouch(action: Int, x: Int, y: Int, deck: Boolean) {}
     fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {}
     fun onHotkey(id: Int) {}
+    fun onStreamProfile(selected: Int, lite: Boolean, available: Boolean, acknowledged: Boolean, width: Int, height: Int,
+                        fps: Int, targetMbps: Int, measuredMbpsX100: Int) {}
     fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {}
-    fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int) {}
+    fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int, keybind: Boolean, limitlessStyle: Boolean) {}
     fun onAudioState(active: Boolean) {}
     fun onCameraState(active: Boolean) {}
     fun onCameraPermissionRequest() {}
@@ -34,6 +36,22 @@ interface ControlListener {
     fun onAudioFxState(enabled: Boolean, profile: Int, values: IntArray) {}
     fun onImmersiveState(active: Boolean) {}
     fun onIslandScroll(steps: Int) {}
+    fun onPillImage(index: Int, pngBytes: ByteArray) {}
+    fun onIslandGradient(active: Boolean, colors: IntArray) {}
+    fun onIslandOverlay(x: Float, y: Float, w: Float, h: Float, pngBytes: ByteArray) {}
+    fun onSpotifyMedia(
+        active: Boolean,
+        playbackState: Int,
+        hasArt: Boolean,
+        title: String,
+        artist: String,
+        posSec: Int,
+        posTenths: Int,
+        durSec: Int,
+        artBytes: ByteArray
+    ) {}
+    fun onSpotifySpectrum(bass: Int, bands: ByteArray) {}
+    fun onScreenOffWake() {}
     fun onControlDisconnected() {}
 }
 
@@ -51,6 +69,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
     // Reused 52-byte VStats packet (8-byte envelope + 44-byte payload); written under writeLock.
     private val vstatsPacket = ByteArray(8 + 44)
     private val vstatsBuf = ByteBuffer.wrap(vstatsPacket).order(ByteOrder.LITTLE_ENDIAN)
+    private val spotifySpectrumBands = ByteArray(24)
 
     @Volatile var listener: ControlListener? = null
 
@@ -186,7 +205,7 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         val action = bb.get(0).toInt() and 0xFF
                         val x = bb.getShort(4).toInt()
                         val y = bb.getShort(6).toInt()
-                        listener?.onHostTouch(action, x, y)
+                        listener?.onHostTouch(action, x, y, (bb.get(1).toInt() and 1) != 0)
                     }
                     Proto.T_ISLAND_CONFIG -> if (len >= 12) {
                         listener?.onIslandConfig(
@@ -195,7 +214,9 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                             bb.getShort(4).toInt() and 0xFFFF,
                             bb.getShort(6).toInt() and 0xFFFF,
                             bb.getShort(8).toInt() and 0xFFFF,
-                            bb.getShort(10).toInt() and 0xFFFF
+                            bb.getShort(10).toInt() and 0xFFFF,
+                            len >= 13 && bb.get(12).toInt() == 1,
+                            len >= 14 && bb.get(13).toInt() == 1
                         )
                     }
                     Proto.T_DECK_RESULT -> if (len >= 8) {
@@ -214,6 +235,15 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         val h = bb.getShort(2).toInt() and 0xFFFF
                         val hz = bb.getShort(4).toInt() and 0xFFFF
                         if (hz == 60 || hz == 120) listener?.onDisplayInfo(w, h, hz)
+                    }
+                    Proto.T_STREAM_PROFILE -> if (len == 16) {
+                        val selected = p[0].toInt()
+                        if (selected in 0..2) {
+                            listener?.onStreamProfile(selected, p[1].toInt() == 1, p[2].toInt() == 1, p[3].toInt() == 1,
+                                bb.getShort(4).toInt() and 0xFFFF, bb.getShort(6).toInt() and 0xFFFF,
+                                bb.getShort(8).toInt() and 0xFFFF, bb.getShort(10).toInt() and 0xFFFF,
+                                bb.getInt(12))
+                        }
                     }
                     Proto.T_AUDIO_STATE -> if (len > 0) {
                         listener?.onAudioState((p[0].toInt() and 0xFF) != 0)
@@ -245,6 +275,48 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         val fxValues = IntArray(5) { i -> (p[2 + i].toInt() and 0xFF).coerceIn(0, 100) }
                         listener?.onAudioFxState(fxEnabled, fxProfile, fxValues)
                     }
+                    Proto.T_PILL_IMAGE -> if (len >= 4) {
+                        val idx = p[0].toInt() and 0xFF
+                        val png = if (len > 4) p.copyOfRange(4, len) else ByteArray(0)
+                        listener?.onPillImage(idx, png)
+                    }
+                    Proto.T_ISLAND_GRADIENT -> if (len >= 20) {
+                        val active = (p[0].toInt() and 0xFF) != 0
+                        val cols = IntArray(4) { i -> bb.getInt(4 + i * 4) }
+                        listener?.onIslandGradient(active, cols)
+                    }
+                    Proto.T_ISLAND_OVERLAY -> if (len >= 16) {
+                        val ox = bb.getFloat(0)
+                        val oy = bb.getFloat(4)
+                        val ow = bb.getFloat(8)
+                        val oh = bb.getFloat(12)
+                        val png = if (len > 16) p.copyOfRange(16, len) else ByteArray(0)
+                        listener?.onIslandOverlay(ox, oy, ow, oh, png)
+                    }
+                    Proto.T_SPOTIFY_MEDIA -> if (len >= 16) {
+                        val active = (p[0].toInt() and 0xFF) != 0
+                        val hasArt = (p[1].toInt() and 0xFF) != 0
+                        val tLen = bb.getShort(2).toInt() and 0xFFFF
+                        val aLen = bb.getShort(4).toInt() and 0xFFFF
+                        val rawState = p[6].toInt() and 0xFF
+                        val playbackState = if (!active) 0 else if (rawState == 2) 2 else 1
+                        val posTenths = (p[7].toInt() and 0xFF).coerceIn(0, 9)
+                        val posSec = bb.getInt(8)
+                        val durSec = bb.getInt(12)
+                        var off = 16
+                        val title = if (off + tLen <= len) String(p, off, tLen, Charsets.UTF_8) else ""
+                        off += tLen
+                        val artist = if (off + aLen <= len) String(p, off, aLen, Charsets.UTF_8) else ""
+                        off += aLen
+                        val artBytes = if (hasArt && off < len) p.copyOfRange(off, len) else ByteArray(0)
+                        listener?.onSpotifyMedia(active, playbackState, hasArt, title, artist, posSec, posTenths, durSec, artBytes)
+                    }
+                    Proto.T_SPOTIFY_SPECTRUM -> if (len >= 25) {
+                        val bass = p[0].toInt() and 0xFF
+                        System.arraycopy(p, 1, spotifySpectrumBands, 0, 24)
+                        listener?.onSpotifySpectrum(bass, spotifySpectrumBands)
+                    }
+                    Proto.T_SCREEN_OFF_WAKE -> listener?.onScreenOffWake()
                     else -> Log.d(TAG, "control msg type=$type len=$len")
                 }
             }
@@ -454,6 +526,10 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
         bb.putShort(w.toShort())
         bb.putShort(h.toShort())
         send(Proto.T_ISLAND_STATE, bb.array())
+    }
+
+    fun sendScreenOffState(off: Boolean) {
+        send(Proto.T_SCREEN_OFF_STATE, byteArrayOf(if (off) 1 else 0, 0, 0, 0))
     }
 
     private fun sendAdvertised() {

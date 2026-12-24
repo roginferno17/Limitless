@@ -259,14 +259,14 @@ class DashboardView(context: Context) : View(context) {
             x += Art.textW(c, footLatStr, x, base, 16f * u, Palette.TEXT_DIM, Fonts.mono, spacing = 0.06f) + 24f * u
         }
         val nowUp = SystemClock.uptimeMillis()
-        val fresh = lastResult.isNotEmpty() && nowUp - lastResultAt < 6000
-        if (fresh) {
+        val errFresh = !lastResultOk && lastResult.isNotEmpty() && nowUp - lastResultAt < 6000
+        if (errFresh) {
             if (lastResultAt != footResultAt || lastResult != footResultSrc) {
                 footResultAt = lastResultAt
                 footResultSrc = lastResult
                 footResultFit = Art.fit(lastResult.uppercase(Locale.US), 14f * u, Fonts.mono, 0.08f, w * 0.48f)
             }
-            Art.text(c, footResultFit, w - m, base, 14f * u, if (lastResultOk) Palette.TEXT_DIM else Palette.ERROR, Fonts.mono, Paint.Align.RIGHT, 0.08f)
+            Art.text(c, footResultFit, w - m, base, 14f * u, Palette.ERROR, Fonts.mono, Paint.Align.RIGHT, 0.08f)
         } else {
             Art.text(c, "EXPAND BEYOND THE LIMITS.", w - m, base, 14f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.2f)
         }
@@ -353,6 +353,15 @@ class DashboardView(context: Context) : View(context) {
             RectF(notchCx - 58f * u, notchCy - 58f * u, notchCx + 58f * u, notchCy + 58f * u)
         )
         val mixer = rect(331f, 397f, 496f, 497f)
+        val streamProfileCard = RectF(hero.left + 46f * u, hero.bottom - 295f * u,
+            mixer.left - 66f * u, hero.bottom - 54f * u)
+        val streamProfileButtons = Array(3) { index ->
+            val gap = 9f * u
+            val inset = 24f * u
+            val w = (streamProfileCard.width() - 2 * inset - 2 * gap) / 3
+            val left = streamProfileCard.left + inset + index * (w + gap)
+            RectF(left, streamProfileCard.top + 52f * u, left + w, streamProfileCard.top + 121f * u)
+        }
         val mixerShader = panelShaderFor(mixer, 0xFF151014.toInt())
         val moat = RectF(
             mixer.left - 44f * u, mixer.top - 44f * u,
@@ -558,6 +567,7 @@ class DashboardView(context: Context) : View(context) {
         drawDeckRail(c, g, u)
         drawDeckMixer(c, g, u)
         drawDeckRight(c, g, u, pc)
+        if (streamProfileAvailable) drawStreamProfiles(c, g, u)
     }
 
     private fun drawPhotoGlyph(c: Canvas, cx: Float, cy: Float, size: Float, color: Int) {
@@ -627,14 +637,9 @@ class DashboardView(context: Context) : View(context) {
         }
         Art.textC(
             c, heroAppFit,
-            hero.centerX(), iconCy + 132f * u, 54f * u,
+            hero.centerX(), iconCy + 144f * u, 54f * u,
             if (app != null) Palette.ON_GRADIENT else Palette.ON_GRADIENT_FAINT,
             Fonts.semi, Paint.Align.CENTER, -0.02f
-        )
-        Art.textC(
-            c, "FOCUSED FOREGROUND APP",
-            hero.centerX(), iconCy + 184f * u, 14f * u, Palette.ON_GRADIENT_DIM,
-            Fonts.mono, Paint.Align.CENTER, 0.12f
         )
 
         // Notch circular button (camera override)
@@ -892,10 +897,8 @@ class DashboardView(context: Context) : View(context) {
         val muted = AppState.masterMuted
         drawDeckKnob(c, g.masterKnob, u, muted)
         val x = card.left + 80f * u
-        val right = card.right - 28f * u
         val top = card.top
         Art.text(c, "MASTER AUDIO", x, top + 38f * u, 13.5f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
-        Art.text(c, "WINDOWS ENDPOINT", right, top + 38f * u, 10.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.08f)
         Art.text(c, if (known) pctText[vol.coerceIn(0, 100)] else "--%", x - 2f * u, top + 112f * u, 54f * u,
             if (muted) Palette.TEXT_DIM else Palette.TEXT, Fonts.semi, spacing = -0.02f)
         val mcx = g.masterMuteCx
@@ -927,6 +930,58 @@ class DashboardView(context: Context) : View(context) {
             trackShader = g.masterTrackShader, fillShader = g.masterFillShader)
     }
 
+    private val streamProfileNames = arrayOf("Normal", "Fluidity Preferred", "Quality Preferred")
+    private val streamProfileValues = arrayOf("normal", "fluidity", "quality")
+    private var selectedStreamProfile = 0
+    private var streamProfileAvailable = false
+    private var streamProfileLite = false
+    private var lastStreamDescription = "Last stream  N/A"
+    private var lastStreamBitrate = "Measured bitrate  N/A"
+
+    fun clearStreamProfile() {
+        updateStreamProfile(0, false, false, 0, 0, 0, 0, 0)
+    }
+
+    fun updateStreamProfile(selected: Int, lite: Boolean, available: Boolean, width: Int, height: Int,
+                            fps: Int, targetMbps: Int, measuredMbpsX100: Int) {
+        selectedStreamProfile = selected
+        streamProfileAvailable = available
+        streamProfileLite = lite
+        lastStreamDescription = if (width > 0 && height > 0 && fps > 0 && targetMbps > 0) {
+            "Last  ${width}×${height} · ${fps} fps · ${targetMbps} Mbps target"
+        } else "Last stream  N/A"
+        lastStreamBitrate = if (measuredMbpsX100 > 0) {
+            String.format(Locale.US, "Measured  %.2f Mbps", measuredMbpsX100 / 100.0)
+        } else "Measured bitrate  N/A"
+        invalidate()
+    }
+
+    private fun drawStreamProfiles(c: Canvas, g: DeckGeo, u: Float) {
+        val card = g.streamProfileCard
+        Art.panel(c, card, 34f * u, u, 0xFF28151C.toInt(), 0xFF1A1418.toInt())
+        val left = card.left + 24f * u
+        val top = card.top
+        Art.text(c, if (streamProfileLite) "AC PROFILE · USB2 LITE ACTIVE" else "STREAM PROFILE",
+            left, top + 34f * u, 15.5f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.08f)
+        for (i in streamProfileNames.indices) {
+            val r = g.streamProfileButtons[i]
+            val name = streamProfileNames[i]
+            val key = "stream-profile-$i"
+            val selected = selectedStreamProfile == i
+            val pressed = pOf(key) > 0.05f
+            val fill = if (selected) Palette.BURGUNDY else 0xFF171114.toInt()
+            Art.inset(c, r, 16f * u, u, fill, if (pressed || selected) Palette.ACCENT_BRIGHT else Palette.LINE_SOFT)
+            Art.textC(c, name, r.centerX(), r.centerY(), 13.5f * u,
+                if (selected) Palette.TEXT else Palette.TEXT_DIM, Fonts.semi, Paint.Align.CENTER)
+            hits.add(Hit(K_BTN, key, r, op = "stream_profile",
+                args = """{"profile":"${streamProfileValues[i]}"}""", label = name))
+        }
+        Art.text(c, lastStreamDescription, left, top + 153f * u, 14f * u, Palette.TEXT, Fonts.mono)
+        Art.text(c, lastStreamBitrate, left, top + 179f * u, 14f * u, Palette.TEXT_DIM, Fonts.mono)
+        Art.text(c, if (streamProfileLite) "USB2 Lite  1920×1200 · 60 fps" else "Tap a profile to apply and open Display",
+            left, top + 215f * u, 13.5f * u, Palette.TEXT_DIM, Fonts.mono)
+    }
+
     private fun drawDeckDisplay(c: Canvas, g: DeckGeo, u: Float) {
         val card = g.card2
         Art.panel(c, card, 52f * u, u, 0xFF20181C.toInt(), 0xFF1A1418.toInt(), g.card2Shader)
@@ -934,10 +989,8 @@ class DashboardView(context: Context) : View(context) {
         val immOn = AppState.immersive
         drawDeckKnob(c, g.displayKnob, u, lockOn || immOn)
         val x = card.left + 80f * u
-        val right = card.right - 28f * u
         val top = card.top
         Art.text(c, "DISPLAY", x, top + 36f * u, 13.5f * u, Palette.TEXT_DIM, Fonts.monoMedium, spacing = 0.14f)
-        Art.text(c, "PC CONTROLS", right, top + 36f * u, 10.5f * u, Palette.TEXT_FAINT, Fonts.mono, Paint.Align.RIGHT, 0.08f)
 
         val lockR = g.lockRect
         val immR = g.immRect
@@ -991,7 +1044,6 @@ class DashboardView(context: Context) : View(context) {
         val right = card.right - 28f * u
         val top = card.top
         Art.text(c, "TABLET", x, top + 38f * u, 13.5f * u, deckInkDim, Fonts.monoMedium, spacing = 0.14f)
-        Art.text(c, "PANEL", right, top + 38f * u, 10.5f * u, deckInkDim, Fonts.mono, Paint.Align.RIGHT, 0.08f)
 
         val bright = if (dragKind == 2) dragVal else AppState.tabletBrightness
         Art.text(c, pctText[bright.coerceIn(0, 100)], x - 2f * u, top + 104f * u, 46f * u, deckInk, Fonts.semi, spacing = -0.02f)

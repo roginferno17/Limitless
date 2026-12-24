@@ -2,6 +2,30 @@
 
 Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in BENCHMARKS.md / PROGRESS.md).
 
+## December 20 Deck mouse follow-up
+
+- [x] Reproduce a missed PC mouse profile click with Fluidity active.
+- [x] Map Deck clicks and cursor positions using the same stream coordinates and preserve the gesture target.
+- [x] Switch to Quality and back to Fluidity with the PC mouse on the tablet. Verify both through the tablet decoder acknowledgment.
+
+## December 20 live profile and drag follow-up
+
+- [x] Verify the user-reported Quality session against the encoder and actual tablet decoding.
+- [x] Apply AC choices from the Deck in one tap and report the tablet-acknowledged settings. Keep the battery override.
+- [x] Measure native window drags wholly within the VDD before and after the pointer and capture changes.
+- [ ] Verify a native cross-monitor drag and matched game frame-time impact.
+
+## December 20 Intel stream recovery [~]
+
+- [x] Save the original Windows and tablet builds and audit the accumulated Intel streaming changes.
+- [x] Restore pooled D3D11 hardware input and FIFO decoder output. Record separate host capture, encoded send, decoder handoff, and SDR GL latch measurements.
+- [x] Exercise manual Deck profile choices on the hardware encoder and preserve Windows monitor geometry across AC profile changes.
+- [x] Compare SDR GL, diagnostic native SDR, and HDR under the same motion scene. The final GL run latched about 119–120 images/s with the animated wallpaper paused.
+- [ ] Meet the 10 ms p95 send-gap target and verify native cross-monitor drags, rotation, and physical panel presentation.
+- [x] Verify forced USB2 Lite at 1920×1200, 60 fps and 10 Mbps via hardware H.264, with separate host and panel readings.
+- [ ] Verify physical AC disconnect/reconnect.
+- [ ] Complete three matched PresentMon game runs per condition.
+
 ## Phase 0 — Prep & docs `[x]`
 - [x] Repo, git, docs set, protocol spec v1
 - [x] Environment verified; device guard policy; approvals recorded
@@ -100,6 +124,7 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [ ] Editable grid/layouts/profiles, pointer bridge for non-video modes (pointer bridge still future work)
 
 ## Phase 9 — Limitless Island `[~]`
+- [~] Dynamic / Keybind invocation: Windows settings, bundled app update, and live shortcut toggling verified. Cursor-entry-and-retreat dismissal remains to be checked on-device.
 - [x] Invisible overlay; cursor-hover activation zone (250 ms) + touch tap activation; glass pill morph animation; 4 mode tabs + 5 quick actions; status line; reports bounds; host `WH_MOUSE_LL` click suppression + forwarded clicks; auto-collapse after cursor leaves / 9 s touch idle
 - [x] Island available in every mode (session 23): cursor hover to top-center zone + host click interception/forwarding works over Secondary Display, Six Eyes, Control Deck and Hybrid (`MainActivity` feeds host cursor to `IslandView` in all modes; host hook installed whenever connected + expanded, including native modes with video stopped); verified hover-open and mode-tab clicks from Six Eyes/Deck/Hybrid -> Display (2026-12-15)
 - [x] Island stays expanded after any button/tab press while cursor remains over the panel (session 27): removed forced `collapseNow()` from `activate()`; cursor-leave dismiss timer (400 ms), outside tap, and 9 s touch idle still collapse; consecutive quick actions and mode switches work without reopening (verified 2026-12-15)
@@ -111,6 +136,8 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done (evidence in
 - [ ] Pin, hotkey activation, configurable zone geometry UI, accidental-activation protection during games, full hotkey set
 
 ## Phase 10 — Full optimization `[~]`
+- [~] Intel Iris Xe route: Intel-owned VDD, GPU sample pool, live AC HEVC and simulated battery H.264 verified. Physical plug/unplug, sustained soak and game frame-time A/B remain open.
+- [~] Gaming workload: 1600×1000 preset and Lite repeat-frame NV12 reuse implemented. A/B game frame times, tablet cadence, and Intel-owned VDD capture with 120 Hz hardware encoding remain open.
 - [x] Host pipeline/CPU/latency optimization + Android overlay/frame-buffer allocation optimization (BENCHMARKS §3.1)
 - [x] Adaptive bitrate/quality ladder (bitrate adapts before frame-rate pressure) — BENCHMARKS §4
 - [x] D3D11 zero-copy NVENC pipeline (VideoProcessor BGRA→NV12 + DIRECTX input) — BENCHMARKS §3.2
