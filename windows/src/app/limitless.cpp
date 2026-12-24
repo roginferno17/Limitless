@@ -5727,49 +5727,14 @@ static void enqueueTouchFrame(TouchFrame&& frame) {
     SetEvent(g_touchWakeEvent);
 }
 
-static bool screenPointOnTablet(POINT pt);
-
-// Windows hides the pointer during touch input, and a touch on an app without touch support also moves it
-// there. Put it back where it was on the laptop. Only real movement makes Windows show it again.
-static void restoreLaptopPointer(POINT home) {
-    POINT cur{};
-    if (GetCursorPos(&cur) && screenPointOnTablet(cur)) SetCursorPos(home.x, home.y);
-    else home = cur; // the user moved the mouse meanwhile
-    CURSORINFO ci{sizeof(ci)};
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SUPPRESSED)) return;
-    INPUT in[2]{};
-    in[0].type = in[1].type = INPUT_MOUSE;
-    in[0].mi.dwFlags = in[1].mi.dwFlags = MOUSEEVENTF_MOVE;
-    in[0].mi.dx = 1;
-    in[1].mi.dx = -1;
-    SendInput(2, in, sizeof(INPUT));
-}
-
 static void touchThread() {
     setCurrentThreadName(L"Touch");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    // Restore the pointer soon after the touch ends, then keep watching: Windows can hold back a tap on an
-    // app without touch support for about half a second before moving the pointer to it.
-    constexpr uint64_t kPointerRestoreNs = 120000000ULL;
-    constexpr uint64_t kPointerWatchNs = 1000000000ULL;
-    POINT laptopPointer{}, lastTouch{};
-    bool haveLaptopPointer = false, pointerRestored = false;
-    uint64_t touchEndNs = 0; // 0 = touching, or nothing to restore
     while (g_app.running.load()) {
         std::deque<TouchFrame> frames;
         {
             std::lock_guard<std::mutex> q(g_touchQueueMu);
             frames.swap(g_touchQueue);
-        }
-        if (!frames.empty()) {
-            POINT cur{};
-            if (GetCursorPos(&cur) && !screenPointOnTablet(cur)) {
-                laptopPointer = cur;
-                haveLaptopPointer = true;
-            } else if (!g_touchDown.load() && touchEndNs == 0) {
-                haveLaptopPointer = false; // the pointer was already on the tablet
-            }
-            for (const auto& f : frames) if (f.count > 0) touchMapPoint(f.pts[0].x, f.pts[0].y, lastTouch);
         }
         for (auto& f : frames) {
             std::lock_guard<std::mutex> dl(g_dlMu);
@@ -5815,28 +5780,6 @@ static void touchThread() {
                 DWORD dm = (DWORD)std::clamp<int64_t>(diffMs, 1, 100);
                 if (dm < waitMs) waitMs = dm;
             }
-            if (!haveLaptopPointer || g_touchDown.load() || g_clickPhase != 0 || !g_clickQueue.empty()) {
-                touchEndNs = 0;
-            } else if (touchEndNs == 0) {
-                touchEndNs = t;
-                pointerRestored = false;
-            }
-        }
-        if (touchEndNs != 0) {
-            const uint64_t age = nowNs() - touchEndNs;
-            if (!pointerRestored && age >= kPointerRestoreNs) {
-                restoreLaptopPointer(laptopPointer);
-                pointerRestored = true;
-            } else if (pointerRestored) {
-                POINT cur{};
-                if (GetCursorPos(&cur) && screenPointOnTablet(cur)) {
-                    // Only undo a jump to the touched spot, never the user's own mouse movement.
-                    if (std::abs(cur.x - lastTouch.x) <= 4 && std::abs(cur.y - lastTouch.y) <= 4) restoreLaptopPointer(laptopPointer);
-                    else haveLaptopPointer = false;
-                }
-            }
-            if (age >= kPointerWatchNs) haveLaptopPointer = false;
-            waitMs = std::min<DWORD>(waitMs, 30);
         }
         if (g_touchWakeEvent) WaitForSingleObject(g_touchWakeEvent, waitMs);
         else Sleep(waitMs);

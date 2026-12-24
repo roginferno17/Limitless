@@ -29,9 +29,8 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
   top-left of all screens combined, so every tablet touch landed on the laptop's right edge.
   `makeSyntheticTouchEx` now converts the position. Taps, drags and a long-press sent from the tablet all landed in the
   right place, and the user confirmed that touch works. Not tested: the tablet set to the right.
-  Follow-up: the laptop pointer vanished after a touch. Windows hides it, and older apps also pull it onto the tablet.
-  It is now put back after each touch. It still hides while a finger is down.
-  *Try:* leave the mouse on the laptop, touch the tablet, and check that the pointer returns to the same place.
+  The laptop pointer hides after a touch, which is normal Windows behaviour. **The user prefers it that way; do not
+  restore it.** A version that did was tried and removed.
 
 - [ ] **2. Taskbar click pulls a laptop app onto the tablet.** *Found.*
   Leftover feature, still running: the `tbPending` logic in `cursorSenderThread`, `armTabletTaskbarFromTouch`,
