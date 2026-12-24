@@ -120,7 +120,7 @@ object AppState {
         displayLockTarget = ""
         audioFxKnown = false
         masterKnown = false
-        screenOff = false
+        // screenOff stays: it is a tablet state, and MainActivity needs it to take the blackout down.
         touchLock = false
     }
 }

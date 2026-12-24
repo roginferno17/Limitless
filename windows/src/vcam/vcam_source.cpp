@@ -435,7 +435,7 @@ void MediaStream::fillFrame(BYTE* dst, uint32_t required, bool rgb32) {
         for (uint32_t x = 0; x < W; x++) {
             int c = yrow[x] - 16;
             if (c < 0) c = 0;
-            int d = 128, e = 128;
+            int d = 0, e = 0; // no frame yet: neutral colour
             if (uvrow) {
                 d = (int)uvrow[(x & ~1u)] - 128;
                 e = (int)uvrow[(x & ~1u) + 1] - 128;
@@ -452,7 +452,6 @@ void MediaStream::fillFrame(BYTE* dst, uint32_t required, bool rgb32) {
             orow[x * 4 + 3] = 255;
         }
     }
-    memcpy(dst, _rgb.data(), 0); // no-op; _rgb used as temp luma above; actual output written directly to dst
     (void)required;
 }
 

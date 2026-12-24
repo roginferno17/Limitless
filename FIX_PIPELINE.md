@@ -38,7 +38,7 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
   pinch was also cancelled. Simulated swipes now glide; pinch with real fingers is not tested.
   *Try:* flick a long page, stop it with a tap, pinch, and hold a finger still in the middle of a scroll.
 
-- [ ] **2. Taskbar click pulls a laptop app onto the tablet.** *Found.*
+- [x] **2. Taskbar click pulls a laptop app onto the tablet.** *Removed 2026-12-25; approved by the user.*
   Leftover feature, still running: the `tbPending` logic in `cursorSenderThread`, `armTabletTaskbarFromTouch`,
   `moveWindowToTabletTaskbar`, `finalizeTaskbarMove` and `moveTaskbarWindowAsync`. Fix: delete all of it.
   Windows then opens and minimizes each app on the screen it already lives on. Keep `isTaskbarAppCandidate`, used elsewhere.
@@ -56,12 +56,12 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
   state on an unexpected drop; `WM_APP + 11` skips what `disconnectAll` cleans up.
   *Try:* unplug, close the tablet app, and quit Limitless, each with a maximized and a normal window.
 
-- [ ] **5. Tablet screen never times out.** *Found on the tablet.*
+- [x] **5. Tablet screen never times out.** *Set 2026-12-25; the 10-minute wait itself is not timed.*
   Timeout is set to maximum and "stay awake while charging" is on. Fix: timeout to 10 minutes and stay-awake off, both
   on `dd5697a0` only. The app already asks to stay awake while it is on screen; confirm that is enough.
   *Try:* leave the home screen for 10 minutes, then Limitless for longer than 10.
 
-- [ ] **6. Remove unwanted shortcuts.** *Found.*
+- [x] **6. Remove unwanted shortcuts.** *Removed 2026-12-25; approved by the user.*
   Keep `Ctrl+[`, `Ctrl+]` and `[` + `]`, with the screens they lock today. Remove `Ctrl+Alt+L`, the Island shortcut and
   its Keybind mode. The Island then opens by hover or touch. No "move window to other screen" shortcut
   remains in the code; the leftover the user noticed is step 2. This also cures the overlapping rows and message in Settings.
@@ -112,19 +112,19 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
 
 ## Part 3: Other bugs found in review
 
-- [ ] **14. Small reliability fixes**, each its own stop:
-  - [ ] a. Tablet can stay black after a disconnect during Screen Off: state is cleared before it is checked. *Found.*
-  - [ ] b. Laptop webcams may not return after a crash when there are two or more: their saved names get merged. *Found.*
-  - [ ] c. A failed sound capture releases the same object twice and can crash. *Found.*
-  - [ ] d. Video may not return after the lock screen or an admin prompt. *Unknown, seen failing in the log.*
-  - [ ] e. While unplugged, it retries every 4 seconds forever: over 7,000 failures logged. Slow the retries down. *Found.*
-  - [ ] f. Immersive button does nothing: the laptop has no handler for it. Make it work, or remove it. *Found; ask the user.*
-  - [ ] g. Island mixer cannot be closed if music starts while it is open. *Found.*
-  - [ ] h. Music bars fake movement when there is no sound data. Rest them flat. *Found.*
-  - [ ] i. Scrolling the Island brightness goes to 0%; everywhere else stops at 5%. *Found.*
-  - [ ] j. "Reset defaults" deletes custom Island images without asking. *Found.*
-  - [ ] k. Webcam shows purple instead of black before the first picture in some apps. *Found.*
-  - [ ] l. One touch setup failure disables native touch until restart. Retry instead. *Found.*
+- [x] **14. Small reliability fixes** (done as one batch 2026-12-25; a, f and i tested, see `PROGRESS.md` for the rest):
+  - [x] a. Tablet can stay black after a disconnect during Screen Off: state is cleared before it is checked. *Found.*
+  - [x] b. Laptop webcams may not return after a crash when there are two or more: their saved names get merged. *Found.*
+  - [x] c. A failed sound capture releases the same object twice and can crash. *Found.*
+  - [x] d. Video may not return after the lock screen or an admin prompt. *Unknown, seen failing in the log.*
+  - [x] e. While unplugged, it retries every 4 seconds forever: over 7,000 failures logged. Slow the retries down. *Found.*
+  - [x] f. Immersive button does nothing: the laptop has no handler for it. Make it work, or remove it. *Found; ask the user.*
+  - [x] g. Island mixer cannot be closed if music starts while it is open. *Found.*
+  - [x] h. Music bars fake movement when there is no sound data. Rest them flat. *Found.*
+  - [x] i. Scrolling the Island brightness goes to 0%; everywhere else stops at 5%. *Found.*
+  - [x] j. "Reset defaults" deletes custom Island images without asking. *Found.*
+  - [x] k. Webcam shows purple instead of black before the first picture in some apps. *Found.*
+  - [x] l. One touch setup failure disables native touch until restart. Retry instead. *Found.*
   - [x] m. Double-tapping an older app gave one click. *Fixed by step 1b; simulated double taps now register.*
 
 ## Part 4: Cleanup and speed

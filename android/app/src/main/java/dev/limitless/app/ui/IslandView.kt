@@ -105,6 +105,8 @@ class IslandView(context: Context) : View(context) {
         durSec: Int
     ) {
         ditherHero.setSpotifyMedia(active, playbackState, artPending, title, artist, posSec, durSec)
+        // The mixer button is only there without music; don't strand an open mixer behind the player.
+        if (active && limitlessMixerOpen) toggleLimitlessMixer()
         val hwTarget = if (active) 1f else 0f
         if (!isOpen() && expand <= 0.01f) {
             limitlessHeroWidthFrac = hwTarget
@@ -1681,7 +1683,7 @@ class IslandView(context: Context) : View(context) {
             val delta = steps * 5
             limitlessPillRect(basePanel, 0, pillTmpRect)
             if (pillTmpRect.contains(x, y)) {
-                val v = (AppState.tabletBrightness + delta).coerceIn(0, 100)
+                val v = (AppState.tabletBrightness + delta).coerceIn(5, 100)
                 AppState.tabletBrightness = v
                 listener?.onTabletBrightness(v)
                 redraw()
@@ -2240,7 +2242,7 @@ class IslandView(context: Context) : View(context) {
             val active = when (b) {
                 0 -> AppState.audioToTablet
                 1 -> AppState.cameraOverride
-                else -> AppState.immersive
+                else -> false // Snip is a one-shot action
             }
             val customBtn = customPillBmps[2 + b]
             c.save()

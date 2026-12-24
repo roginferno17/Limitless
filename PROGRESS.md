@@ -1,5 +1,27 @@
 # PROGRESS.md — work log
 
+## 2026-12-25 — Batch of small fixes (fix pipeline steps 2, 5, 6 and 14)
+
+Tablet app 0.4.17 (versionCode 29), installed on `dd5697a0` by the packaged build.
+
+Tested on the real devices:
+- Taskbar: the Session 63 code that moved a laptop app to the tablet is gone. A minimized laptop window, tapped twice on the tablet taskbar, opened at its old place on the laptop and then minimized.
+- Shortcuts: only Lock Laptop, Lock Tablet and Lock Display Under Cursor remain. The first two were tested with simulated keys and the third by its action message, not by pressing the bracket keys. `Ctrl+Alt+L` is free for other apps. The Island shortcut and Keybind mode are gone. Settings rows no longer overlap.
+- Immersive: the host had no handler, and the tablet cleared the state on every telemetry packet. Both fixed. On hides the tablet taskbar and extends the work area from 1104 to 1200 rows; off restores both.
+- Screen Off no longer leaves the tablet black after the connection drops (tested by closing the host).
+- Island brightness stops at 5%, enforced where brightness is applied (tested by dragging, not with the wheel).
+- Tablet timeout is 600000 ms and stay-awake-while-charging is 0, both read back. The Limitless window still holds its keep-screen-on flag. The full 10-minute wait was not timed.
+
+Changed but not tested:
+- Lock screen and admin prompts: capture now waits for the desktop to come back instead of giving up after two tries.
+- Reconnect slows from 4 s to 10 s, then 30 s, while no tablet answers. Any USB change makes it quick again. Repeated identical errors are logged once.
+- Two or more laptop webcams are restored separately after a crash. The webcam shows black, not purple, before the first picture.
+- A failed sound capture no longer releases its client twice.
+- Touch setup is retried on a later first touch instead of staying off until restart.
+- The Island mixer closes when music starts. Music bars and bass rest flat without sound data. The Snip button no longer lights up with Immersive.
+- Reset Defaults asks before deleting custom Island pictures.
+- The app-name cache now works (it looked names up in one table and stored them in another).
+
 ## 2026-12-25 — Touch inertia, double tap and still fingers (fix pipeline step 1b)
 
 - Cause: lifts were injected as `INRANGE | INCONTACT | UP`. Windows accepted the call but ignored the lift, then timed the contact out 500 ms after the last sample. Lift speed was therefore 0 and no inertia started. Lifts now use `POINTER_FLAG_UP` alone.

@@ -103,7 +103,6 @@ object PcTelemetryStore {
             }
             val audioMaster = audio?.int("master")
             val audioMuted = audio?.bool("muted")
-            val immersive = o.bool("immersive") ?: false
             val lockActive = lock?.bool("active") ?: false
             val lockTarget = lock?.str("target")
 
@@ -128,7 +127,6 @@ object PcTelemetryStore {
                 AppState.masterKnown = true
             }
             if (audioMuted != null) AppState.masterMuted = audioMuted
-            AppState.immersive = immersive
             AppState.displayLockActive = lockActive
             AppState.displayLockTarget = lockTarget.orEmpty()
         } catch (_: Throwable) {

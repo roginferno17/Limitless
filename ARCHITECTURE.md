@@ -207,7 +207,7 @@ The default route on this laptop requires the signed VDD output to belong to Iri
 
 ## 7. Input, cursor, Island
 
-Windows Settings offers one active Island invocation mode. Dynamic accepts cursor hover and tablet touch as before. Keybind registers the chosen Windows shortcut (default Ctrl+Alt+I) and ignores automatic opening. A shortcut-opened Island stays open until the same shortcut is pressed again or the host cursor enters and then leaves the activation zone and panel. Settings persist the mode and shortcut and send the mode with IslandConfig on apply and reconnect.
+The Island opens by cursor hover or tablet touch. The shortcut-only Keybind mode was removed on 2026-12-25.
 
 - Cursor: host polls `GetCursorPos` and `GetCursorInfo` every 4 ms (high-res waitable timer, 250 Hz) and sends `CursorState{x,y,visible,shape}`
   on change (position/visibility/shape) in VDD-local px while connected in **every mode**. In normal Display mode
@@ -223,8 +223,7 @@ Windows Settings offers one active Island invocation mode. Dynamic accepts curso
   classic caption hold with mouse capture), the host suppresses the overlay via documented `GetGUIThreadInfo` /
   `GetTitleBarInfo` polling for the loop plus a 70 ms drain grace (Session 69), so only the captured cursor (moving in
   lockstep with the dragged window) is visible; the GL overlay is restored when the drag ends. `cursorSenderThread`
-  additionally implements the Session 63 tablet-taskbar
-  activation handoff and Session 65 focused-tablet-window z-order promotion: when the foreground app's top-level
+  additionally implements the Session 65 focused-tablet-window z-order promotion: when the foreground app's top-level
   window is centered on the Tablet monitor and a visible normal app window with `WS_EX_TOPMOST` overlaps both the
   window and Tablet monitor, it promotes the focused window with documented `SetWindowPos(HWND_TOPMOST,
   SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER)` and demotes it back to `HWND_NOTOPMOST` on focus loss,
@@ -253,8 +252,7 @@ Windows Settings offers one active Island invocation mode. Dynamic accepts curso
     rect, and released on UP/CANCEL/lock target/mode/stream/Island/teardown changes.
   - 1 finger: `SinglePending` injects a native DOWN+UPDATE once motion reaches 3-DIP pan slop and forwards native
     UPDATEs (Windows/Chromium native pan and kinetic scrolling; no mouse left-drag so text is not selected); release
-    without pan commits a native DOWN+UP tap (tablet taskbar taps arm `armTabletTaskbarFromTouch` before the tap so the
-    activation handoff still sees the previous foreground app); 500 ms stationary hold queues a right click at the touch
+    without pan commits a native DOWN+UP tap; 500 ms stationary hold queues a right click at the touch
     point (`SetCursorPos` + queued `SendInput` settle/hold).
   - 2 fingers: `TwoPending` waits for a 4% span change (native pinch: injects both contacts DOWN+UPDATE) or 3-DIP
     centroid pan (injects only the primary contact so two-finger parallel drag scrolls smoothly through native
@@ -280,12 +278,11 @@ Windows Settings offers one active Island invocation mode. Dynamic accepts curso
   restores the clip if Windows/another app releases or narrows it, and remembers the last in-lock cursor position so a
   synthetic-touch promotion or other programmatic jump is restored to where the cursor was rather than dragged to an
   edge). In-flight tablet touch injection is released whenever the lock target changes or releases. Display lock
-  global hotkeys: Display Lock toggle/unlock (default `Ctrl+Alt+L`, `displayLockKey`) locks the display under the
-  cursor when unlocked and unlocks when locked; Lock Laptop (default `Ctrl+[`, `lockLaptopKey`) toggles the
+  global hotkeys: Lock Laptop (default `Ctrl+[`, `lockLaptopKey`) toggles the
   Laptop/primary lock; Lock Tablet (default `Ctrl+]`, `lockTabletKey`) toggles the Tablet/VDD lock; Lock Display
   Under Cursor defaults to the `[ + ]` bracket chord (both bracket keys held, 4 ms `GetAsyncKeyState` polling in the
   cursor-sender thread, no keyboard hook, modifiers excluded) and can be changed to any registered combo (`lockCursorKey`,
-  which disables the chord polling and uses `kDisplayLockChordHotkeyId`). All four shortcuts are editable in the host
+  which disables the chord polling and uses `kDisplayLockChordHotkeyId`). All three shortcuts are editable in the host
   Settings screen (see "Host Settings / keybind editor" below). Lock state updates, cursor moves and the watchdog are
   serialized so target switches cannot be overwritten by the old rect. Host UI has a DISPLAY LOCK row
   (`LAPTOP`/`TABLET` buttons, disabled while locked; hint lists the current labels); tablet Deck / Island `LOCK` uses
@@ -294,15 +291,15 @@ Windows Settings offers one active Island invocation mode. Dynamic accepts curso
   stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host exit, or if the locked display
   disappears (`WM_DISPLAYCHANGE`).
 - **Host Settings / keybind editor (Session 45)**: the Direct2D host console has a `SETTINGS` pill beside the primary
-  CTA; it opens a `HOST CONSOLE / SETTINGS` screen (`KEYBINDS`) listing all four global shortcuts (Display Lock Toggle, Lock Laptop Display,
+  CTA; it opens a `HOST CONSOLE / SETTINGS` screen (`KEYBINDS`) listing all three global shortcuts (Lock Laptop Display,
   Lock Tablet Display, Lock Display Under Cursor; Session 56 removed Window Teleport). Clicking a row enters
   recording mode (`PRESS KEYS...`, accent row border); the next non-modifier key plus held Ctrl/Alt/Shift/Win is
   normalized (`formatHotkeySpec`) and validated (`parseHotkeySpec`; F1-F24 may be used alone, otherwise a modifier is
   required; bracket/punctuation keys supported; duplicates rejected). Esc or focus loss cancels. `RESET DEFAULTS`
-  reloads defaults into the editor; `SAVE & APPLY` validates all four, unregisters current registrations, registers
+  reloads defaults into the editor; `SAVE & APPLY` validates all three, unregisters current registrations, registers
   all new ones atomically (`applyKeybindSpecs`; rolls back previous hotkeys and shows an error if a shortcut is busy),
   updates runtime labels/ok flags (`g_kbLabel`, `g_kbOk`, `g_kbChordMode`) and persists normalized strings to
-  `HKCU\Software\Limitless` (`displayLockKey`, `lockLaptopKey`, `lockTabletKey`, `lockCursorKey`);
+  `HKCU\Software\Limitless` (`lockLaptopKey`, `lockTabletKey`, `lockCursorKey`);
   the legacy `teleportHotkey` value is ignored and left untouched (Session 56).
   Startup (`registerStartupKeybinds`) loads these values, falls back per binding to defaults if invalid/busy, and logs
   each registration. `BACK` returns to the console; display-lock hints/messages and footer keybind labels read
@@ -327,18 +324,8 @@ Windows Settings offers one active Island invocation mode. Dynamic accepts curso
   are gone). Windows owns placement, minimize/restore, Show Desktop and DPI transitions natively; the touch
   gesture engine still sends standard `Win+D` on 3-finger swipe down. Display Lock, Immersive Mode, audio,
   camera, Auto Lite/Power Sync and touch gestures are unchanged.
-- **Tablet taskbar activation handoff (Session 63)**: Windows natively focuses an app's existing window on
-  whichever display owns it, so clicking a running app's tablet-taskbar icon while its window sits on the Laptop
-  appeared to do nothing on the Tablet. Without any hook or UIA, `cursorSenderThread` recognizes left-button
-  clicks whose down/up occurred on the Tablet's visible `Shell_SecondaryTrayWnd` rect (physical mouse or the
-  queued synthetic touch click; display-locked-away touches arm the same path from the touch thread), captures the
-  pre-click foreground handle/minimized state and input epoch, and watches foreground activation for up to 2.5 s.
-  If the shell activates or launches a normal app window on another display (not the pre-click window, not a
-  minimized-toggle fallback, not shell/Start/Search/taskbar/flyouts, not already on Tablet), a detached worker
-  moves it to the Tablet: windowed windows keep their relative position/physical size via `SetWindowPos` (with a
-  ~120 ms post-DPI refinement pass if the app rescaled itself on `WM_DPICHANGED`), maximized windows are restored,
-  moved and maximized on the Tablet. Start/Search/shell overlays, empty taskbar clicks, already-on-Tablet apps and
-  taskbar-toggle minimize clicks leave all windows untouched; logging is `taskbar open: ...`.
+- **Tablet taskbar (2026-12-25)**: the Session 63 handoff that moved laptop windows to the tablet was removed. Windows
+  opens and minimizes each app on the display it already lives on.
 - **Immersive Mode (Session 50 full work-area fix)**: host `immersive {}` hides every `Shell_SecondaryTrayWnd` on the
   Tablet/VDD monitor AND expands that monitor's work area to the full monitor rect via
   `SystemParametersInfoW(SPI_SETWORKAREA, 0, &monitorRect, 0)` (no SENDCHANGE so Explorer does not re-assert the

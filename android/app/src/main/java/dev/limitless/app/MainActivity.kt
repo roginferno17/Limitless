@@ -283,7 +283,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     }
 
     private fun applyTabletBrightness(pct: Int) {
-        val v = pct.coerceIn(0, 100)
+        val v = pct.coerceIn(5, 100)
         val screenVal = 0.02f + 0.98f * (v / 100f)
         try {
             AppState.tabletBrightness = v

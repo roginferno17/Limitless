@@ -13,7 +13,7 @@ Legend: **[V]** verified by measurement on this hardware · **[R]** reported/doc
 | Display | 11" IPS 2560×1600, modes: mode 1 = 120 Hz, mode 2 = 60 Hz; native 120 Hz active |
 | Port | USB-C **2.0 only** (no DP Alt Mode), PD 3.0 sink, 33 W max from PD brick |
 | Battery | 8720 mAh Li-poly; currently charging on lower Type-C (see §4) |
-| Current OS tweaks (pre-project, keep) | `screen_off_timeout=2147483647`, animations 1.0, `wifi_scan_always_enabled=0`, `ble_scan_always_enabled=0`, `adaptive_battery_management_enabled=1`, debloated packages (FC Mobile, GPay, Assistant, Arrow Puzzle, Safety, Stremio, Contacts, GlideX, Google app, Hotword enrollment, MSA, MIUI Analytics, GetApps/discover, MTB, MiMirror, Joyose, Wellbeing, AdServices) — all restorable with `cmd package install-existing --user 0 <pkg>` |
+| Current OS tweaks (pre-project, keep) | `screen_off_timeout=600000` and `stay_on_while_plugged_in=0` (changed 2026-12-25 at the user's request; were 2147483647 and 7), animations 1.0, `wifi_scan_always_enabled=0`, `ble_scan_always_enabled=0`, `adaptive_battery_management_enabled=1`, debloated packages (FC Mobile, GPay, Assistant, Arrow Puzzle, Safety, Stremio, Contacts, GlideX, Google app, Hotword enrollment, MSA, MIUI Analytics, GetApps/discover, MTB, MiMirror, Joyose, Wellbeing, AdServices) — all restorable with `cmd package install-existing --user 0 <pkg>` |
 
 ### Laptop — ASUS TUF Gaming F15 FX507ZV4 **[V]**
 | Item | Value |

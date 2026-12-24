@@ -20,7 +20,6 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.hypot
@@ -731,11 +730,7 @@ internal class DitherMusicHero {
         }
 
         val bassTarget = if (playingNow) {
-            if (now - lastSpectrumMs < 350L) liveBass
-            else {
-                val t = now / 1000f
-                (0.45f + 0.35f * sin(t * 2.4f) * cos(t * 1.35f) + 0.20f * sin(t * 5.1f)).coerceIn(0f, 1f)
-            }
+            if (now - lastSpectrumMs < 350L) liveBass else 0f // no sound data: stay still
         } else 0f
         smoothedBass += (bassTarget - smoothedBass) * min(1f, dt * 14f)
 
@@ -1065,25 +1060,16 @@ internal class DitherMusicHero {
         val progress = if (durSec > 0) (smoothPosSec / durSec).coerceIn(0f, 1f) else 0f
         val playheadCol = progress * (EQ_COLS - 1)
         val hasSpectrum = playingNow && (now - lastSpectrumMs) < 350L
-        val tSec = now / 1000f
         val steps = if (dt > 0.016f) 2 else 1
         val hDt = dt / steps
 
         for (cIdx in 0 until EQ_COLS) {
             val d = abs(cIdx - playheadCol)
             val env = if (d < 23f) exp(-(d / 12.5f).pow(4)) else 0f
-            val target = if (playingNow && env > 0.008f) {
-                val raw = if (hasSpectrum) {
-                    val bA = (cIdx * 7) % 24
-                    val bB = (cIdx * 13 + 5) % 24
-                    max(0.08f, liveBands[bA] * 0.72f + liveBands[bB] * 0.28f)
-                } else {
-                    val wave = 0.42f +
-                        0.28f * sin(tSec * 4.3f + cIdx * 0.42f) +
-                        0.18f * cos(tSec * 7.1f - cIdx * 0.73f) +
-                        0.12f * sin(tSec * 11.7f + cIdx * 1.11f)
-                    wave.coerceIn(0.10f, 0.94f)
-                }
+            val target = if (hasSpectrum && env > 0.008f) {
+                val bA = (cIdx * 7) % 24
+                val bB = (cIdx * 13 + 5) % 24
+                val raw = max(0.08f, liveBands[bA] * 0.72f + liveBands[bB] * 0.28f)
                 raw * env * 0.86f * MAX_EQ_ROWS
             } else 0f
 

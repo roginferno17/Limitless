@@ -25,9 +25,7 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    `Shell_SecondaryTrayWnd` secondary taskbar on the Tablet/VDD monitor; restored on off/disconnect/control loss/host
    exit). There is **no** generic shell/command execution RPC.
    Hotkeys are sent as `SendInput` virtual-key combos from a fixed allowlist (modifier + single key). Global hotkeys
-   registered by the host: Display Lock (`Ctrl+Alt+L` configurable via `HKCU\Software\Limitless\displayLockKey`,
-   `Ctrl+[`, `Ctrl+]`) and Window Teleport (`Ctrl+Alt+T` configurable via `HKCU\Software\Limitless\teleportHotkey` with
-   safe fallbacks); all use `RegisterHotKey` or documented `GetAsyncKeyState` polling, never a keyboard hook.
+   registered by the host: Lock Laptop (`Ctrl+[`), Lock Tablet (`Ctrl+]`) and Lock Display Under Cursor (`[ + ]`), all configurable; they use `RegisterHotKey` or documented `GetAsyncKeyState` polling, never a keyboard hook.
 5. **No code injection** into games or other processes; no DLL loading into foreign processes; no kernel driver
    of our own. Hooks used by Island live only inside our process and only while Island is expanded (plus the paired
    right-button release immediately after a right-click dismiss; the hook is removed on release/disconnect/exit);
@@ -36,14 +34,10 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    swallowed/forwarded as schema-fixed Island pointer events and its release is captured even outside the panel so
    slider drags cannot stick; wheel notches over the panel are swallowed and forwarded as the schema-fixed `IslandScroll`
    message (type 19); cursor movement drives slider drag via the normal cursor stream. Display Lock uses
-   documented `ClipCursor` + global `RegisterHotKey` combos (default Ctrl+Alt+L toggle/unlock, configurable via registry;
+   documented `ClipCursor` + global `RegisterHotKey` combos (configurable;
    Ctrl+[ toggles Laptop; Ctrl+] toggles Tablet) and detects the `[ + ]` current-display toggle chord via documented
    `GetAsyncKeyState` polling in the existing 4 ms cursor thread (no keyboard hook).
-   Per-display app placement uses documented Win32 polling/window-placement APIs (`GetAsyncKeyState`, `EnumWindows`,
-   `GetWindowRect`, `SetWindowPos`/`SetWindowPlacement`) plus a read-only UI Automation (`IUIAutomation`) descendant
-   query of the shell taskbar window (`Shell_TrayWnd`/`Shell_SecondaryTrayWnd`) to identify the clicked taskbar button;
-   it adds no hooks or injection, runs at the host's own integrity, and cannot move elevated windows (Windows UIPI) —
-   those stay OS-placed and the failure is logged. Escape-key cancellation for overlay dismissals uses the existing
+   The host does not move windows between displays (removed 2026-12-25). Escape-key cancellation for overlay dismissals uses the existing
    4 ms cursor thread's documented `GetAsyncKeyState` polling (including the pressed-since-last-poll bit; no keyboard
    hook).
    Display-centered Win+D likewise uses only documented polling/window APIs: a dedicated 2 ms `GetAsyncKeyState`

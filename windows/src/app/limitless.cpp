@@ -165,9 +165,10 @@ struct AppState {
     std::atomic<LONG> tabletScreenRect[4]; // left, top, right, bottom in virtual screen coords
     std::string adbPath;
 } g_app;
-static const int kTabletAppVersionCode = 28; // bundled APK versionCode (auto-install/update on launch)
+static const int kTabletAppVersionCode = 29; // bundled APK versionCode (auto-install/update on launch)
 static std::atomic<bool> g_autoLaunchDesired{false}; // auto-connect/relaunch until user explicitly stops
 static std::atomic<uint64_t> g_lastAutoLaunchAttemptMs{0};
+static std::atomic<int> g_autoLaunchTries{0}; // attempts since the last connection or USB change
 static std::atomic<bool> g_lastLaunchFailed{false};
 
 // control socket (for writes from any thread)
@@ -336,7 +337,7 @@ static SOCKET connectChannel(int port, uint8_t channel, uint32_t token, int maxA
             putU16(hs + 4, 1);
             hs[6] = channel;
             putU32(hs + 8, token);
-            memcpy(hs + 12, "0.4.16", 7);
+            memcpy(hs + 12, "0.4.17", 7);
             uint8_t ack[12] = {};
             if (sendAll(s, hs, 28) && recvAll(s, ack, 12) && getU32(ack) == 0x414B544Cu && ack[6] == 0) {
                 DWORD rto0 = 0;
@@ -521,14 +522,7 @@ static void saveAutoLiteMode(int enabled) {
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"autoLiteMode", REG_DWORD, &v, sizeof(v));
 }
 
-static std::atomic<bool> g_islandKeybindEnabled{false};
 static std::atomic<int> g_islandStyle{0}; // 0 = Dynamic, 1 = Limitless
-
-static bool loadIslandKeybindMode() {
-    DWORD value = 0, size = sizeof(value);
-    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"islandKeybindMode",
-                       RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS && value == 1;
-}
 
 static int loadIslandStyle() {
     DWORD value = 0, size = sizeof(value);
@@ -566,7 +560,7 @@ static void sendIslandConfig() {
     putU16(ic + 6, 250);  // hover ms
     putU16(ic + 8, 400);  // dismiss ms
     putU16(ic + 10, 220); // anim ms
-    ic[12] = g_islandKeybindEnabled.load() ? 1 : 0;
+    ic[12] = 0;           // reserved (was: open by shortcut only)
     ic[13] = (uint8_t)(g_islandStyle.load() == 1 ? 1 : 0);
     sendCtrl(6, ic, 16);
 }
@@ -855,8 +849,8 @@ static void applyPowerSync(const std::string& why, bool force) {
 }
 
 // ============================================================================ Display lock
-// Keeps the cursor on one display until the global unlock hotkey (default Ctrl+Alt+L, combo configurable
-// via HKCU\Software\Limitless\displayLockKey) is pressed. ClipCursor does the confinement; the cursor
+// Keeps the cursor on one display until the same lock shortcut, or the [ + ] chord, is pressed again.
+// ClipCursor does the confinement; the cursor
 // sender thread re-asserts it and clamps the pointer if Windows/another app releases the clip.
 struct DisplayTarget {
     std::string device;
@@ -878,7 +872,6 @@ static std::mutex g_dlMu;
 static DisplayLockState g_dl;
 static void releaseInjectedTouch();
 
-static constexpr int kDisplayLockHotkeyId = 0x4C44;          // configurable: display lock toggle / unlock
 static constexpr int kDisplayLockLaptopHotkeyId = 0x4C45;    // configurable: lock Laptop / primary
 static constexpr int kDisplayLockTabletHotkeyId = 0x4C46;    // configurable: lock Tablet / VDD
 static constexpr int kDisplayLockChordHotkeyId = 0x4C48;     // custom hotkey when Lock-under-cursor is not the [ + ] chord
@@ -887,13 +880,10 @@ static constexpr int kDisplayLockChordHotkeyId = 0x4C48;     // custom hotkey wh
 #endif
 
 // All configurable global keybinds (editable in host Settings, persisted under HKCU\Software\Limitless).
-static constexpr int KB_DISPLAY_LOCK = 0;
-static constexpr int KB_LOCK_LAPTOP = 1;
-static constexpr int KB_LOCK_TABLET = 2;
-static constexpr int KB_LOCK_CURSOR = 3;
-static constexpr int KB_ISLAND = 4;
-static constexpr int KB_COUNT = 5;
-static constexpr int kIslandHotkeyId = 0x4C49;
+static constexpr int KB_LOCK_LAPTOP = 0;
+static constexpr int KB_LOCK_TABLET = 1;
+static constexpr int KB_LOCK_CURSOR = 2;
+static constexpr int KB_COUNT = 3;
 struct KeybindDef {
     int id;
     const char* regName;
@@ -902,11 +892,9 @@ struct KeybindDef {
     const char* def;
 };
 static const KeybindDef kKeybindDefs[KB_COUNT] = {
-    {kDisplayLockHotkeyId, "displayLockKey", "DISPLAY LOCK TOGGLE", "Toggle display lock on the display under the cursor (also unlocks)", "Ctrl+Alt+L"},
     {kDisplayLockLaptopHotkeyId, "lockLaptopKey", "LOCK LAPTOP DISPLAY", "Clip the cursor to the Laptop / primary display", "Ctrl+["},
     {kDisplayLockTabletHotkeyId, "lockTabletKey", "LOCK TABLET DISPLAY", "Clip the cursor to the Tablet / VDD display", "Ctrl+]"},
     {kDisplayLockChordHotkeyId, "lockCursorKey", "LOCK DISPLAY UNDER CURSOR", "Default [ + ] bracket chord; click to record any other shortcut", "[ + ]"},
-    {kIslandHotkeyId, "islandKey", "TOGGLE LIMITLESS ISLAND", "Used in Keybind mode", "Ctrl+Alt+I"},
 };
 static std::mutex g_kbMu;
 static std::string g_kbLabel[KB_COUNT];
@@ -1116,25 +1104,16 @@ static bool parseKeybindSpec(const std::string& in, KeybindParsed& out) {
 static KeybindParsed g_polledKeybinds[KB_COUNT];
 static std::atomic<bool> g_polledKeybindActive[KB_COUNT]{};
 
-static bool parseHotkeySpec(const std::string& in, UINT& mods, UINT& vk, std::string& norm) {
-    KeybindParsed kp;
-    if (!parseKeybindSpec(in, kp)) return false;
-    mods = kp.mods;
-    vk = kp.vks[0];
-    norm = kp.norm;
-    return true;
-}
-
-static bool formatHotkeySpec(UINT mods, UINT vk, std::string& out) {
-    KeybindParsed kp;
-    if (!formatKeybindCombo(mods, {vk}, kp)) return false;
-    out = kp.norm;
-    return true;
-}
-
 static std::string keybindLabel(int i) {
     std::lock_guard<std::mutex> lk(g_kbMu);
     return (i >= 0 && i < KB_COUNT) ? g_kbLabel[i] : std::string();
+}
+
+// Shortcut that releases an active display lock: [ + ] releases any lock, so prefer it. -1 = none usable.
+static int unlockKeybind() {
+    static constexpr int kOrder[KB_COUNT] = {KB_LOCK_CURSOR, KB_LOCK_LAPTOP, KB_LOCK_TABLET};
+    for (int i : kOrder) if (g_kbOk[i].load()) return i;
+    return -1;
 }
 
 static std::string keybindSavedSpec(int i) {
@@ -1161,14 +1140,14 @@ static void unregisterKeybindIds(HWND hwnd) {
     for (int i = 0; i < KB_COUNT; i++) UnregisterHotKey(hwnd, kKeybindDefs[i].id);
 }
 
-static bool validateKeybindSpecs(const std::string specs[KB_COUNT], bool islandEnabled, KeybindParsed parsedOut[KB_COUNT], std::string& err) {
+static bool validateKeybindSpecs(const std::string specs[KB_COUNT], KeybindParsed parsedOut[KB_COUNT], std::string& err) {
     for (int i = 0; i < KB_COUNT; i++) {
         if (specs[i].empty()) { err = "Empty shortcut for " + std::string(kKeybindDefs[i].title); return false; }
         if (!parseKeybindSpec(specs[i], parsedOut[i])) {
             err = "Invalid shortcut: " + specs[i];
             return false;
         }
-        for (int j = 0; j < i && (i != KB_ISLAND || islandEnabled); j++) {
+        for (int j = 0; j < i; j++) {
             if (parsedOut[j].norm == parsedOut[i].norm) {
                 err = "Duplicate shortcut: " + parsedOut[i].norm;
                 return false;
@@ -1193,10 +1172,6 @@ static void registerStartupKeybinds(HWND hwnd) {
     bool chordMode = false;
     for (int i = 0; i < KB_COUNT; i++) g_polledKeybindActive[i].store(false);
     for (int i = 0; i < KB_COUNT; i++) {
-        if (i == KB_ISLAND && !g_islandKeybindEnabled.load()) {
-            labels[i] = parsed[i].norm;
-            continue;
-        }
         if (!parsed[i].isWin32Hotkey) {
             labels[i] = parsed[i].norm;
             ok[i] = true;
@@ -1251,9 +1226,9 @@ static void registerStartupKeybinds(HWND hwnd) {
 }
 
 // Validates, atomically re-registers all hotkeys/macros and persists them to the registry.
-static bool applyKeybindSpecs(HWND hwnd, const std::string newSpecs[KB_COUNT], bool islandEnabled, std::string& err) {
+static bool applyKeybindSpecs(HWND hwnd, const std::string newSpecs[KB_COUNT], std::string& err) {
     KeybindParsed parsed[KB_COUNT];
-    if (!validateKeybindSpecs(newSpecs, islandEnabled, parsed, err)) return false;
+    if (!validateKeybindSpecs(newSpecs, parsed, err)) return false;
     std::string oldSpecs[KB_COUNT];
     {
         std::lock_guard<std::mutex> lk(g_kbMu);
@@ -1262,7 +1237,7 @@ static bool applyKeybindSpecs(HWND hwnd, const std::string newSpecs[KB_COUNT], b
     unregisterKeybindIds(hwnd);
     bool success = true;
     for (int i = 0; i < KB_COUNT; i++) {
-        if (!parsed[i].isWin32Hotkey || (i == KB_ISLAND && !islandEnabled)) continue;
+        if (!parsed[i].isWin32Hotkey) continue;
         if (!RegisterHotKey(hwnd, kKeybindDefs[i].id, parsed[i].mods | MOD_NOREPEAT, parsed[i].vks[0])) {
             err = "Shortcut already in use: " + parsed[i].norm;
             success = false;
@@ -1273,9 +1248,9 @@ static bool applyKeybindSpecs(HWND hwnd, const std::string newSpecs[KB_COUNT], b
         unregisterKeybindIds(hwnd);
         KeybindParsed oldParsed[KB_COUNT];
         std::string derr;
-        if (validateKeybindSpecs(oldSpecs, g_islandKeybindEnabled.load(), oldParsed, derr)) {
+        if (validateKeybindSpecs(oldSpecs, oldParsed, derr)) {
             for (int i = 0; i < KB_COUNT; i++) {
-                if (oldParsed[i].isWin32Hotkey && (i != KB_ISLAND || g_islandKeybindEnabled.load())) {
+                if (oldParsed[i].isWin32Hotkey) {
                     RegisterHotKey(hwnd, kKeybindDefs[i].id, oldParsed[i].mods | MOD_NOREPEAT, oldParsed[i].vks[0]);
                 }
             }
@@ -1294,16 +1269,11 @@ static bool applyKeybindSpecs(HWND hwnd, const std::string newSpecs[KB_COUNT], b
         }
     }
     for (int i = 0; i < KB_COUNT; i++) {
-        bool enabled = (i != KB_ISLAND || islandEnabled);
-        g_kbOk[i].store(enabled);
-        g_polledKeybindActive[i].store(enabled && !parsed[i].isWin32Hotkey);
+        g_kbOk[i].store(true);
+        g_polledKeybindActive[i].store(!parsed[i].isWin32Hotkey);
     }
     g_kbChordMode.store(chordMode);
     for (int i = 0; i < KB_COUNT; i++) saveKeybindRegistry(kKeybindDefs[i].regName, savedSpecs[i]);
-    DWORD mode = islandEnabled ? 1 : 0;
-    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Limitless", L"islandKeybindMode", REG_DWORD, &mode, sizeof(mode));
-    g_islandKeybindEnabled.store(islandEnabled);
-    if (g_app.connected.load()) sendIslandConfig();
     llog("keybinds: saved and applied");
     return true;
 }
@@ -1718,7 +1688,7 @@ static void displayLockEnforce() {
 }
 
 static bool applyDisplayLock(const DisplayTarget& t, bool moveInto, const char* why, std::string& err) {
-    if (!g_kbOk[KB_DISPLAY_LOCK].load()) {
+    if (unlockKeybind() < 0) {
         err = "display lock unavailable: no unlock hotkey registered";
         return false;
     }
@@ -1761,7 +1731,7 @@ static bool applyDisplayLock(const DisplayTarget& t, bool moveInto, const char* 
     }
     llog(std::string("display lock: locked to ") + t.label + " (" + t.device + ") rect=" +
          std::to_string(r.left) + "," + std::to_string(r.top) + "-" + std::to_string(r.right) + "," + std::to_string(r.bottom) +
-         " by " + why + " hotkey=" + keybindLabel(KB_DISPLAY_LOCK));
+         " by " + why + " hotkey=" + keybindLabel(unlockKeybind()));
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
     return true;
 }
@@ -1805,14 +1775,6 @@ static bool lockCurrentDisplayAtCursor(const char* why) {
         return false;
     }
     return true;
-}
-
-static void handleDisplayLockHotkey() {
-    if (displayLockActive()) {
-        releaseDisplayLock("hotkey");
-        return;
-    }
-    lockCurrentDisplayAtCursor("hotkey");
 }
 
 // Ctrl+[: toggle Laptop / primary display lock (lock it, switch from another display, or unlock if already
@@ -1874,7 +1836,7 @@ static bool lockTabletFromDeck(std::string& msg) {
         label = g_dl.label;
     }
     if (active) {
-        msg = "display locked to " + label + " (" + keybindLabel(KB_DISPLAY_LOCK) + " to unlock)";
+        msg = "display locked to " + label + " (" + keybindLabel(unlockKeybind()) + " to unlock)";
         return false;
     }
     DisplayTarget t;
@@ -1887,7 +1849,7 @@ static bool lockTabletFromDeck(std::string& msg) {
         msg = err;
         return false;
     }
-    msg = "display locked to Tablet (" + keybindLabel(KB_DISPLAY_LOCK) + " to unlock)";
+    msg = "display locked to Tablet (" + keybindLabel(unlockKeybind()) + " to unlock)";
     return true;
 }
 
@@ -2634,9 +2596,9 @@ static std::string iconBase64ForExe(const std::wstring& fullPath) {
 }
 
 static std::string exeFriendlyName(const std::wstring& fullPath, const std::wstring& baseLower) {
+    static std::mutex cacheMu;
+    static std::unordered_map<std::wstring, std::string> cache;
     {
-        static std::mutex cacheMu;
-        static std::unordered_map<std::wstring, std::string> cache;
         std::lock_guard<std::mutex> lk(cacheMu);
         auto it = cache.find(fullPath);
         if (it != cache.end()) return it->second;
@@ -2674,8 +2636,6 @@ static std::string exeFriendlyName(const std::wstring& fullPath, const std::wstr
     }
     std::string out = utf8FromWide(desc);
     {
-        static std::mutex cacheMu;
-        static std::unordered_map<std::wstring, std::string> cache;
         std::lock_guard<std::mutex> lk(cacheMu);
         if (cache.size() > 96) cache.clear();
         cache[fullPath] = out;
@@ -3172,7 +3132,6 @@ static bool audioOpenProcessLoopback(AudioCap& cap, std::string& err) {
     hr = client->GetService(IID_PPV_ARGS(&capture));
     if (FAILED(hr) || !capture) {
         err = "process loopback capture service failed (" + std::to_string((int)hr) + ")";
-        client->Release();
         CoTaskMemFree(cap.mix);
         cap.mix = nullptr;
         return false;
@@ -3548,7 +3507,6 @@ static std::string camReadBackup() {
     buf[(sizeof(buf) / sizeof(buf[0])) - 1] = 0;
     std::string out;
     for (wchar_t c : std::wstring(buf)) {
-        if (c == L'\r' || c == L'\n') continue;
         if (c < 128) out.push_back((char)c);
     }
     return camNormalizeIds(out);
@@ -4028,14 +3986,11 @@ struct TouchEngineState {
     // Locked-away synthetic touch pointer path (cursor/clip untouched).
     bool synthDown = false;
     int synthPointerId = -1;
-    bool synthDeviceTried = false;
+    uint64_t synthRetryNs = 0; // next time a failed device creation may be retried
     bool synthFailureLogged = false;
     bool synthActiveLogged = false;
     HSYNTHETICPOINTERDEVICE synthDev = nullptr;
     POINT synthLast{};
-    POINT synthStart{};
-    uint64_t synthStartNs = 0;
-    bool synthMoved = false;
 };
 
 // Native Windows touch path (Session 67): documented CreateSyntheticPointerDevice /
@@ -4070,7 +4025,6 @@ struct NativeTouchState {
     int primaryId = -1;
     int secondaryId = -1;
     int nextWinId = 1;
-    bool disabled = false;
     bool injectFailLogged = false;
     uint64_t lastInjectNs = 0;
     double dpiScale = 1.75;
@@ -4128,18 +4082,6 @@ static std::deque<TouchFrame> g_touchQueue;
 static HANDLE g_touchWakeEvent = nullptr;
 static HANDLE g_creditWake = nullptr;
 static std::atomic<bool> g_touchDown{false};
-
-// Tablet taskbar activation handoff from the touch thread (display-locked synthetic pointer path).
-static std::atomic<uint64_t> g_tbInputEpoch{0};
-static std::atomic<uint64_t> g_tbTouchArmMs{0};
-static std::atomic<uint64_t> g_tbTouchArmEpoch{0};
-static std::atomic<uintptr_t> g_tbTouchArmFg{0};
-static bool pointOnTabletTaskbar(POINT pt);
-static void armTabletTaskbarFromTouch(POINT pt) {
-    g_tbTouchArmEpoch.store(g_tbInputEpoch.load(std::memory_order_acquire), std::memory_order_relaxed);
-    g_tbTouchArmFg.store((uintptr_t)GetForegroundWindow(), std::memory_order_relaxed);
-    g_tbTouchArmMs.store(GetTickCount64(), std::memory_order_release);
-}
 
 static constexpr uint64_t kTouchLongPressNs = 500000000ULL;
 static constexpr uint64_t kTouchTapMaxNs = 420000000ULL;
@@ -4227,10 +4169,11 @@ static POINTER_TYPE_INFO makeSyntheticTouch(POINT pt, bool down, bool update) {
 static bool ensureSyntheticTouchDeviceLocked() {
     auto& s = g_touchEngine;
     if (s.synthDev) return true;
-    if (s.synthDeviceTried) return false;
-    s.synthDeviceTried = true;
+    const uint64_t now = nowNs();
+    if (now < s.synthRetryNs) return false;
     s.synthDev = CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_NONE);
     if (!s.synthDev) {
+        s.synthRetryNs = now + 5000000000ULL;
         llog("touch: CreateSyntheticPointerDevice failed (err=" + std::to_string(GetLastError()) +
              "); falling back to legacy mouse/wheel touch gestures");
     }
@@ -4773,11 +4716,8 @@ static void nativeTouchTickLocked(uint64_t now) {
 
 static bool nativeTouchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
     auto& n = g_nativeTouch;
-    if (n.disabled) return false;
-    if (!ensureSyntheticTouchDeviceLocked()) {
-        n.disabled = true;
-        return false;
-    }
+    // Only (re)create the device on a first finger, so a gesture never changes engine half way.
+    if (!g_touchEngine.synthDev && !(f.event == 1 && f.count <= 1 && ensureSyntheticTouchDeviceLocked())) return false;
     if (f.event == 3) {
         nativeReleaseAllLocked();
         return true;
@@ -4810,7 +4750,6 @@ static bool nativeTouchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
             touchRefreshDownFlagLocked();
             return true;
         }
-        g_tbInputEpoch.fetch_add(1, std::memory_order_acq_rel);
         NativeTouchContact& c = n.contacts[id];
         c = NativeTouchContact{};
         c.active = true;
@@ -4921,10 +4860,6 @@ static bool nativeTouchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
             case NativeTouchMode::SinglePending: {
                 if (id == n.primaryId) {
                     POINT pt = n.contacts[id].cur;
-                    POINT startPt = n.contacts[id].start;
-                    // Arm before the native tap so the taskbar activation handoff still sees the old
-                    // foreground window; the shell may switch focus before InjectSyntheticPointerInput returns.
-                    if (pointOnTabletTaskbar(startPt)) armTabletTaskbarFromTouch(startPt);
                     nativeSendTapLocked(pt);
                     n.contacts[id] = NativeTouchContact{};
                     if (nativeAnyActiveLocked()) touchRefreshDownFlagLocked();
@@ -5075,7 +5010,6 @@ static void releaseInjectedTouchLocked() {
         s.synthDown = false;
         s.synthPointerId = -1;
     }
-    s.synthMoved = false;
     for (int i = 0; i < 32; i++) s.contacts[i] = TouchContactState{};
     s.mode = TouchMode::Idle;
     s.primaryId = -1;
@@ -5420,10 +5354,6 @@ static void touchProcessLockedAwayFrameLocked(const TouchFrame& f, uint64_t now)
         s.synthPointerId = f.changedId;
         if (injectSyntheticTouchLocked(s.synthLast, true, false)) {
             s.synthDown = true;
-            s.synthStart = pt;
-            s.synthStartNs = now;
-            s.synthMoved = false;
-            g_tbInputEpoch.fetch_add(1, std::memory_order_acq_rel);
         }
         touchRefreshDownFlagLocked();
         return;
@@ -5431,7 +5361,6 @@ static void touchProcessLockedAwayFrameLocked(const TouchFrame& f, uint64_t now)
     if (f.event == 0) {
         if (s.synthDown && findMapped(s.synthPointerId, pt)) {
             s.synthLast = pt;
-            if (std::abs(pt.x - s.synthStart.x) > 12 || std::abs(pt.y - s.synthStart.y) > 12) s.synthMoved = true;
             injectSyntheticTouchLocked(s.synthLast, false, true);
         }
         return;
@@ -5440,13 +5369,9 @@ static void touchProcessLockedAwayFrameLocked(const TouchFrame& f, uint64_t now)
         if (s.synthDown && f.changedId == s.synthPointerId) {
             if (findMapped(f.changedId, pt)) s.synthLast = pt;
             injectSyntheticTouchLocked(s.synthLast, false, false);
-            bool tap = !s.synthMoved && now >= s.synthStartNs && now - s.synthStartNs <= kTouchTapMaxNs;
-            POINT tapPt = s.synthLast;
             s.synthDown = false;
             s.synthPointerId = -1;
-            s.synthMoved = false;
             touchRefreshDownFlagLocked();
-            if (tap && pointOnTabletTaskbar(tapPt)) armTabletTaskbarFromTouch(tapPt);
         }
         return;
     }
@@ -5455,7 +5380,6 @@ static void touchProcessLockedAwayFrameLocked(const TouchFrame& f, uint64_t now)
             injectSyntheticTouchLocked(s.synthLast, false, false);
             s.synthDown = false;
             s.synthPointerId = -1;
-            s.synthMoved = false;
         }
         touchRefreshDownFlagLocked();
     }
@@ -5503,7 +5427,6 @@ static void touchProcessLegacyFrameLocked(const TouchFrame& f, uint64_t now) {
         int id = f.changedId;
         POINT pt{};
         if (id < 0 || id >= 32 || s.contacts[id].active || !findMapped(id, pt)) return;
-        g_tbInputEpoch.fetch_add(1, std::memory_order_acq_rel);
         bool first = !touchAnyActiveLocked(s);
         TouchContactState& c = s.contacts[id];
         c = TouchContactState{};
@@ -5737,9 +5660,7 @@ static void touchProcessFrameLocked(const TouchFrame& f, uint64_t now) {
         touchProcessLockedAwayFrameLocked(f, now);
         return;
     }
-    if (!g_nativeTouch.disabled) {
-        if (nativeTouchProcessFrameLocked(f, now)) return;
-    }
+    if (nativeTouchProcessFrameLocked(f, now)) return;
     touchProcessLegacyFrameLocked(f, now);
 }
 
@@ -6321,42 +6242,6 @@ static void restoreStaleImmersiveOnStartup() {
          (ok ? "" : " (work restore failed err=" + std::to_string(GetLastError()) + ")"));
 }
 
-// ============================================================================ Tablet taskbar app activation
-// Vanilla Windows activates an app's existing window on whichever display owns it, so clicking a
-// running app's tablet-taskbar button while the window sits on the laptop looks like nothing opened
-// on the tablet. Detect clicks on the tablet's secondary taskbar (physical mouse or forwarded touch)
-// and, if the shell activates/launches an app window on another display, bring that window over to
-// the tablet display. No hooks, no UIA, no shell injection; only documented Win32 window APIs.
-static bool pointOnTabletTaskbar(POINT pt) {
-    DisplayTarget td;
-    if (!resolveTabletDisplay(td)) return false;
-    if (pt.x < td.rect.left || pt.x >= td.rect.right || pt.y < td.rect.top || pt.y >= td.rect.bottom) return false;
-    HWND h = nullptr;
-    while ((h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-        if (!IsWindowVisible(h)) continue;
-        RECT r{};
-        if (!GetWindowRect(h, &r)) continue;
-        if (pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom) return true;
-    }
-    return false;
-}
-
-static std::string windowProcessBaseLower(HWND h) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
-    std::string appLower;
-    std::wstring fullPathW;
-    if (!processInfoForPid(pid, appLower, fullPathW)) return "";
-    return appLower;
-}
-
-static bool isShellUiProcessName(const std::string& p) {
-    return p == "searchhost.exe" || p == "searchapp.exe" || p == "startmenuexperiencehost.exe" ||
-           p == "shellexperiencehost.exe" || p == "shellhost.exe" || p == "textinputhost.exe" ||
-           p == "lockapp.exe" || p == "sihost.exe" || p == "taskhostw.exe" || p == "dwm.exe" ||
-           p == "screenclippinghost.exe" || p == "snippingtool.exe";
-}
-
 static bool isTaskbarAppCandidate(HWND h) {
     if (!h || h == g_hwnd || !IsWindow(h) || !IsWindowVisible(h)) return false;
     if (GetAncestor(h, GA_ROOT) != h) return false;
@@ -6374,139 +6259,6 @@ static bool isTaskbarAppCandidate(HWND h) {
     RECT r{};
     if (!GetWindowRect(h, &r)) return false;
     return (r.right - r.left) >= 100 && (r.bottom - r.top) >= 60;
-}
-
-static bool moveWindowToTabletTaskbar(HWND h, std::string& msg, RECT* finalRectOut = nullptr, bool* zoomedOut = nullptr) {
-    DisplayTarget td;
-    if (!resolveTabletDisplay(td)) { msg = "tablet display unavailable"; return false; }
-    HMONITOR dstHm = MonitorFromPoint(POINT{(td.rect.left + td.rect.right) / 2, (td.rect.top + td.rect.bottom) / 2},
-                                      MONITOR_DEFAULTTONEAREST);
-    HMONITOR srcHm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-    if (!dstHm || !srcHm || srcHm == dstHm) return false;
-    MONITORINFO srcMi{}, dstMi{};
-    srcMi.cbSize = sizeof(srcMi);
-    dstMi.cbSize = sizeof(dstMi);
-    if (!GetMonitorInfoW(srcHm, &srcMi) || !GetMonitorInfoW(dstHm, &dstMi)) return false;
-    RECT srcWork = srcMi.rcWork, dstWork = dstMi.rcWork;
-    int sw = srcWork.right - srcWork.left, sh = srcWork.bottom - srcWork.top;
-    int dw = dstWork.right - dstWork.left, dh = dstWork.bottom - dstWork.top;
-    if (sw < 100 || sh < 100 || dw < 100 || dh < 100) return false;
-    WINDOWPLACEMENT wp{};
-    wp.length = sizeof(wp);
-    if (!GetWindowPlacement(h, &wp)) return false;
-    bool zoomed = IsZoomed(h) != FALSE || wp.showCmd == SW_SHOWMAXIMIZED;
-    RECT wr{};
-    if (!GetWindowRect(h, &wr)) return false;
-    RECT ref = (zoomed && wp.rcNormalPosition.right > wp.rcNormalPosition.left &&
-                wp.rcNormalPosition.bottom > wp.rcNormalPosition.top)
-                   ? wp.rcNormalPosition : wr;
-    int refW = ref.right - ref.left, refH = ref.bottom - ref.top;
-    if (refW < 120 || refH < 80) {
-        refW = std::min(1100, dw);
-        refH = std::min(720, dh);
-        ref.left = srcWork.left + (sw - refW) / 2;
-        ref.top = srcWork.top + (sh - refH) / 2;
-    }
-    double cxFrac = ((ref.left + ref.right) * 0.5 - srcWork.left) / (double)sw;
-    double cyFrac = ((ref.top + ref.bottom) * 0.5 - srcWork.top) / (double)sh;
-    cxFrac = std::clamp(cxFrac, 0.08, 0.92);
-    cyFrac = std::clamp(cyFrac, 0.08, 0.92);
-    // Keep the source physical size; per-monitor DPI-aware apps scale themselves when they receive
-    // WM_DPICHANGED, and apps that do not keep the same screen proportion on the 1920-wide panel.
-    int nw = std::min(std::max(1, refW), dw);
-    int nh = std::min(std::max(1, refH), dh);
-    if (zoomed) {
-        double wFrac = std::clamp(refW / (double)sw, 0.25, 1.0);
-        double hFrac = std::clamp(refH / (double)sh, 0.25, 1.0);
-        nw = std::max(320, std::min(dw, (int)std::lround(dw * wFrac)));
-        nh = std::max(200, std::min(dh, (int)std::lround(dh * hFrac)));
-    }
-    int nx = (int)std::lround(dstWork.left + cxFrac * dw - nw * 0.5);
-    int ny = (int)std::lround(dstWork.top + cyFrac * dh - nh * 0.5);
-    nx = std::clamp(nx, (int)dstWork.left, (int)std::max((LONG)dstWork.left, (LONG)dstWork.right - nw));
-    ny = std::clamp(ny, (int)dstWork.top, (int)std::max((LONG)dstWork.top, (LONG)dstWork.bottom - nh));
-    bool ok = false;
-    if (zoomed) {
-        // Unmaximize first so the cross-monitor move lands the normal frame on the Tablet work
-        // area, then maximize there; SetWindowPlacement(SW_SHOWMAXIMIZED) leaves Explorer in a
-        // broken zoomed-but-small state after a cross-DPI taskbar activation.
-        ShowWindow(h, SW_RESTORE);
-        ok = SetWindowPos(h, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE) != FALSE;
-        if (ok) ShowWindow(h, SW_MAXIMIZE);
-    } else {
-        ok = SetWindowPos(h, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE) != FALSE;
-    }
-    if (!ok) { msg = "move failed"; return false; }
-    SetForegroundWindow(h);
-    if (finalRectOut) *finalRectOut = RECT{nx, ny, nx + nw, ny + nh};
-    if (zoomedOut) *zoomedOut = zoomed;
-    wchar_t title[160] = {};
-    GetWindowTextW(h, title, 159);
-    std::string t = wideToUtf8Small(title);
-    if (t.empty()) t = "window";
-    msg = "'" + t + "' -> Tablet [" + std::to_string(nx) + "," + std::to_string(ny) + "," +
-          std::to_string(nx + nw) + "," + std::to_string(ny + nh) + "] (" + (zoomed ? "maximized" : "windowed") + ")";
-    return true;
-}
-
-// A DPI-aware app can rescale itself on WM_DPICHANGED after the first cross-monitor move; apply the
-// final rect once more after the DPI transition settles so the window always fits and fills the
-// Tablet work area when maximized. Runs off the cursor thread so cursor streaming never stalls.
-static void finalizeTaskbarMove(HWND h, RECT target, bool zoomed) {
-    if (!h || !IsWindow(h) || !IsWindowVisible(h)) return;
-    int tw = target.right - target.left, th = target.bottom - target.top;
-    if (tw < 1 || th < 1) return;
-    if (zoomed) {
-        DisplayTarget td;
-        HMONITOR tabHm = nullptr;
-        RECT tabWork{};
-        if (resolveTabletDisplay(td)) {
-            tabHm = MonitorFromPoint(POINT{(td.rect.left + td.rect.right) / 2, (td.rect.top + td.rect.bottom) / 2}, MONITOR_DEFAULTTONEAREST);
-            if (tabHm) {
-                MONITORINFO mi{};
-                mi.cbSize = sizeof(mi);
-                if (GetMonitorInfoW(tabHm, &mi)) tabWork = mi.rcWork;
-            }
-        }
-        HMONITOR curHm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-        RECT cur{};
-        bool haveCur = GetWindowRect(h, &cur) != FALSE;
-        int workW = tabWork.right - tabWork.left, workH = tabWork.bottom - tabWork.top;
-        bool fills = haveCur && workW > 0 && workH > 0 &&
-                     (cur.right - cur.left) >= (int)(workW * 0.8) && (cur.bottom - cur.top) >= (int)(workH * 0.8);
-        if (!tabHm || curHm != tabHm || !IsZoomed(h) || !fills) {
-            if (IsZoomed(h)) ShowWindow(h, SW_RESTORE);
-            SetWindowPos(h, nullptr, target.left, target.top, tw, th, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
-            ShowWindow(h, SW_MAXIMIZE);
-            SetForegroundWindow(h);
-            llog("taskbar open: finalized maximized window on Tablet");
-        }
-    } else {
-        RECT cur{};
-        if (GetWindowRect(h, &cur) &&
-            (labs(cur.left - target.left) > 1 || labs(cur.top - target.top) > 1 ||
-             labs((cur.right - cur.left) - tw) > 1 || labs((cur.bottom - cur.top) - th) > 1)) {
-            SetWindowPos(h, nullptr, target.left, target.top, tw, th, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
-            SetForegroundWindow(h);
-            llog("taskbar open: fitted window rect after DPI change");
-        }
-    }
-}
-
-static void moveTaskbarWindowAsync(HWND h) {
-    std::thread([h]() {
-        std::string msg;
-        RECT target{};
-        bool zoomed = false;
-        if (!moveWindowToTabletTaskbar(h, msg, &target, &zoomed)) {
-            llog("taskbar open: move failed (" + msg + ")");
-            return;
-        }
-        llog("taskbar open: " + msg);
-        Sleep(120);
-        if (!g_app.running.load()) return;
-        finalizeTaskbarMove(h, target, zoomed);
-    }).detach();
 }
 
 // ============================================================================ Control Deck ops
@@ -6910,6 +6662,21 @@ static void executeDeck(uint32_t reqId, const std::string& op, const std::string
     } else if (op == "display_lock") {
         if (!noArgs()) msg = "display_lock blocked: invalid args";
         else ok = lockTabletFromDeck(msg);
+    } else if (op == "immersive") {
+        if (!noArgs()) msg = "immersive blocked: invalid args";
+        else {
+            std::lock_guard<std::mutex> lk(g_immersiveMu);
+            if (!g_app.connected.load()) {
+                msg = "immersive mode failed: tablet disconnected";
+            } else if (g_immersive.load()) {
+                immersiveRestoreLocked("tablet button");
+                ok = true;
+                msg = "immersive mode off";
+            } else {
+                ok = immersiveEnableLocked(msg);
+            }
+        }
+        sendImmersiveState();
     } else if (op == "snipping_tool") {
         if (!noArgs()) msg = "snipping_tool blocked: invalid args";
         else {
@@ -8396,13 +8163,6 @@ static void cursorSenderThread() {
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     const StdCursors stdCursors = loadStdCursors();
     bool prevLButton = false;
-    bool prevRButton = false;
-    bool lDownOnTaskbar = false;
-    bool tbPending = false;
-    uint64_t tbArmMs = 0, tbDeadlineMs = 0, tbEpoch = 0;
-    HWND tbFgBefore = nullptr;
-    bool tbFgBeforeIconic = false;
-    HWND lastSeenFg = GetForegroundWindow();
     bool prevCursorShown = true;
     bool prevPolledKb[KB_COUNT] = {};
     bool prevCapturedMoveCursor = false;
@@ -8547,75 +8307,6 @@ static void cursorSenderThread() {
                      : "cursor: window move/size loop ended -> overlay restored");
             }
         }
-        if ((ldown && !prevLButton) || (rdown && !prevRButton)) {
-            g_tbInputEpoch.fetch_add(1, std::memory_order_acq_rel);
-            tbPending = false;
-            lDownOnTaskbar = (ldown && !prevLButton) && connectedNow && uiMode == 0 && g_app.streaming.load() &&
-                             havePt && pointOnTabletTaskbar(pt);
-            if (lDownOnTaskbar) {
-                tbFgBefore = lastSeenFg;
-                tbFgBeforeIconic = tbFgBefore && IsWindow(tbFgBefore) && IsIconic(tbFgBefore) != FALSE;
-            }
-        }
-        if (!ldown && prevLButton) {
-            if (lDownOnTaskbar && connectedNow && uiMode == 0 && g_app.streaming.load() && havePt &&
-                pointOnTabletTaskbar(pt)) {
-                tbPending = true;
-                tbArmMs = tickNow;
-                tbDeadlineMs = tickNow + 2500ULL;
-                tbEpoch = g_tbInputEpoch.load(std::memory_order_acquire);
-            }
-            lDownOnTaskbar = false;
-        }
-        prevRButton = rdown;
-        // Pick up a display-locked touch taskbar tap armed by the touch thread.
-        uint64_t touchArmMs = g_tbTouchArmMs.exchange(0, std::memory_order_acq_rel);
-        if (touchArmMs) {
-            tbPending = true;
-            tbArmMs = touchArmMs;
-            tbDeadlineMs = touchArmMs + 2500ULL;
-            tbEpoch = g_tbTouchArmEpoch.load(std::memory_order_acquire);
-            tbFgBefore = (HWND)g_tbTouchArmFg.load(std::memory_order_relaxed);
-            tbFgBeforeIconic = tbFgBefore && IsWindow(tbFgBefore) && IsIconic(tbFgBefore) != FALSE;
-        }
-        if (tbPending) {
-            if (!connectedNow || uiMode != 0 || tickNow >= tbDeadlineMs ||
-                g_tbInputEpoch.load(std::memory_order_acquire) != tbEpoch) {
-                tbPending = false;
-            } else if (tbFgBefore && !tbFgBeforeIconic && IsWindow(tbFgBefore) && IsIconic(tbFgBefore)) {
-                // The click minimized the previously foreground app (taskbar toggle); any new
-                // foreground window is just the fallback app, not something to move.
-                tbPending = false;
-            } else if (tickNow >= tbArmMs + 140ULL) {
-                HWND fg = GetForegroundWindow();
-                // A minimized window can remain the foreground handle while iconic; its own
-                // taskbar click restores it, so treat that restoration as an activation too.
-                if (fg && (fg != tbFgBefore || (tbFgBeforeIconic && !IsIconic(fg)))) {
-                    wchar_t cls[80] = {};
-                    GetClassNameW(fg, cls, 79);
-                    bool taskbarClass = wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
-                    if (!taskbarClass) {
-                        std::string proc = windowProcessBaseLower(fg);
-                        if (isShellSystemWindow(fg) || isShellUiProcessName(proc)) {
-                            tbPending = false; // Start/Search/flyout/desktop, not an app activation
-                        } else if (fg == g_hwnd) {
-                            tbPending = false;
-                        } else if (IsIconic(fg)) {
-                            // Shell is restoring/launching the app; keep waiting for its window.
-                        } else if (isTaskbarAppCandidate(fg)) {
-                            DisplayTarget td;
-                            HMONITOR tabHm = nullptr;
-                            if (resolveTabletDisplay(td)) {
-                                tabHm = MonitorFromPoint(POINT{(td.rect.left + td.rect.right) / 2, (td.rect.top + td.rect.bottom) / 2}, MONITOR_DEFAULTTONEAREST);
-                            }
-                            HMONITOR fgHm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                            if (tabHm && fgHm && fgHm != tabHm) moveTaskbarWindowAsync(fg);
-                            tbPending = false;
-                        }
-                    }
-                }
-            }
-        }
         if (ldown && !prevLButton && havePt) {
             bool forwardNative = connectedNow && uiMode == 2 && onTabletPt && !onIslandPt &&
                                  !g_islandLeftSwallow.load() && !g_app.tabletScreenOff.load() &&
@@ -8713,7 +8404,6 @@ static void cursorSenderThread() {
                 g_lastCursorShape.store((int)cursorShape);
             }
         }
-        lastSeenFg = GetForegroundWindow();
         const bool idleCursor = !connectedNow && !displayLockActive();
         const int sleepMs = idleCursor ? 40 :
                             (g_liteActive.load() != 0 ? (onTabletPt ? 8 : 16) : 4);
@@ -9828,6 +9518,14 @@ static void streamWorkerThread() {
 // ============================================================================ Intel / USB2 Lite stream worker
 // Intel uses the Iris Xe VDD with hardware HEVC on AC and lightweight CPU-staged QSV H.264 at 1920x1200@60 on battery.
 // The legacy NVENC route can also use this worker for USB2 Lite.
+// Win+L, UAC prompts and secure screensavers switch to a desktop this process can't open or capture.
+static bool secureDesktopActive() {
+    HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desk) return true;
+    CloseDesktop(desk);
+    return false;
+}
+
 static void streamWorkerThreadIntel(bool lite, StreamProfile selectedProfile) {
 
     setCurrentThreadName(lite ? L"LiteStream" : L"IntelStream");
@@ -9883,7 +9581,20 @@ static void streamWorkerThreadIntel(bool lite, StreamProfile selectedProfile) {
     cap.allowHdrGpu = !lite;
     cap.streamW = streamW;
     cap.streamH = streamH;
-    if (!cap.init()) {
+    bool captureReady = false, waitingForUnlock = false;
+    for (int tries = 0; !captureReady && !g_app.stopWorker.load() && g_app.running.load();) {
+        if (secureDesktopActive()) {
+            if (!waitingForUnlock) setStatus("Waiting for Windows to unlock...");
+            waitingForUnlock = true;
+            tries = 0;
+            Sleep(250);
+            continue;
+        }
+        captureReady = cap.init();
+        if (captureReady || ++tries >= 4) break;
+        Sleep(500);
+    }
+    if (!captureReady) {
         setStatus(std::string(profile) + " capture init failed",
                   g_intelRoute ? "The signed virtual display must be attached to Intel Iris Xe." : "Check GPU driver / display state.");
         if (!rollbackProfile()) g_wantStreaming.store(false);
@@ -9968,6 +9679,8 @@ static void streamWorkerThreadIntel(bool lite, StreamProfile selectedProfile) {
     uint64_t lastFrameQueuedUs = 0;
     uint64_t lastFreshUs = 0;
     int grabReinitTries = 0;
+    uint64_t lastCaptureCheckUs = 0;
+    bool captureBlocked = false;
     // At 120 Hz, six credits absorb encoder/decoder handoff jitter without
     // stalling capture while the tablet latches the previous output buffer.
     int64_t kCreditCap = fps == 120 ? 6 : 5;
@@ -10215,12 +9928,29 @@ static void streamWorkerThreadIntel(bool lite, StreamProfile selectedProfile) {
                 if (cap.dupl) {
                     // Static desktop before first AcquireNextFrame S_OK: keep waiting without re-initing DXGI.
                     lastGrabOkUs = nowUs();
-                } else if (nowUs() - lastGrabOkUs > 3000000ULL) {
-                    if (grabReinitTries < 2) {
+                } else if (nowUs() - lastCaptureCheckUs > 500000ULL) {
+                    // Capture was taken away. Wait out a lock screen or UAC prompt for as long as it
+                    // lasts; any other failure gets a limited number of attempts.
+                    lastCaptureCheckUs = nowUs();
+                    if (secureDesktopActive()) {
+                        if (!captureBlocked) {
+                            captureBlocked = true;
+                            llog("capture paused: Windows secure desktop is active");
+                            setStatus("Paused while Windows is locked");
+                        }
+                        grabReinitTries = 0;
+                    } else {
                         grabReinitTries++;
-                        llog("lite capture stalled; re-init attempt " + std::to_string(grabReinitTries));
-                        if (cap.init()) lastGrabOkUs = nowUs();
-                        else if (grabReinitTries >= 2) { setStatus("Capture lost", "Display capture unavailable"); advanceSchedule(); break; }
+                        llog("capture stalled; re-init attempt " + std::to_string(grabReinitTries));
+                        if (cap.init()) {
+                            lastGrabOkUs = nowUs();
+                            if (captureBlocked) setStatus(std::string(profile) + " streaming");
+                            captureBlocked = false;
+                        } else if (grabReinitTries >= 10) {
+                            setStatus("Capture lost", "Display capture unavailable");
+                            advanceSchedule();
+                            break;
+                        }
                     }
                 }
             } else {
@@ -12292,12 +12022,15 @@ static void doLaunch() {
     if (!g_app.running.load()) return;
     g_launchBeginUs.store(nowUs());
     g_launchTiming.store(true);
-    llog("doLaunch begin");
+    if (g_autoLaunchTries.load() <= 1) llog("doLaunch begin");
     disconnectAll();
     std::string err;
     if (!g_app.running.load()) return;
     if (!verifyTablet(err)) {
-        llog("verifyTablet FAIL: " + err);
+        // Log each distinct reason once, not once per retry.
+        static std::string lastVerifyError;
+        if (err != lastVerifyError) llog("verifyTablet FAIL: " + err);
+        lastVerifyError = err;
         g_lastLaunchFailed.store(true);
         if (g_autoLaunchDesired.load()) setStatus("Waiting for tablet dd5697a0...", err);
         else setStatus("Tablet not ready", err);
@@ -12449,8 +12182,6 @@ static constexpr int kBtnSettings = 120;
 static constexpr int kBtnSettingsBack = 121;
 static constexpr int kBtnSettingsReset = 122;
 static constexpr int kBtnAutoLite = 124;
-static constexpr int kBtnIslandDynamic = 125;
-static constexpr int kBtnIslandKeybind = 126;
 static constexpr int kBtnIslandStyleDynamic = 127;
 static constexpr int kBtnIslandStyleLimitless = 128;
 static constexpr int kBtnPill1 = 129;
@@ -12465,7 +12196,6 @@ static constexpr int kBtnKeybindFirst = 135;
 static bool g_showSettings = false;
 static int g_captureKb = -1;
 static std::string g_kbDraft[KB_COUNT];
-static bool g_islandKeybindDraft = false;
 static std::string g_settingsMsg;
 static bool g_settingsMsgOk = true;
 
@@ -12477,8 +12207,8 @@ static D2D1_RECT_F uiAutoLitePillRect(float w) {
     return D2D1::RectF(r.right - 24.0f - 196.0f, r.top + 5.0f, r.right - 24.0f, r.top + 37.0f);
 }
 static D2D1_RECT_F uiKeybindRowRect(float w, int i) {
-    float top = 428.0f + i * 31.0f;
-    return D2D1::RectF(40.0f, top, w - 40.0f, top + 28.0f);
+    float top = 384.0f + i * 50.0f;
+    return D2D1::RectF(40.0f, top, w - 40.0f, top + 44.0f);
 }
 
 static std::wstring pillImagePath(int idx) {
@@ -13553,7 +13283,6 @@ static void openSettingsScreen(HWND hwnd) {
     g_hotButton = -1;
     g_settingsMsg.clear();
     g_settingsMsgOk = true;
-    g_islandKeybindDraft = g_islandKeybindEnabled.load();
     for (int i = 0; i < KB_COUNT; i++) g_kbDraft[i] = keybindSavedSpec(i);
     if (hwnd) {
         SetFocus(hwnd);
@@ -13562,7 +13291,7 @@ static void openSettingsScreen(HWND hwnd) {
 }
 
 static bool commitKeybindDrafts(HWND hwnd, std::string& err) {
-    if (!applyKeybindSpecs(hwnd, g_kbDraft, g_islandKeybindDraft, err)) return false;
+    if (!applyKeybindSpecs(hwnd, g_kbDraft, err)) return false;
     for (int i = 0; i < KB_COUNT; i++) g_kbDraft[i] = keybindSavedSpec(i);
     return true;
 }
@@ -13628,17 +13357,15 @@ static void uiBuildButtons(float w) {
         bool liteOn = g_autoLiteEnabled.load() != 0;
         g_buttons.push_back({kBtnAutoLite, uiAutoLitePillRect(w), g_intelRoute ? L"AUTOMATIC" : (liteOn ? L"ENABLED" : L"DISABLED"),
                              (g_intelRoute || liteOn) ? 2 : 0, !g_intelRoute});
-        g_buttons.push_back({kBtnIslandDynamic, D2D1::RectF(w - 322, 245, w - 197, 277), L"DYNAMIC", g_islandKeybindDraft ? 0 : 2, true});
-        g_buttons.push_back({kBtnIslandKeybind, D2D1::RectF(w - 189, 245, w - 64, 277), L"KEYBIND", g_islandKeybindDraft ? 2 : 0, true});
         const bool isLimStyle = g_islandStyle.load() == 1;
-        g_buttons.push_back({kBtnIslandStyleDynamic, D2D1::RectF(w - 322, 293, w - 197, 325), L"DYNAMIC", isLimStyle ? 0 : 2, true});
-        g_buttons.push_back({kBtnIslandStyleLimitless, D2D1::RectF(w - 189, 293, w - 64, 325), L"LIMITLESS", isLimStyle ? 2 : 0, true});
-        g_buttons.push_back({kBtnIslandOverlay, D2D1::RectF(w - 434, 340, w - 330, 372), L"OVERLAY", hasCustomOverlayImage() ? 2 : 0, true});
-        g_buttons.push_back({kBtnPill1, D2D1::RectF(w - 322, 340, w - 197, 372), L"UPPER (1ST)", hasCustomPillImage(0) ? 2 : 0, true});
-        g_buttons.push_back({kBtnPill2, D2D1::RectF(w - 189, 340, w - 64, 372), L"LOWER (2ND)", hasCustomPillImage(1) ? 2 : 0, true});
-        g_buttons.push_back({kBtnAct1, D2D1::RectF(w - 384, 386, w - 282, 418), L"SPEAKER", hasCustomPillImage(2) ? 2 : 0, true});
-        g_buttons.push_back({kBtnAct2, D2D1::RectF(w - 274, 386, w - 172, 418), L"CAMERA", hasCustomPillImage(3) ? 2 : 0, true});
-        g_buttons.push_back({kBtnAct3, D2D1::RectF(w - 164, 386, w - 64, 418), L"SNIP", hasCustomPillImage(4) ? 2 : 0, true});
+        g_buttons.push_back({kBtnIslandStyleDynamic, D2D1::RectF(w - 322, 245, w - 197, 277), L"DYNAMIC", isLimStyle ? 0 : 2, true});
+        g_buttons.push_back({kBtnIslandStyleLimitless, D2D1::RectF(w - 189, 245, w - 64, 277), L"LIMITLESS", isLimStyle ? 2 : 0, true});
+        g_buttons.push_back({kBtnIslandOverlay, D2D1::RectF(w - 434, 292, w - 330, 324), L"OVERLAY", hasCustomOverlayImage() ? 2 : 0, true});
+        g_buttons.push_back({kBtnPill1, D2D1::RectF(w - 322, 292, w - 197, 324), L"UPPER (1ST)", hasCustomPillImage(0) ? 2 : 0, true});
+        g_buttons.push_back({kBtnPill2, D2D1::RectF(w - 189, 292, w - 64, 324), L"LOWER (2ND)", hasCustomPillImage(1) ? 2 : 0, true});
+        g_buttons.push_back({kBtnAct1, D2D1::RectF(w - 384, 338, w - 282, 370), L"SPEAKER", hasCustomPillImage(2) ? 2 : 0, true});
+        g_buttons.push_back({kBtnAct2, D2D1::RectF(w - 274, 338, w - 172, 370), L"CAMERA", hasCustomPillImage(3) ? 2 : 0, true});
+        g_buttons.push_back({kBtnAct3, D2D1::RectF(w - 164, 338, w - 64, 370), L"SNIP", hasCustomPillImage(4) ? 2 : 0, true});
         for (int i = 0; i < KB_COUNT; i++) {
             g_buttons.push_back({kBtnKeybindFirst + i, uiKeybindRowRect(w, i), L"", 0, true});
         }
@@ -13685,7 +13412,7 @@ static void uiBuildButtons(float w) {
     // Display lock: pick laptop or tablet; unlock only via the global hotkey.
     bool dlActive = displayLockActive();
     int dlKind = displayLockKind();
-    bool hotkeyOk = g_kbOk[KB_DISPLAY_LOCK].load();
+    bool hotkeyOk = unlockKeybind() >= 0;
     const float dlBtnW = 124.0f, dlGap = 8.0f;
     const float dlX0 = w - 40 - 26 - (dlBtnW * 2 + dlGap);
     g_buttons.push_back({80, D2D1::RectF(dlX0, 490, dlX0 + dlBtnW, 526), L"LAPTOP",
@@ -13864,13 +13591,11 @@ static void uiRender() {
             drawText(L"USB2 AUTO LITE", D2D1::RectF(lr.left + 28, lr.top + 7, lr.right - 330, lr.top + 35), g_fmtVal.Get(), bText.Get());
         }
         panel(D2D1::RectF(m, 240, w - m, 282), 18);
-        drawText(L"ISLAND INVOCATION", D2D1::RectF(m + 28, 247, w - 334, 275), g_fmtVal.Get(), bText.Get());
-        panel(D2D1::RectF(m, 288, w - m, 330), 18);
-        drawText(L"DYNAMIC ISLAND TYPE", D2D1::RectF(m + 28, 295, w - 334, 323), g_fmtVal.Get(), bText.Get());
-        panel(D2D1::RectF(m, 336, w - m, 376), 18);
-        drawText(L"LIMITLESS PILLS", D2D1::RectF(m + 28, 342, w - 334, 370), g_fmtVal.Get(), bText.Get());
-        panel(D2D1::RectF(m, 382, w - m, 422), 18);
-        drawText(L"LIMITLESS BUTTONS", D2D1::RectF(m + 28, 388, w - 394, 416), g_fmtVal.Get(), bText.Get());
+        drawText(L"DYNAMIC ISLAND TYPE", D2D1::RectF(m + 28, 247, w - 334, 275), g_fmtVal.Get(), bText.Get());
+        panel(D2D1::RectF(m, 288, w - m, 328), 18);
+        drawText(L"LIMITLESS PILLS", D2D1::RectF(m + 28, 294, w - 334, 322), g_fmtVal.Get(), bText.Get());
+        panel(D2D1::RectF(m, 334, w - m, 374), 18);
+        drawText(L"LIMITLESS BUTTONS", D2D1::RectF(m + 28, 340, w - 394, 368), g_fmtVal.Get(), bText.Get());
         for (int i = 0; i < KB_COUNT; i++) {
             D2D1_RECT_F row = uiKeybindRowRect(w, i);
             bool cap = (g_captureKb == i);
@@ -13908,7 +13633,7 @@ static void uiRender() {
         }
         for (auto& b : g_buttons) {
             if (b.id == kBtnTabletSideLeft || b.id == kBtnTabletSideRight ||
-                b.id == kBtnAutoLite || b.id == kBtnIslandDynamic || b.id == kBtnIslandKeybind ||
+                b.id == kBtnAutoLite ||
                 b.id == kBtnIslandStyleDynamic || b.id == kBtnIslandStyleLimitless ||
                 b.id == kBtnIslandOverlay || b.id == kBtnPill1 || b.id == kBtnPill2 ||
                 b.id == kBtnAct1 || b.id == kBtnAct2 || b.id == kBtnAct3) {
@@ -14092,7 +13817,7 @@ static void uiRender() {
         D2D1_RECT_F dl = D2D1::RectF(m, 478, w - m, 538);
         panel(dl, 20);
         drawText(L"DISPLAY LOCK", D2D1::RectF(m + 28, 490, m + 220, 534), g_fmtMonoMed.Get(), bDim.Get());
-        if (!g_kbOk[KB_DISPLAY_LOCK].load()) {
+        if (unlockKeybind() < 0) {
             float dlW = measureW(L"DISPLAY LOCK", g_fmtMonoMed.Get());
             drawText(L"HOTKEY UNAVAILABLE", D2D1::RectF(m + 28 + dlW + 18, 490, w - 40 - 26 - 264, 534), g_fmtMono.Get(), bPink.Get());
         }
@@ -14321,16 +14046,7 @@ static void showTrayMenu(HWND hwnd) {
 }
 
 static void triggerKeybindAction(HWND hwnd, int kbIdx) {
-    if (kbIdx == KB_ISLAND) {
-        if (g_captureKb < 0 && g_app.connected.load() && g_islandKeybindEnabled.load()) {
-            uint8_t payload[4] = {};
-            putU16(payload, 1); // Toggle Island
-            sendCtrl(9, payload, sizeof(payload));
-        }
-    } else if (kbIdx == KB_DISPLAY_LOCK) {
-        handleDisplayLockHotkey();
-        InvalidateRect(hwnd, nullptr, FALSE);
-    } else if (kbIdx == KB_LOCK_LAPTOP) {
+    if (kbIdx == KB_LOCK_LAPTOP) {
         handleDisplayLockLaptopHotkey();
         InvalidateRect(hwnd, nullptr, FALSE);
     } else if (kbIdx == KB_LOCK_TABLET) {
@@ -14379,7 +14095,7 @@ static bool commitCapturedInput(HWND hwnd, UINT primaryVk) {
         return true;
     }
     for (int j = 0; j < KB_COUNT; j++) {
-        if (j == g_captureKb || (!g_islandKeybindDraft && (j == KB_ISLAND || g_captureKb == KB_ISLAND))) continue;
+        if (j == g_captureKb) continue;
         KeybindParsed jp;
         if (parseKeybindSpec(g_kbDraft[j], jp) && jp.norm == kp.norm) {
             g_settingsMsg = "DUPLICATE SHORTCUT: " + kp.norm;
@@ -14558,10 +14274,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_hotButton = -1;
                     } else if (id == kBtnSettingsReset) {
                         for (int i = 0; i < KB_COUNT; i++) g_kbDraft[i] = kKeybindDefs[i].def;
-                        g_islandKeybindDraft = false;
                         g_captureKb = -1;
-                        for (int ci = 0; ci < 5; ci++) clearPillImage(ci);
-                        clearIslandOverlay();
+                        bool havePictures = hasCustomOverlayImage();
+                        for (int ci = 0; ci < 5; ci++) havePictures = havePictures || hasCustomPillImage(ci);
+                        if (havePictures &&
+                            MessageBoxW(hwnd, L"Settings will go back to their defaults.\n\nDelete your custom Island pictures too?",
+                                        L"Limitless", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                            for (int ci = 0; ci < 5; ci++) clearPillImage(ci);
+                            clearIslandOverlay();
+                        }
                         g_tabletSide.store(0);
                         saveTabletSide(0);
                         vddApplySidePosition(false);
@@ -14592,19 +14313,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         applyPowerSync("auto lite setting", false);
                         g_settingsMsg.clear();
                         g_settingsMsgOk = true;
-                    } else if (id == kBtnIslandDynamic || id == kBtnIslandKeybind) {
-                        const bool prevIsland = g_islandKeybindDraft;
-                        g_islandKeybindDraft = id == kBtnIslandKeybind;
-                        g_captureKb = -1;
-                        std::string err;
-                        if (commitKeybindDrafts(hwnd, err)) {
-                            g_settingsMsg.clear();
-                            g_settingsMsgOk = true;
-                        } else {
-                            g_islandKeybindDraft = prevIsland;
-                            g_settingsMsg = err;
-                            g_settingsMsgOk = false;
-                        }
                     } else if (id == kBtnIslandStyleDynamic || id == kBtnIslandStyleLimitless) {
                         int st = (id == kBtnIslandStyleLimitless) ? 1 : 0;
                         g_islandStyle.store(st);
@@ -14750,6 +14458,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_DEVICECHANGE: // something was plugged in or removed
+            g_autoLaunchTries.store(0);
+            return TRUE;
         case WM_POWERBROADCAST: {
             if (wp == PBT_APMSUSPEND) {
                 g_app.suspendWasActive.store(g_app.connected.load() || g_app.streaming.load());
@@ -14851,12 +14562,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
                     }).detach();
                 }
-                // Auto-connect supervisor: retry every ~4 s until connected (tablet plugged in later,
-                // USB debugging prompt accepted, tablet app killed, etc.) unless the user stopped stream.
+                // Auto-connect supervisor: retry until connected (USB debugging prompt accepted, tablet app
+                // killed, etc.) unless the user stopped the stream. Starts at 4 s and slows to 30 s while
+                // nothing answers; plugging something in (WM_DEVICECHANGE) makes it quick again.
+                if (g_app.connected.load()) g_autoLaunchTries.store(0);
                 if (g_autoLaunchDesired.load() && !g_app.connected.load() && !g_app.launchBusy.load()) {
                     ULONGLONG nowTick = GetTickCount64();
                     ULONGLONG last = g_lastAutoLaunchAttemptMs.load();
-                    if (last == 0 || nowTick - last >= 4000) {
+                    const int tries = g_autoLaunchTries.load();
+                    const ULONGLONG waitMs = tries < 8 ? 4000 : (tries < 16 ? 10000 : 30000);
+                    if (last == 0 || nowTick - last >= waitMs) {
+                        g_autoLaunchTries.store(tries + 1);
                         g_lastAutoLaunchAttemptMs.store(nowTick);
                         beginLaunchAsync();
                     }
@@ -14955,7 +14671,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     g_app.acOnline.store(queryAcOnline());
     g_autoLiteEnabled.store(loadAutoLiteMode());
-    g_islandKeybindEnabled.store(loadIslandKeybindMode());
     g_islandStyle.store(loadIslandStyle());
     g_tabletSide.store(loadTabletSide());
     g_liteTestMask = 0;
