@@ -24,8 +24,8 @@ interface ControlListener {
     fun onHostTouch(action: Int, x: Int, y: Int, deck: Boolean) {}
     fun onDeckResult(reqId: Int, ok: Boolean, msg: String) {}
     fun onHotkey(id: Int) {}
-    fun onStreamProfile(selected: Int, lite: Boolean, available: Boolean, acknowledged: Boolean, width: Int, height: Int,
-                        fps: Int, targetMbps: Int, measuredMbpsX100: Int) {}
+    fun onStreamMode(lightChosen: Boolean, light: Boolean, acknowledged: Boolean, width: Int, height: Int,
+                     fps: Int, targetMbps: Int, measuredMbpsX100: Int) {}
     fun onDisplayInfo(width: Int, height: Int, refreshHz: Int) {}
     fun onIslandConfig(zoneCenterPermille: Int, zoneWidthPermille: Int, zoneHeightPx: Int, hoverMs: Int, dismissMs: Int, animMs: Int, keybind: Boolean, limitlessStyle: Boolean) {}
     fun onAudioState(active: Boolean) {}
@@ -236,14 +236,11 @@ class ControlChannel(private val port: Int, @Volatile var token: Int) {
                         val hz = bb.getShort(4).toInt() and 0xFFFF
                         if (hz == 60 || hz == 120) listener?.onDisplayInfo(w, h, hz)
                     }
-                    Proto.T_STREAM_PROFILE -> if (len == 16) {
-                        val selected = p[0].toInt()
-                        if (selected in 0..2) {
-                            listener?.onStreamProfile(selected, p[1].toInt() == 1, p[2].toInt() == 1, p[3].toInt() == 1,
-                                bb.getShort(4).toInt() and 0xFFFF, bb.getShort(6).toInt() and 0xFFFF,
-                                bb.getShort(8).toInt() and 0xFFFF, bb.getShort(10).toInt() and 0xFFFF,
-                                bb.getInt(12))
-                        }
+                    Proto.T_STREAM_MODE -> if (len == 16) {
+                        listener?.onStreamMode(p[0].toInt() == 1, p[1].toInt() == 1, p[3].toInt() == 1,
+                            bb.getShort(4).toInt() and 0xFFFF, bb.getShort(6).toInt() and 0xFFFF,
+                            bb.getShort(8).toInt() and 0xFFFF, bb.getShort(10).toInt() and 0xFFFF,
+                            bb.getInt(12))
                     }
                     Proto.T_AUDIO_STATE -> if (len > 0) {
                         listener?.onAudioState((p[0].toInt() and 0xFF) != 0)

@@ -347,6 +347,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         }
         if (safeMode != Proto.MODE_SECONDARY) cancelForwardedPointers()
         AppState.mode = safeMode
+        updateIslandAvailability()
         ensureViewport()
         val secondary = safeMode == Proto.MODE_SECONDARY
         surfaceView.animate().cancel()
@@ -755,7 +756,7 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             surfaceView.updateGlCursor(vx, vy, visible, shape)
         }
         // Island hover/pointer handling works in every mode (Secondary Display, Performance, Deck).
-        island.onHostCursor(vx, vy, visible)
+        if (island.visibility == View.VISIBLE) island.onHostCursor(vx, vy, visible)
         val effectiveShape = if (island.isOpen() && island.isHoveringInteractive()) 2 else shape
         if (!glCursorActive) cursorView.updateCursor(vx, vy, visible, effectiveShape)
     }
@@ -807,10 +808,11 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
             island.setGradientPalette(false, IntArray(0))
             if (island.isOpen()) island.collapseNow()
             island.invalidate()
-            streamProfileRequest = 0
-            showAppliedProfile = false
-            streamProfileLite = false
-            dashboard.clearStreamProfile()
+            streamModeRequest = 0
+            showAppliedMode = false
+            AppState.lightMode = false
+            updateIslandAvailability()
+            dashboard.clearStreamMode()
         }
     }
 
@@ -1018,11 +1020,10 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         }
     }
 
-    private var streamProfileRequest = 0
-    private var showAppliedProfile = false
-    private var streamProfileLite = false
+    private var streamModeRequest = 0
+    private var showAppliedMode = false
 
-    private fun profileNotice(message: String) {
+    private fun modeNotice(message: String) {
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
     }
 
@@ -1030,19 +1031,16 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
         runOnUiThread {
             dashboard.setDeckResult(ok, msg)
             island.onDeckResult(ok, msg)
-            if (reqId != 0 && reqId == streamProfileRequest) {
-                streamProfileRequest = 0
+            if (reqId != 0 && reqId == streamModeRequest) {
+                streamModeRequest = 0
                 when {
-                    !ok -> profileNotice(msg)
-                    streamProfileLite -> profileNotice("Profile saved for plugged-in use. USB2 Lite is active.")
+                    !ok -> modeNotice(msg)
                     AppState.mode == Proto.MODE_DECK -> {
-                        showAppliedProfile = true
+                        showAppliedMode = true
                         island.collapseNow()
                         setMode(Proto.MODE_SECONDARY, true)
                     }
                 }
-            } else if (reqId == 0 && !ok && showAppliedProfile) {
-                profileNotice(msg)
             }
         }
     }
@@ -1050,24 +1048,42 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     override fun onHotkey(id: Int) {
         runOnUiThread {
             if (AppState.screenOff) setTabletScreenOff(false)
-            if (id == 1) island.forceToggle()
+            if (id == 1 && island.visibility == View.VISIBLE) island.forceToggle()
         }
     }
 
-    override fun onStreamProfile(selected: Int, lite: Boolean, available: Boolean, acknowledged: Boolean, width: Int, height: Int,
-                                 fps: Int, targetMbps: Int, measuredMbpsX100: Int) {
+    override fun onStreamMode(lightChosen: Boolean, light: Boolean, acknowledged: Boolean, width: Int, height: Int,
+                              fps: Int, targetMbps: Int, measuredMbpsX100: Int) {
         runOnUiThread {
-            streamProfileLite = lite
-            dashboard.updateStreamProfile(selected, lite, available, width, height, fps, targetMbps, measuredMbpsX100)
-            if (acknowledged && showAppliedProfile && AppState.mode == Proto.MODE_SECONDARY) {
-                showAppliedProfile = false
-                val name = if (lite) "USB2 Lite" else when (selected) {
-                    1 -> "Fluidity Preferred"
-                    2 -> "Quality Preferred"
-                    else -> "Normal"
+            if (AppState.lightMode != light) {
+                AppState.lightMode = light
+                if (light && island.isOpen()) island.collapseNow()
+                updateIslandAvailability()
+                if (light && AppState.mode == Proto.MODE_SECONDARY) {
+                    modeNotice("Light mode: plain screen. Go back for controls.")
                 }
-                profileNotice("$name · ${width}×${height} · $fps fps · $targetMbps Mbps target")
             }
+            dashboard.updateStreamMode(lightChosen, light, true, width, height, fps, targetMbps, measuredMbpsX100)
+            if (acknowledged && showAppliedMode && AppState.mode == Proto.MODE_SECONDARY) {
+                showAppliedMode = false
+                if (!light) modeNotice("Smooth · ${width}×${height} · $fps fps")
+            }
+        }
+    }
+
+    /** Light mode is a plain screen: the Island exists only on the Deck page, where the mode can be changed. */
+    private fun updateIslandAvailability() {
+        island.visibility = if (AppState.lightMode && AppState.mode == Proto.MODE_SECONDARY) View.GONE else View.VISIBLE
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // With the Island hidden, Back is the way to the controls and back to the picture.
+        if (AppState.lightMode && AppState.controlConnected) {
+            setMode(if (AppState.mode == Proto.MODE_DECK) Proto.MODE_SECONDARY else Proto.MODE_DECK, true)
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
         }
     }
 
@@ -1160,19 +1176,19 @@ class MainActivity : Activity(), ControlListener, IslandView.Listener, Dashboard
     override fun onDeck(label: String, op: String, argsJson: String) {
         when (op) {
             "camera_override" -> requestCameraToggle()
-            "stream_profile" -> {
+            "stream_mode" -> {
                 if (!AppState.controlConnected || control == null) {
-                    profileNotice("PC is disconnected")
+                    modeNotice("PC is disconnected")
                     return
                 }
                 val id = reqSeq.incrementAndGet()
-                streamProfileRequest = id
+                streamModeRequest = id
                 control?.sendDeckExec(id, op, argsJson)
                 dashboard.setDeckResult(true, "Applying $label")
                 root.postDelayed({
-                    if (streamProfileRequest == id) {
-                        streamProfileRequest = 0
-                        profileNotice("The PC did not confirm the profile")
+                    if (streamModeRequest == id) {
+                        streamModeRequest = 0
+                        modeNotice("The PC did not confirm the mode")
                     }
                 }, 3000)
             }

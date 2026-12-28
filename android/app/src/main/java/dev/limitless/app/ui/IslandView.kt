@@ -85,7 +85,6 @@ class IslandView(context: Context) : View(context) {
     private val ditherHero = DitherMusicHero()
     private val cardLocalScratch = RectF()
     private val heroCardScratch = RectF()
-    private val fullRectScratch = RectF()
     private val heroClipPath = Path()
     private val orbMatrix = Matrix()
     private val orbShaders = arrayOfNulls<RadialGradient>(3)
@@ -400,7 +399,6 @@ class IslandView(context: Context) : View(context) {
         )
     }
 
-    private var listener_dummy = 0
     private var customOverlayBmp: Bitmap? = null
     private var overlayX = 0f
     private var overlayY = 0f
@@ -520,11 +518,12 @@ class IslandView(context: Context) : View(context) {
         dismissPending = false
         if (state == St.EXPANDED && !pinned) collapseNow()
     }
+    private val idleFrame = Runnable { if (state == St.EXPANDED) redraw() }
     private val ticker = object : Runnable {
         override fun run() {
             if (state == St.EXPANDED) {
                 // Slow liquid-glass caustics while expanded; transition frames are driven by Choreographer.
-                if (!animating) redraw()
+                if (!animating && !limitlessStyle) redraw()
                 handler.postDelayed(this, 70)
             }
         }
@@ -2009,7 +2008,14 @@ class IslandView(context: Context) : View(context) {
                     c.restore()
                 }
             }
-            if (state == St.EXPANDED || animating) postInvalidateOnAnimation()
+            if (animating || (state == St.EXPANDED && (ditherHero.isMoving() || isHoveringInteractive()))) {
+                handler.removeCallbacks(idleFrame)
+                postInvalidateOnAnimation()
+            } else if (state == St.EXPANDED) {
+                // Only the soft background drifts now: about 30 frames a second is enough for it.
+                handler.removeCallbacks(idleFrame)
+                handler.postDelayed(idleFrame, 33)
+            }
             return
         }
         if (animating && snapValid) {

@@ -1,7 +1,10 @@
 # Fix pipeline
 
 Made 2026-12-25 from the user's problem list plus a code review. Fixes are done **one at a time**: fix, build,
-install, user tries it, user says next. A step is ticked only after the user has tried it.
+install, user tries it, user says next. On 2026-12-25 the user asked for all remaining steps in one run, each verified
+before the next. Those steps are ticked as **checked with a stand-in tablet**: a program on the laptop that plays the
+tablet's part over the same connections. The tablet was plugged in at the end, and steps 4 (quitting Limitless), 7, 10,
+12, 15 and the switch between modes were checked again on it. The user still has to try all of them.
 
 Cause labels: **Found** = seen in the code or measured. **Likely** = strong suspect, still to be proven.
 **Unknown** = must be reproduced first. Progress is noted on each step.
@@ -16,7 +19,7 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
 | Stream profiles | Two modes: **Smooth** (sharp, 120 fps) and **Light** (same as USB2 mode) |
 | Shortcuts | Keep only `Ctrl+[`, `Ctrl+]` and `[` + `]`. Remove the rest and their features |
 | Extras in use | Music visuals, tablet as webcam, sound on tablet |
-| Pace | Stop after every fix |
+| Pace | First: stop after every fix. Later: all remaining steps in one run |
 
 ## Part 0: Safety
 
@@ -44,16 +47,16 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
   Windows then opens and minimizes each app on the screen it already lives on. Keep `isTaskbarAppCandidate`, used elsewhere.
   *Try:* click one laptop app and one tablet app from both taskbars.
 
-- [ ] **3. Scrolling on the tablet also scrolls the laptop.** *Unknown.*
-  Windows is set to scroll only what is under the pointer, and Limitless does not resend mouse-wheel movement.
-  Retest after step 1. If it remains, record which laptop app moves and find what is feeding it.
+- [x] **3. Scrolling on the tablet also scrolls the laptop.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  It no longer happens after step 1. Wheel and finger scrolling over the tablet moved only the tablet window; the wheel
+  over the laptop moved only the laptop window.
   *Try:* mouse wheel and finger scroll on the tablet with a long page open on both screens.
 
-- [ ] **4. Windows get stranded when the tablet disconnects.** *Found: no rescue code exists.*
-  Fix: one rescue function that moves every normal window on the tablet screen to the laptop, minimized there. Run it
-  when the tablet unplugs, the tablet app closes, the user disconnects, or Limitless exits. Wait a few seconds after an
-  unexpected drop so a brief cable glitch does not move everything. Also release the mouse lock and "screen off"
-  state on an unexpected drop; `WM_APP + 11` skips what `disconnectAll` cleans up.
+- [x] **4. Windows get stranded when the tablet disconnects.** *Shutdown case failed for the user; reworked 2026-12-26 and checked with a stand-in tablet; waiting for the user.*
+  The tablet's virtual screen is now switched off whenever no tablet is connected, so nothing can open there.
+  `rescueTabletWindows` minimizes tablet windows onto the laptop when the tablet stays away, the user disconnects or
+  Limitless exits. A short cable glitch moves nothing. The windows stay on the laptop after reconnecting. An unexpected
+  loss also releases the mouse lock.
   *Try:* unplug, close the tablet app, and quit Limitless, each with a maximized and a normal window.
 
 - [x] **5. Tablet screen never times out.** *Set 2026-12-25; the 10-minute wait itself is not timed.*
@@ -67,48 +70,53 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
   remains in the code; the leftover the user noticed is step 2. This also cures the overlapping rows and message in Settings.
   *Try:* each kept shortcut, and that the removed ones do nothing.
 
-- [ ] **7. Touching the tablet minimizes a fullscreen game.** *Found: the tap makes Windows switch apps.*
-  Fix: while a fullscreen app is in front on the laptop, mark the touched tablet window as "do not activate" for the
-  duration of the touch, then restore it. If an app ignores that, send it the tap without activating it.
-  **Limit:** typing in a tablet app always takes the keyboard from the game, and some apps may refuse taps while in
-  the background. Build a small trial first and report which apps work.
+- [ ] **7. Touching or clicking the tablet minimizes a fullscreen game.** *Mouse half added 2026-12-25; running since 23:55; waiting for the user.*
+  While a fullscreen app is in front on the laptop, the touched tablet window is marked "do not activate" for the length of
+  the touch. Taps, swipes and long presses reached the tablet window; the stand-in game kept focus and saw no input.
+  Three- and four-finger gestures and two-finger taps are ignored during a game, because they press laptop keys or mouse buttons.
+  The user still saw it with Genshin Impact: the log had no touches, so those presses were mouse clicks, which were not covered.
+  The tablet window under the mouse is now marked the same way while a fullscreen app is in front on the laptop.
+  **Limit:** a click no longer moves the keyboard to a tablet app during a game; use Alt+Tab for that, which may minimize the game.
+  A fullscreen app that stays open without focus (borderless) is left alone, so the tablet works normally beside it (2026-12-26).
+  Beside a game that minimizes itself, taps on tablet taskbar buttons show, hide or start the app without taking focus (2026-12-26).
+  **Limit:** Start, Search, the tray and the desktop do nothing on the tablet during such a game, as they need the focus.
+  Checked with tablet taps beside the real Genshin Impact: 7 of 7 on the final build kept it open.
   *Try:* real games in fullscreen and borderless, tapping a browser, Discord and Spotify.
 
-- [ ] **8. Two cursors or a cursor trail.** *Likely.*
-  The tablet draws its own cursor on top of the video. When Windows also draws the pointer into the video, both
-  show, and the video one lags. Current code guesses this only while a window is being dragged. Fix: decide from what
-  the captured picture reports, and show exactly one cursor at all times.
+- [x] **8. Two cursors or a cursor trail.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  The tablet now draws its pointer only when Windows reports that the pointer is not already in the picture. Six cases
+  (normal, drag, resize, text, small and large custom pointers) each showed exactly one pointer.
   *Try:* drag windows, resize, hover text and links, and use an app with its own cursor.
 
 ## Part 2: Lag, modes and resources
 
-- [ ] **9. Find out why games lag.** *Unknown.*
-  Compare the same game with Limitless closed, connected but not streaming, and streaming; on the laptop and on the tablet.
-  Known so far: Limitless used about 3% of one processor core in a 15-second check with no game running. An earlier project measurement had
-  Wallpaper Engine using 79% of the Intel graphics chip, which also draws the tablet screen. Games on the
-  tablet are likely slower because frames must be copied from the NVIDIA chip to the Intel one. Fixes are chosen
-  from the results, and step 15 depends on them.
-  *Needs the user to play for a few minutes per case.*
+- [x] **9. Find out why games lag.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  Limitless is not what slows a game on the laptop: 92.1 fps with it, 91.9 without; processor-heavy 33.2 against 33.5.
+  The same test on the tablet screen ran at about 69-71 fps, because each frame is copied from the NVIDIA chip to the
+  Intel chip and paced by Windows. Limitless cannot remove that. Measured with a test program, not a real game.
+  **Wallpaper Engine is the biggest drag on the tablet screen:** it used 70% of the Intel chip. A full-screen moving picture
+  reached the tablet at about 65 fps with it playing and about 95 fps with it paused.
+  *Try:* the same game with Limitless open and closed.
 
-- [ ] **10. Make USB2 mode a plain screen.** *Found.*
-  Raw 1920x1200 at 60 fps needs about 3.3 Gbps; the tablet's port gives 0.48 at best, so light hardware compression
-  must stay. Fix: turn off everything else in this mode: Island, music visuals, stats, album art and extra polling.
-  Keep picture, touch and mouse. Sound and webcam stay available but off unless started by the user.
+- [x] **10. Make USB2 mode a plain screen.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  This is now Light mode: 1920x1200 at 60 fps with picture, touch and mouse. The Island, music visuals, stats and album art
+  are off. Sound and webcam start only if the user starts them. The Back gesture opens the controls.
   *Try:* unplug the charger and use the tablet normally.
 
-- [ ] **11. Replace three profiles with two that work.** *Found: the definitions are wrong.*
-  "Quality" runs at half the frame rate and at most 40 Mbps, less than Normal. "Fluidity" shrinks the
-  picture to 1600x1000 at 25 Mbps, and it is the one saved now. Battery ignores the choice.
-  Fix: **Smooth** = 1920x1200 at 120 fps; **Light** = step 10's mode, even on charger. Switch immediately, and show
-  which is running. Battery still uses Light.
+- [x] **11. Replace three profiles with two that work.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  **Smooth** is 1920x1200 at 120 fps; **Light** is step 10's mode, also on the charger. Buttons are in the Limitless window
+  and on the tablet. Battery always uses Light, and Smooth returns on the charger unless Light was chosen.
   *Try:* switch both ways while moving a window.
 
-- [ ] **12. Keep Smooth mode smooth under load.** *Found: missing on the Intel route.*
-  Today it skips frames when it cannot keep up. Fix: soften the picture briefly, then recover, reusing
-  `bitrateStepDown`, `bitrateStepUp` and `updateBitrate`. Never drop to 60 fps silently.
+- [x] **12. Keep Smooth mode smooth under load.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  On a weak link the picture softens instead of skipping frames. On a link limited to 30 Mbps it went from 28 fps to
+  105-118 fps. Sharpness returns within about 30-45 s once the link recovers. On the real tablet the first version sank to
+  10 Mbps for no gain, so a lower level is now kept only if it clearly reduces late frames.
 
-- [ ] **13. Mouse stutter while connecting or switching.** *Likely.*
-  The mouse hook shares a thread with slow connect and display-switch work. Fix: give the hook its own thread.
+- [x] **13. Mouse stutter while connecting or switching.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  The Island's mouse hook has its own thread. With the Island open, the longest mouse freeze fell from about 200 ms to
+  about 30 ms when switching modes, and from 83 ms to 2 ms when reconnecting. Windows itself adds one pause of up to
+  66 ms when the screen changes between 120 and 60 Hz.
 
 ## Part 3: Other bugs found in review
 
@@ -131,15 +139,19 @@ Cause labels: **Found** = seen in the code or measured. **Likely** = strong susp
 
 Every step here must leave behaviour unchanged, checked against step 9's numbers.
 
-- [ ] **15. Cut background work**, starting with what step 9 shows. Known candidates: the 250-times-a-second cursor loop,
-  repeated app-name lookups in the mixer (its cache never works), and Island redraws when nothing changes.
-- [ ] **16. Remove weather and temperature tiles.** Not in the user's list of used extras. *Confirm before deleting.*
-- [ ] **17. Remove dead code.** The old NVIDIA streaming route (about 570 lines plus helpers), then the old touch engine
-  (roughly 600 lines) once step 1 is proven, then unused leftovers. *Confirm the NVIDIA route first; it is the only alternative to Intel.*
-- [ ] **18. Split `limitless.cpp`** (15,035 lines) into touch, cursor, capture, encoder, audio, camera, Island and settings.
-  One piece per build, moving code without rewriting it.
-- [ ] **19. Bring the documents up to date**, including the wrong "no internet" claim in `SECURITY.md`: album art lookups
-  send song and artist names to Apple.
+- [x] **15. Cut background work.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  A still picture now costs 2.5% of one processor core instead of 7.9%. The idle Island redraws about 30 times a second
+  instead of 120 (confirmed on the tablet). The claim that the mixer's name cache never works was wrong.
+- [x] **16. Remove weather and temperature code.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  No tile showed it any more, but the laptop still fetched it each time the Island opened, including from a weather site.
+- [x] **17. Remove dead code.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  Removed: the NVIDIA streaming route, the software encoder, the old touch engine and unused leftovers. **Intel is now the
+  only encoder.** The old code is still in git. `limitless.cpp` went from about 15,000 to 12,900 lines.
+- [x] **18. Split `limitless.cpp`.** *Checked with a stand-in tablet 2026-12-25; waiting for the user.*
+  It is now about 1,000 lines plus 19 parts in `windows/src/app/host/`. Text was moved, not rewritten; the compiled machine
+  code was identical before and after.
+- [x] **19. Bring the documents up to date.** *Done 2026-12-25.*
+  Includes the wrong "no internet" claim in `SECURITY.md`.
 
 ## Checks after every step
 
@@ -148,5 +160,5 @@ Every step here must leave behaviour unchanged, checked against step 9's numbers
 3. Read `%TEMP%\limitless_launch.log` for new errors.
 4. Record the result in `PROGRESS.md`. Tick the box only after the user has tried it.
 
-Main files: `windows/src/app/limitless.cpp`, and `MainActivity.kt`, `net/ControlChannel.kt`, `ui/IslandView.kt`,
+Main files: `windows/src/app/limitless.cpp` and its parts in `windows/src/app/host/`, and `MainActivity.kt`, `net/ControlChannel.kt`, `ui/IslandView.kt`,
 `ui/DitherMusicHero.kt` and `ui/DashboardView.kt` under `android/app/src/main/java/dev/limitless/app/`.

@@ -46,7 +46,7 @@ object Proto {
     const val T_ISLAND_OVERLAY = 24 // host -> device: f32 x,y,w,h (normalized to panel); u8 pngBytes[]
     const val T_SPOTIFY_MEDIA = 25 // host -> device: u8 active; u8 hasArt; u16 tLen; u16 aLen; u8 playbackState; u8 posTenths; u32 posSec; u32 durSec; utf8 title, artist; artBytes
     const val T_SPOTIFY_SPECTRUM = 26 // host -> device: u8 bass (0..255); u8 bands[24] (0..255)
-    const val T_STREAM_PROFILE = 28
+    const val T_STREAM_MODE = 28 // host -> device: u8 lightChosen; u8 lightRunning; u8; u8 acknowledged; u16 w,h,fps,targetMbps; u32 measuredMbps*100
     const val T_SCREEN_OFF_WAKE = 27 // host -> device: wake tablet screen from Moon mode
 
     // control message types (device -> host)

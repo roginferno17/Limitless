@@ -1,5 +1,76 @@
 # PROGRESS.md — work log
 
+## 2026-12-26 - Apps no longer open on the tablet screen when there is no tablet (fix pipeline step 4)
+
+- The user shut the laptop down with Brave open on the tablet; afterwards it could not be reached. The step 4 fix did not cover this. The log at 05:42 says `window rescue (host exit): moved 0 window(s)`: Windows closes the apps during shutdown too, so none were left to move. The virtual screen stayed on, and Brave and Chrome opened on it after the restart.
+- The virtual screen is now on only while a tablet is connected (`host/tablet_screen.inl`). It goes off when the tablet stays away, on disconnect (window button and tray), on exit and on shutdown. Windows saves only the layout without it, so it also starts off after a crash or an empty battery.
+- Fixed a crash found on the way: if the screen disappeared during a stream, the encoder used a released graphics context.
+- If Windows drops the screen while the tablet is connected, it comes back after about 2 seconds. Windows put back out of sight after the switch-off are moved too.
+- Tested with a stand-in tablet and normal, maximized and minimized test windows: startup with the screen left on, a simulated shutdown message, a short drop (nothing moved), a lasting loss, reconnecting, and Windows dropping the screen. All test windows ended on the laptop.
+- Not verified: the real tablet, a real shutdown, and sleep. If Limitless crashes, the screen stays on until Limitless or the laptop restarts. Previous build: `windows/build/previous/Limitless-before-screen-off.exe`.
+
+## 2026-12-26 - Tablet taskbar works beside Genshin, tested on the real game (fix pipeline step 7)
+
+- While a game that minimizes without focus is in front, a finger tap on a tablet taskbar button is no longer passed to Explorer. `host/taskbar_taps.inl` reads which app the button belongs to and shows, hides or starts it on the tablet without taking focus.
+- Root cause of the remaining minimizes: a window can stay the active one of its own thread after Windows refused it the focus. Restoring it then takes the focus even with `SW_SHOWNOACTIVATE`. Measured with a test window beside the real game: every restore in that state lost focus, except when the window was hidden first (2 of 2 kept). `dropOwnActivation` does that.
+- Windows are kept inside the tablet screen, so nothing hangs over the game. Spotify cannot be shorter than the tablet screen, so it covers part of the taskbar area or sits behind it.
+- Verified with `adb` taps on the tablet and Genshin Impact in front. Final build, 7 of 7 without focus loss: start Explorer, hide it, restore it, restore Brave, restore Spotify, tap inside Spotify, tap the desktop. Build before it (only window positioning differs): 3 of 3 restores forced into the bad state, 3 of 3 Explorer starts.
+- Limits during such a game: Start, Search, the tray, a long press on the taskbar and the desktop do nothing, because they need the focus. Not verified: a mouse click on the tablet with Genshin in front (the game holds the mouse), starting apps other than Explorer, other games.
+- The `Genshin Borderless` shortcut below is no longer needed and was never tested. Previous build: `windows/build/previous/Limitless-taskbar-taps-v2.exe`.
+
+## 2026-12-26 - Tablet input during games no longer blocked (fix pipeline step 7)
+
+- The user rejected the desktop guard below because it disabled the tablet desktop and taskbar. It is removed.
+- Taskbar app buttons offer no UI Automation press action, and Start, Search and typing need focus, so focus must be allowed to leave the game. Games that survive that need no protection.
+- `watchFullscreenFocusLoss` (`host/touch.inl`) learns whether the current fullscreen app minimizes without focus. If it stays open, tablet input is fully normal; if it minimizes, the focus shield stays. Three-finger Show Desktop is ignored for both.
+- Measured in the live app. Stand-in that stays open: 7 of 7 clicks (app, desktop, taskbar) worked with focus and it never minimized. Stand-in that minimizes: 3 of 3 app clicks left it in front; desktop clicks still minimize it. A stand-in misread once as "stays open" was minimized by one click, then learned correctly.
+- Genshin Impact runs elevated, so Limitless cannot change its window. Desktop shortcut `Genshin Borderless` starts it with `-screen-fullscreen 0 -screen-width 1920 -screen-height 1080 -popupwindow`. Not verified: that shortcut, and finger touch with this build.
+
+## 2026-12-26 - Tablet desktop and taskbar clicks still minimized Genshin (fix pipeline step 7)
+
+- With the mouse guard running, Genshin still minimized. Tested in the live app with a stand-in game: clicks on a Chromium window and on an empty taskbar spot kept the game in front; clicks on the desktop (2 of 2) and on taskbar buttons (2 of 2) did not, because Explorer takes focus itself.
+- `desktopGuardThread` (`host/tablet_windows.inl`) covers the tablet desktop, below all apps, and the taskbar with two invisible non-activating windows while a fullscreen app is in front on the laptop. No hook is used.
+- Installed at 00:01 with Genshin in front: it kept focus through the restart, and the guard was the window under all four desktop and taskbar points checked. Previous build: `windows/build/previous/Limitless-before-desktop-guard.exe`.
+- Limit: tablet desktop icons and taskbar do nothing during a fullscreen game. Not verified: a real click with Genshin in front, touch on the guard, CPU cost.
+
+## 2026-12-25 - Mouse clicks on the tablet minimized fullscreen games (fix pipeline step 7)
+
+- The user reported Genshin Impact still minimizing. The log since the 18:48 start had no touch entries, so the presses were mouse clicks; the step 7 guard only covered touch.
+- `mouseShieldReport` (pointer thread) and `mouseShieldTickLocked` (touch thread) in `host/touch.inl` extend the guard to the window under the mouse. The mark is removed as soon as the fullscreen app is no longer in front.
+- Measured with a stand-in game that minimizes on focus loss: without the mark, one click on a plain window or on Minecraft took focus; with it, the game kept focus. The guard code itself, compiled into a test program, kept the game in front for a plain window, delivered its clicks, and removed the mark afterwards.
+- Installed to `dist` and restarted at 23:55; the tablet stream came back at 120 fps. Previous build: `windows/build/previous/Limitless-before-mouse-guard.exe`. Not verified: a real click in the full app, browsers, the tablet taskbar, Genshin Impact itself.
+
+## 2026-12-25 — Strip of the laptop screen on the tablet
+
+- Cause: Minecraft's fullscreen window was 9 px larger than the laptop screen on every side (-9,-9 to 1929,1089), so its left edge covered the tablet's right edge.
+- `fitFullscreenOverhang` (`host/tablet_windows.inl`) resizes a foreground fullscreen window that overhangs its screen by up to 32 px. It tries at most three times in a row and only runs in Display mode.
+- Verified: Minecraft accepted the exact size when set by hand and kept it for the 10 s watched. The built-in version corrected a test window of the same size twice; it has not yet run on Minecraft itself.
+
+## 2026-12-25 — Rest of the fix pipeline (steps 3, 4, 7-13 and 15-19)
+
+Tablet app 0.4.18 (versionCode 30). Installed on `dd5697a0` by the packaged build. Most checks
+used a stand-in tablet, a laptop program speaking the same protocol, plus test windows. No real game was run.
+
+On the real tablet: a tap, swipe and long press (`adb shell input`) during a fullscreen test window left its focus alone;
+Light ran at 60 fps with touch, no Island, and Back opening the controls; Smooth returned; quitting Limitless minimized the
+tablet window onto the laptop; the idle Island drew about 32 frames a second.
+
+- Scrolling (3): stays on the screen under the pointer or finger.
+- Disconnect (4): tablet windows are minimized onto the laptop after a lasting loss, not after a short glitch, and stay there. The display lock is released when the tablet is lost.
+- Touch during a game (7): a fullscreen test window kept focus and saw no input from tablet taps, swipes, long presses and multi-finger gestures. With the pointer locked to the laptop it did not move (three runs).
+- Pointer (8): one pointer in all six cases, decided from what desktop capture reports.
+- Game speed (9): see `BENCHMARKS.md`.
+- Modes (10, 11): Smooth and Light replace the three profiles, USB2 Auto Lite and the 60 fps Power Sync choice. Simulated battery forced Light and ignored a request for Smooth; Smooth returned afterwards.
+- Weak link (12): bitrate falls first and recovers. The first version sank to 10 Mbps on the real tablet, whose few late frames do not depend on bitrate; a small step down is now a trial that is undone unless it helps. The Intel encoder needed unconstrained VBR, because it refuses bitrate changes in CBR.
+- Mouse hook (13): runs on its own thread, with a second thread for sending.
+- Background work (15): slower pointer loop at rest, longer capture wait on a still picture, idle Island at about 30 redraws a second.
+- Removed (16, 17): weather, NVML and CPU temperature queries; NVENC route; software H.264 fallback; old touch engine; unused leftovers. If Intel encoding is unavailable, streaming now reports an error.
+- Split (18): `limitless.cpp` plus 19 parts in `host/`; compiled code identical.
+
+Wallpaper Engine used 70% of the Intel GPU and cut a moving picture on the tablet from about 95 to 65 fps.
+
+Still open: real games, a real cable or charger unplug, and real multi-finger gestures.
+
 ## 2026-12-25 — Batch of small fixes (fix pipeline steps 2, 5, 6 and 14)
 
 Tablet app 0.4.17 (versionCode 29), installed on `dd5697a0` by the packaged build.

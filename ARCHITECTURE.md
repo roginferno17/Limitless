@@ -8,7 +8,7 @@
 │  adb (device guard → dd5697a0) ── adb forward tcp:44001-44003 ──┐                                   │
 │  display (VDD config, topology, mode switch, Adaptive Power Sync)│                                   │
 │  capture (DXGI Desktop Duplication / WGC) → D3D11 texture        │                                   │
-│  encode (IVideoEncoder: NVENC | QSV) ── frame headers + Annex-B  │                                   │
+│  encode (Intel Quick Sync via MF)    ── frame headers + Annex-B  │                                   │
 │  transport (framing, bounded queues, credits, clock sync) ───────┤                                   │
 │  input (touch/pen injection, display lock, Island intercept, pointer bridge)                         │
 │  telemetry (stream stats, foreground app, audio mixer, display lock; trimmed Session 63)                               │
@@ -61,25 +61,25 @@ The default route on this laptop requires the signed VDD output to belong to Iri
 1. **Capture** `IDXGIOutputDuplication` on the VDD monitor output → BGRA D3D11 texture (same adapter as VDD render adapter).
    The stream worker pumps Duplication during its pacing idle window into a 2-slot BGRA ring (both slots hold the
    newest 2 queued frames; 2-frame prefill); each 8.33ms send slot converts one queued frame to NV12 via a pre-created VideoProcessor input
-   view and flushes once before NVENC. This absorbs DWM/VDD delivery jitter (mixed 144Hz primary / 120Hz VDD) so every
+   view and flushes once before encoding. This absorbs DWM/VDD delivery jitter (mixed 144Hz primary / 120Hz VDD) so every
    encoded frame is fresh. Stream worker runs `THREAD_PRIORITY_HIGHEST`; the high-res waitable-timer pacing loop keeps an
    exact nanosecond slot grid (`frameDurNs`), recovers lateness gradually (<=0.2 ms/frame bounded slew, >8 ms stalls
    rebase) instead of catch-up bursts, and uses a non-blocking in-flight cap (12; startup prime cap 6) with adaptive
    bitrate pressure threshold >=24 skips/3s (steady state holds 0 skips/s).
 2. **Convert** BGRA→NV12 on GPU (compute/pixel shader, same adapter).
-3. **Encode** NVENC (D3D11 registered NV12 texture, zero copy) or QSV (oneVPL D3D11 allocator on iGPU).
-   HEVC Main, ULTRA_LOW_LATENCY tuning, P1–P3, CBR, no B-frames, lookahead off, VBV = 1 frame,
-   repeatSPSPPS, intra-refresh (no periodic IDR except start/recovery), AUD off.
+3. **Encode** Intel Quick Sync through Media Foundation, the only encoder since 2026-12-25. Smooth: HEVC Main with
+   unconstrained VBR, so the bitrate can change without restarting the encoder. Light: H.264 CBR at 10 Mbps. There is no
+   software fallback; if the encoder fails, the error is shown.
+   **Bitrate governor** (Smooth): ladder 10/15/25/40/60/80/120 Mbps, starting at 60. If 30% of frames are late it drops at
+   once to what got through. At 7% it tries one step down (not below 25) and undoes it unless late frames clearly fall.
+   It climbs after a calm spell and never lowers the frame rate.
 4. **Packetize**: `[VFrameHeader | Annex-B AU]`; config (VPS/SPS/PPS) packet before start and before every IDR.
 5. **Pace/backpressure**: bounded frame ring; device sends `VStats` periodically (~16 ms / 62 Hz streaming; 200 ms in native modes since Session 49) with consumed seq / renderedSeq
    / decode-present queue; before the first rendered frame the host primes at most 6 frames, then caps outstanding at 12
    and skips *new capture* non-blockingly when full (never compressed refs). Decoder overflow ⇒ `REQUEST_IDR`.
 6. **Low VRAM footprint**: the capture jitter ring has exactly 2 BGRA slots (the pacing loop only ever queues 2;
-   ~18.4 MB at 1920x1200 instead of 36.9 MB for 4), the NVENC bitstream buffer is capped at 2 MiB instead of
-   `frameSize*2` (~6.9 MB), and the CPU NV12 buffer is only allocated on the explicit CPU fallback path. The stream
-   worker owns the D3D11 duplication device/ring/NVENC session and releases all of them on STOP, mode switch to native
-   tablet modes, or disconnect: measured Limitless dedicated GPU memory is ~88.7 MB while streaming (of 8 GB RTX 4060
-   VRAM) and 0 MB when not streaming.
+   ~18.4 MB at 1920x1200 instead of 36.9 MB for 4). The stream worker owns the duplication device, ring and encoder and
+   releases them on STOP, mode switch to the Deck, or disconnect.
 7. **Orientation / portrait capture**: stream dimensions are dynamic — `1920x1200` landscape or `1200x1920` portrait.
    The tablet reports orientation (`Orientation` control message 109); the host rotates the VDD with
    `ChangeDisplaySettingsEx` (`DM_DISPLAYORIENTATION` + swapped width/height, position and refresh preserved),
@@ -88,7 +88,7 @@ The default route on this laptop requires the signed VDD output to belong to Iri
    while the desktop is `1200x1920`): the GPU zero-copy path rotates into portrait NV12 via
    `ID3D11VideoContext1::VideoProcessorSetStreamRotation`, while the explicit CPU fallback rotates pixels with
    `rotateBgraCpu` before `convertBgraToNv12`. The capture ring/staging textures use the raw duplicated surface size;
-   NVENC and the `VFrame` header use the logical portrait/landscape stream size. `vddSetRefresh` preserves orientation
+   The encoder and the `VFrame` header use the logical portrait/landscape stream size. `vddSetRefresh` preserves orientation
    when Adaptive Power Sync switches 120 <-> 60 Hz.
 
 ## 5. Android decode
@@ -118,7 +118,7 @@ The default route on this laptop requires the signed VDD output to belong to Iri
 ## 6. Display integration (Windows)
 
 - Driver: **VirtualDrivers/Virtual-Display-Driver** (signed, MIT). Config: `C:\VirtualDisplayDriver\vdd_settings.xml`.
-- Modes configured: 1920x1200@120/60 (default 120), 2560x1600@120/60, 1600x1000@120/60, 1920x1080@60 (USB2 Auto Lite; installed VDD config updated + device restarted in Session 48, device re-enumerated as DISPLAY10).
+- Modes configured: 1920x1200@120/60 (default 120), 2560x1600@120/60, 1600x1000@120/60, 1920x1080@60 (old USB2 Auto Lite; installed VDD config updated + device restarted in Session 48, device re-enumerated as DISPLAY10).
 - Monitor identified via `QueryDisplayConfig` device path; layout profile (position relative to primary, scaling 100%)
   stored in `%APPDATA%\Limitless\profiles.json` and applied with `SetDisplayConfig`.
 - Mode switching (Adaptive Power Sync / settings): `ChangeDisplaySettingsEx` on the VDD monitor only
@@ -141,23 +141,14 @@ The default route on this laptop requires the signed VDD output to belong to Iri
   60.0 fps / ~35 ms E2E. Session 65 also dequeues the newest GPU capture-ring frame (skipping stale queued frames).
 - Adaptive Power Sync: `RegisterPowerSettingNotification(GUID_ACDC_POWER_SOURCE)` + `WM_POWERBROADCAST`;
   AC lost → 60 Hz VDD mode + 60 fps encode + tablet DisplayInfo(60) → panel mode 60; AC restored → 120. Events, no polling.
-- **USB2 Auto Lite mode (Session 48, updated 2026-12-18)**: host Settings `USB2 AUTO LITE MODE` toggle (`HKCU\Software\Limitless\autoLiteMode`,
-  default ON). When on battery (on the default Intel route, or battery/non-dGPU on `--nvenc`) the host switches
-  the extension to a lightweight 16:10 simple profile: VDD `1920x1200@60` (portrait `1200x1920`), stream 60 FPS only, 10 Mbps CBR
-  H.264 via Intel Quick Sync Video H.264 Encoder MFT (CPU AVX2 BGRA->NV12 + CPU capture staging with static-frame reuse, 4 ms wait slice without spin-wait, 60 Hz cursor polling), and tablet `DisplayInfo(60)` -> H.264 hardware decoder `OMX.qcom.video.decoder.avc`. Designed for the
-  USB 2.0 HS link (~10 Mbps vs ~263 Mbps tunnel). `probeCaptureGpuState()` enumerates DXGI adapters/outputs (VDD preferred,
-  else primary/secondary) at startup, display/power events and every ~3 s; `g_dgpuActive` is true only when that output's
-  adapter is NVIDIA/AMD (or Intel Arc). `applyPowerSync()` computes effective target FPS/resolution; entering/leaving Lite
-  calls `applyDisplayTransition()` which stops the worker, switches VDD mode, syncs geometry/DisplayInfo and restarts the
-  correct worker (`streamWorkerThread` NVENC HEVC or `streamWorkerThreadLite` H.264). Leaving Lite (AC + dGPU with setting
-  ON) restores the saved `resolutionMode` and Power Sync FPS/NVENC pipeline. Lite encodes H.264 (`VFrame` codec=2) with
-  SPS/PPS CONFIG packets before first/key frames. Hardware label `INTEL QSV H264`; if QSV MFT creation/init fails, Microsoft
-  H.264 Encoder MFT software fallback is used and explicitly surfaced in log/status/UI (`SOFTWARE H264 FALLBACK`)
-  - never silent (recorded in BENCHMARKS.md). The active encoder label (`INTEL QSV H264 (LITE 1200p60)` /
-  `SOFTWARE H264 FALLBACK (LITE 1200p60)` / `NVENC HEVC`) is surfaced in host logs/status/UI rather than telemetry
-  (Session 63 trimmed telemetry to fields consumed by the native UI); host
-  UI RESOLUTION/BITRATE/POWER SYNC rows show the active Lite override; Settings shows live state + toggle. Test env
-  overrides `LIMITLESS_FORCE_LITE=1|2|3` and `LIMITLESS_LITE_SOFTWARE=1` simulate conditions/fallback only (logged
+- **Smooth and Light modes (2026-12-25)**: they replace the three stream profiles and USB2 Auto Lite. The choice is
+  `HKCU\Software\Limitless\streamMode` (0 Smooth, 1 Light), set from the host window or the tablet Deck (`stream_mode`).
+  - Smooth: 1920x1200@120 HEVC by default, with the governor above.
+  - Light: 1920x1200@60 H.264 at 10 Mbps with picture, touch and mouse only. Island, music visuals, stats and album art are
+    off; Back opens the controls. Sound and webcam run only when started by the user.
+  - Battery always uses Light. The charger brings back the chosen mode.
+  - `applyDisplayTransition()` stops the worker, switches the VDD mode, sends `DisplayInfo` and restarts the stream.
+  - Test override `LIMITLESS_FORCE_LITE=1` simulates battery (logged
   `[TEST OVERRIDE]`). Android 0.4.11 (versionCode 23; letterboxing added in 0.3.4/6; iPhone-style capsule sliders added in 0.3.6/8; Island smooth spring/cached transitions added in 0.3.7/9; atomic multi-pointer TouchFrame + host touch gestures added in 0.3.9/11; Session 56 removed Deck teleport chrome/hotkey telemetry; Session 57 reverted all custom window placement/Win+D/animation/teleport behavior to vanilla Windows and reduced Island to five quick tiles on 0.4.1/13; Session 58 removed the Deck media player overlay/SMTC telemetry/media RPCs on 0.4.2/14; Session 59 added FxSound-style Tablet Sound FX profiles/DSP, AudioFxState type 20, audio_fx RPC and the Deck SOUND FX card on 0.4.3/15; Session 60 removed the experimental Island themes/Violet Glass renderer and its IslandConfig theme byte/registry setting on 0.4.4/16; Session 61 removed the busy clock cursor shape so wait/app-starting cursors stay arrow on 0.4.5/17; Session 62 moved the Display-mode cursor into the 120 Hz GL video frame (shared CursorGlyph artwork; native CursorView only in Deck/expanded Island), redrew the existing texture on no-new-frame vsyncs instead of swapping an unrendered buffer, and removed the laptop benchmark console board on 0.4.6/18; Session 63 removed the unused host telemetry pipeline and device TabletTelemetry, added tablet-taskbar activation handoff, queued touch click injection and Island hook cleanup, and trimmed hot-path allocations on 0.4.7/19; Session 64 repaired protocol doc encoding/integrity; Session 65 added event-driven per-frame VStats credit feedback/adaptive credit window, newest-frame capture dequeue, same-vsync decoder latch + per-buffer SurfaceTexture transform refresh, 250 Hz cursor + direct control-thread GL cursor updates with atomic snapshot and single-union native cursor invalidation, Island lightweight transition shell, Deck/Theme/Icons cached geometry/shaders/paths/cached text, process-loopback BT audio capture, and focused-tablet-window z-order promotion above pinned topmost windows on 0.4.8/20; Session 67 replaced the primary touch gesture path with native Windows synthetic touch (CreateSyntheticPointerDevice/InjectSyntheticPointerInput: native scroll/pinch/tap, two-finger pan via primary contact, late second finger pinch, long-press/two-finger tap right click, custom 3/4-finger gestures preserved, legacy wheel engine as logged fallback), added Android `TCP_NODELAY`, unbuffered touch dispatch and single-buffer TouchFrame packet builds, on 0.4.9/21; Session 68 rejects the transient identity SurfaceTexture transform before first draw and keeps the last valid Y-flip/crop matrix on decoder start/reconnect so the desktop never flips upside down on 0.4.10/22; Session 69 suppresses the GL cursor overlay while Windows composites the pointer into the VDD capture during a native window move/size loop, removing the double cursor while dragging windows between displays, on 0.4.11/23) aspect-fits the video with `glViewport`/letterboxing in `VideoGlView`
   and maps touch/cursor/host-touch through the same viewport in `MainActivity` (16:10 streams still fill the panel).
 - **Resource optimizations (Session 49)**: host polling/UI/telemetry hot paths were retuned without changing
@@ -259,15 +250,18 @@ The Island opens by cursor hover or tablet touch. The shortcut-only Keybind mode
     Windows/Chromium scrolling); if spreading starts later while panning, the second native contact is injected on
     demand and native pinch takes over (4% span change from the initial two-finger distance); two-finger tap (<=420 ms,
     within slop) queues a right click at the centroid; extra fingers are ignored once native contacts are committed.
+  - While a fullscreen app is in front on the laptop, or the pointer is locked to the laptop, touches that would press
+    laptop keys or mouse buttons are ignored (two-finger tap, 3/4-finger gestures). The touched tablet window is marked
+    `WS_EX_NOACTIVATE` for the length of the touch, or while the mouse is over it, so the game keeps focus.
+    Explorer ignores that mark, so taps on the tablet taskbar are not injected then: `host/taskbar_taps.inl` finds
+    the button's app through UI Automation and shows, hides or starts it without activation.
+    Apps seen to stay open without focus (`watchFullscreenFocusLoss`) are exempt, so tablet input beside them is unrestricted.
   - 3/4 fingers: centroid swipe recognition with 32-DIP threshold: 3-finger swipe up `Win+Tab` Task View; down standard
     global `Win+D` Show Desktop; left/right `Alt+Tab` / `Alt+Shift+Tab`; 3-finger tap `Win+S` Search; 4-finger
     left/right `Win+Ctrl+Right/Left` virtual desktops; 4-finger tap `Win+N` notifications. No native touch is injected
     for these custom gestures, so they fire cleanly on release/lift.
-  - Legacy fallback: if `CreateSyntheticPointerDevice` fails, it is logged once and `touchProcessLegacyFrameLocked`
-    (Session 55 mouse/wheel engine: 4-DIP left-drag, fractional wheel/HWheel pan + 260 ms inertia, `Ctrl+wheel` pinch,
-    12-DIP edge swipes) handles frames so touch is never silently dead. When native touch is available, the old
-    wheel/Ctrl+wheel/edge-swipe shortcuts are retired because native touch owns pan/pinch/scroll and Android edge-back
-    gestures are not overridden.
+  - If `CreateSyntheticPointerDevice` fails, the status shows it and setup is retried after 5 s. The old mouse/wheel
+    engine was removed on 2026-12-25.
   - When Display Lock targets another display (e.g., Laptop): the host never moves, unclips, or clicks the host mouse
     cursor; it delivers contacts to the Tablet/VDD display through the same synthetic touch device (single contact,
     real virtual-screen pixels), preserving lock status. Windows touch-to-mouse promotion for legacy apps is
@@ -288,8 +282,17 @@ The Island opens by cursor hover or tablet touch. The shortcut-only Keybind mode
   (`LAPTOP`/`TABLET` buttons, disabled while locked; hint lists the current labels); tablet Deck / Island `LOCK` uses
   the `display_lock` RPC to lock to the tablet (refuses while already locked and reports the unlock hotkey). Telemetry
   carries `displayLock.{active,target}` so the Deck/Island reflect the real lock state. Lock persists across stream
-  stop/mode change/disconnect/tablet app loss; released on the unlock hotkey, host exit, or if the locked display
-  disappears (`WM_DISPLAYCHANGE`).
+  stop/mode change; released on the unlock hotkey, host exit, tablet loss, or if the locked display disappears.
+- **Tablet screen on/off (2026-12-26)**: `host/tablet_screen.inl` adds the virtual screen to the desktop when a tablet
+  answers and removes it when the tablet stays away, on disconnect, exit and shutdown. Only the layout without it is
+  saved (`SDC_SAVE_TO_DATABASE`); switching it on and its mode changes last for the session only, so Windows always
+  starts without it. The UI thread owns the switching; the launch thread asks through `WM_APP + 26`.
+- **Window rescue (2026-12-25)**: before the screen goes off, `rescueTabletWindows` minimizes its windows onto the
+  laptop. `rescueLeftoverWindows` then catches windows that Windows puts back out of sight. Short glitches move nothing.
+- **Fullscreen overhang (2026-12-25)**: `fitFullscreenOverhang` fits a foreground fullscreen window that is up to 32 px
+  larger than its screen, because the excess shows on the neighbouring display. Uses `SetWindowPos` only.
+- **One pointer (2026-12-25)**: the tablet draws its pointer only while DXGI reports a separate pointer. When Windows has
+  already composed the pointer into the picture, the tablet draws none.
 - **Host Settings / keybind editor (Session 45)**: the Direct2D host console has a `SETTINGS` pill beside the primary
   CTA; it opens a `HOST CONSOLE / SETTINGS` screen (`KEYBINDS`) listing all three global shortcuts (Lock Laptop Display,
   Lock Tablet Display, Lock Display Under Cursor; Session 56 removed Window Teleport). Clicking a row enters
@@ -364,11 +367,11 @@ The Island opens by cursor hover or tablet touch. The shortcut-only Keybind mode
   glass track, white filled capsule, inline icon; Session 51), five compact quick tiles (LOCK, SHOT, CAM, AUDIO,
   IMMERSIVE with real state) and expandable 2x2 glass App Audio Mixer (4 visible apps of up to 12,
   cached PNG icons, per-app slider + mute, `set_app_volume`/`set_app_mute`). Host knows activation zone + interactive
-  rect (`IslandState`, re-sent via `onIslandGeometry` when the mixer toggles); while expanded the host installs
+  rect (the hook runs on its own `MouseHook` thread and sends through `MouseHookSend`; `IslandState` is re-sent via `onIslandGeometry` when the mixer toggles); while expanded the host installs
   `WH_MOUSE_LL` in every mode, swallows clicks inside the panel and captures left-button up outside it (slider drags
   never stick), forwards `WM_MOUSEMOVE` while captured so glass sliders track continuously, forwards wheel notches
   as `IslandScroll` 19, and swallows right clicks as `IslandDismiss` 16 (peek dismiss + hover latch until cursor
-  leaves). The hook ignores injected events (`LLMHF_INJECTED`) and `updateIslandHookOnUi` clears stale
+  leaves). The hook ignores injected events (`LLMHF_INJECTED`) and `updateIslandHook` clears stale
   left/right swallow flags (releasing an in-flight Island touch up when connected) whenever the hook is
   unhooked or the panel is no longer expanded, so a collapse mid-drag can never swallow a later normal
   click. Cursor moves drive slider drags through the normal `Cursor` stream; tapping outside an open panel
@@ -456,7 +459,7 @@ FPS/Performance dashboard.
   keeps desired true and retries. Host **STOP STREAM** clears desired (no relaunch until **LAUNCH**); `--no-autolaunch`
   disables startup auto-launch for debugging. Launch uses saved resolution/Power Sync/hotkeys as before. Android
   app version is 0.4.11 / versionCode 23; handshake appVersion string updated to 0.4.11.
-- Windows app tray-resident; pre-initialized D3D/NVENC and adb session; Launch = ensure tunnels + `am start`
+- Windows app tray-resident; pre-initialized adb session; Launch = ensure tunnels + `am start`
   (or foreground intent) + show; Android Activity is singleTop and reuses warm process; warm launch → first IDR.
 - Reconnect manager: adb device watcher (poll `adb get-state` 1 s while disconnected, event on cable attach),
   re-forwards ports, relaunches activity if killed, restarts encoder session, requests IDR, restores mode.
@@ -471,6 +474,11 @@ FPS/Performance dashboard.
   `ro.product.model=21051182G` & `ro.product.device=nabu`. All guest app updates install with `adb -s dd5697a0 install -r`.
 
 ## 11. Source layout
+
+The host app is one translation unit: `windows/src/app/limitless.cpp` includes the parts in `windows/src/app/host/` in this
+order, and each part uses what the earlier ones define: `core`, `modes`, `display_lock`, `device`, `audio`, `camera`,
+`touch`, `island_mouse`, `tablet_windows`, `control`, `capture`, `cursor`, `encoder`, `stream`, `music`, `telemetry`,
+`connection`, `settings_ui`, `main_ui` (all `.inl`).
 
 See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
 `windows/src/{app,ui,adb,display,capture,encode,transport,stream,input,telemetry,control,core,tools}`,
@@ -495,7 +503,7 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   master/brightness and Island app mixer (Session 51); `Art.switch()` draws pill switches; `Art.mark()` is the infinity loop. Used
   across `DashboardView` (Deck) and `IslandView` (liquid-glass panel/tiles/cards). `AppIcons` decodes/caches host-sent mixer PNG icons.
   `Icons` keeps only the icons actually drawn (media and teleport icons removed in Sessions 57-58; dead branches removed in Session 42).
-- **Windows host (`limitless.cpp`)**: Direct2D console recolored to match: obsidian background with a subdued
+- **Windows host (`host/main_ui.inl`, `host/settings_ui.inl`)**: Direct2D console recolored to match: obsidian background with a subdued
   burgundy header wave, dark DWM caption (`RGB 13,10,12`), dark panels with dark hairlines, white capsule CTA with dark
   ink + crimson trailing circle, dark active pills, white status text and
   infinity brand mark; mode rail shows DISPLAY / DECK only (Performance and Hybrid removed). The Session 62 console is
@@ -521,7 +529,7 @@ See repository tree in `PIPELINE.md` §Repo / `README.md`. Modules:
   Master volume slider/mute in the Island/Deck control the real Windows default render endpoint
   (`IAudioEndpointVolume`) via `set_volume`/`set_mute` and sync back over `AudioLevel` (type 17) plus telemetry;
   the per-app mixer uses `IAudioSessionManager2`/`ISimpleAudioVolume` session volume/mute.
-- **Host capture (`windows/src/app/limitless.cpp`)**: a dedicated audio thread initializes COM (MTA), connects
+- **Host capture (`windows/src/app/host/audio.inl`)**: a dedicated audio thread initializes COM (MTA), connects
   loopback audio channel 44004 (handshake channel 4, token), gets the current default `eRender/eConsole` endpoint,
   and opens **system-wide process loopback** (Session 65: `ActivateAudioInterfaceAsync` on
   `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` with `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`,

@@ -9,8 +9,8 @@ android {
         applicationId 'dev.limitless.app'
         minSdk 30
         targetSdk 34
-        versionCode 29
-        versionName '0.4.17'
+        versionCode 30
+        versionName '0.4.18'
     }
 
     compileOptions {

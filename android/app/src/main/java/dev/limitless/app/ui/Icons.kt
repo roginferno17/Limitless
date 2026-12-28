@@ -22,15 +22,6 @@ object Icons {
     const val MOON = 18
     const val HAND = 19
     const val MIXER = 20
-    const val THERMO = 21
-    const val CHIP = 22
-    const val WEATHER_SUN = 23
-    const val WEATHER_CLOUD = 24
-    const val WEATHER_PARTLY = 25
-    const val WEATHER_RAIN = 26
-    const val WEATHER_STORM = 27
-    const val WEATHER_FOG = 28
-    const val WEATHER_SNOW = 29
 
     private val st = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -131,28 +122,6 @@ object Icons {
         cubicTo(8.8f, 21.0f, 7.0f, 18.4f, 6.2f, 14.5f)
         close()
     }
-    private val chipBody = roundRect(6.4f, 6.4f, 17.6f, 17.6f, 2.0f)
-    private val chipCore = roundRect(9.4f, 9.4f, 14.6f, 14.6f, 1.0f)
-    private val cloudPath = Path().apply {
-        moveTo(7.2f, 18.2f)
-        lineTo(17.4f, 18.2f)
-        cubicTo(19.9f, 18.2f, 21.6f, 16.5f, 21.6f, 14.3f)
-        cubicTo(21.6f, 12.3f, 20.1f, 10.7f, 18.1f, 10.4f)
-        cubicTo(17.5f, 7.2f, 14.8f, 5.2f, 11.8f, 5.4f)
-        cubicTo(8.9f, 5.6f, 6.8f, 7.9f, 6.4f, 10.8f)
-        cubicTo(4.2f, 11.2f, 2.6f, 12.9f, 2.6f, 15.0f)
-        cubicTo(2.6f, 16.9f, 4.4f, 18.2f, 7.2f, 18.2f)
-        close()
-    }
-    private val stormBolt = Path().apply {
-        moveTo(13.2f, 14.2f)
-        lineTo(10.8f, 18.2f)
-        lineTo(13.0f, 18.2f)
-        lineTo(11.6f, 21.8f)
-        lineTo(15.2f, 17.0f)
-        lineTo(13.0f, 17.0f)
-        close()
-    }
 
     fun draw(c: Canvas, kind: Int, cx: Float, cy: Float, size: Float, color: Int, sw: Float = 2.2f) {
         val k = size / 24f
@@ -222,58 +191,6 @@ object Icons {
                 c.drawCircle(6.2f, 9.0f, 2.1f, fl)
                 c.drawCircle(12.0f, 15.2f, 2.1f, fl)
                 c.drawCircle(17.8f, 7.6f, 2.1f, fl)
-            }
-            THERMO -> {
-                c.drawLine(12f, 4.2f, 12f, 13.8f, st)
-                c.drawCircle(12f, 16.8f, 3.2f, st)
-                c.drawCircle(12f, 16.8f, 1.4f, fl)
-                c.drawLine(15.8f, 6.6f, 18.0f, 6.6f, st)
-                c.drawLine(15.8f, 10.2f, 17.6f, 10.2f, st)
-            }
-            CHIP -> {
-                c.drawPath(chipBody, st)
-                c.drawPath(chipCore, fl)
-                for (p in floatArrayOf(9.4f, 14.6f)) {
-                    c.drawLine(p, 3.8f, p, 6.4f, st)
-                    c.drawLine(p, 17.6f, p, 20.2f, st)
-                    c.drawLine(3.8f, p, 6.4f, p, st)
-                    c.drawLine(17.6f, p, 20.2f, p, st)
-                }
-            }
-            WEATHER_SUN -> {
-                c.drawCircle(12f, 12f, 4.4f, st)
-                c.drawPath(brightnessRays, st)
-            }
-            WEATHER_CLOUD -> {
-                c.drawPath(cloudPath, st)
-            }
-            WEATHER_PARTLY -> {
-                c.drawCircle(7.4f, 8.0f, 3.0f, st)
-                c.drawLine(7.4f, 2.8f, 7.4f, 4.0f, st)
-                c.drawLine(2.4f, 8.0f, 3.6f, 8.0f, st)
-                c.drawLine(3.9f, 4.5f, 4.9f, 5.5f, st)
-                c.drawPath(cloudPath, st)
-            }
-            WEATHER_RAIN -> {
-                c.drawPath(cloudPath, st)
-                c.drawLine(8.2f, 19.6f, 7.2f, 22.0f, st)
-                c.drawLine(12.2f, 19.6f, 11.2f, 22.0f, st)
-                c.drawLine(16.2f, 19.6f, 15.2f, 22.0f, st)
-            }
-            WEATHER_STORM -> {
-                c.drawPath(cloudPath, st)
-                c.drawPath(stormBolt, fl)
-            }
-            WEATHER_FOG -> {
-                c.drawLine(4.0f, 8.0f, 18.0f, 8.0f, st)
-                c.drawLine(6.0f, 12.2f, 20.0f, 12.2f, st)
-                c.drawLine(4.0f, 16.4f, 17.0f, 16.4f, st)
-            }
-            WEATHER_SNOW -> {
-                c.drawPath(cloudPath, st)
-                c.drawCircle(8.4f, 20.8f, 1.0f, fl)
-                c.drawCircle(12.2f, 21.4f, 1.0f, fl)
-                c.drawCircle(16.0f, 20.8f, 1.0f, fl)
             }
         }
         c.restore()

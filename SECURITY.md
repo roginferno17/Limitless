@@ -3,7 +3,11 @@
 ## Scope & trust model
 
 Limitless connects a Windows host to one physically attached Android tablet over USB (ADB tunnel only).
-It runs no cloud services, no accounts, no telemetry uploads, no internet dependency.
+It runs no cloud services, no accounts and no telemetry uploads, and works without internet.
+
+**One internet use:** when music plays, the host may look up the cover. It sends the song and artist name to Apple
+(`itunes.apple.com`) over HTTPS and downloads the picture from the address Apple returns. Light mode does not do this.
+The weather lookup was removed on 2026-12-25.
 
 ## Guarantees
 
@@ -27,7 +31,7 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
    Hotkeys are sent as `SendInput` virtual-key combos from a fixed allowlist (modifier + single key). Global hotkeys
    registered by the host: Lock Laptop (`Ctrl+[`), Lock Tablet (`Ctrl+]`) and Lock Display Under Cursor (`[ + ]`), all configurable; they use `RegisterHotKey` or documented `GetAsyncKeyState` polling, never a keyboard hook.
 5. **No code injection** into games or other processes; no DLL loading into foreign processes; no kernel driver
-   of our own. Hooks used by Island live only inside our process and only while Island is expanded (plus the paired
+   of our own. Hooks used by Island live only inside our process and only while Island is expanded, on a thread of their own (plus the paired
    right-button release immediately after a right-click dismiss; the hook is removed on release/disconnect/exit);
    right-button down/up/dblclk inside the expanded panel are swallowed and sent only as the schema-fixed `IslandDismiss`
    control message, never reaching background windows as a context click. Left-button down inside the expanded panel is
@@ -83,8 +87,8 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
 7. **No rooting / bootloader / ADB auth bypass / lock-screen bypass.**
 8. **Approvals**: installing the VDD driver, APK, optional telemetry helper/OBS integration are user-approved
    (see AGENTS.md). Any additional permanent change requires fresh approval.
-9. **Failsafes**: Camera override restores laptop camera PnP state on toggle-off/disconnect/control-loss/host exit and on startup after a forced kill (`cameraDisabledBackup`). Display Lock clip is released on unlock hotkey, host app exit, or if the locked display is removed
-   (persists across stream/mode/disconnect by design); windows hidden by the Win+D per-display state are restored on
+9. **Failsafes**: Camera override restores laptop camera PnP state on toggle-off/disconnect/control-loss/host exit and on startup after a forced kill (`cameraDisabledBackup`). Display Lock clip is released on unlock hotkey, host app exit, tablet loss, or if the locked display is removed
+   (persists across stream/mode changes by design); tablet windows are minimized onto the laptop when the tablet stays away; windows hidden by the Win+D per-display state are restored on
    graceful host exit; mouse hooks are released on island collapse/disconnect/host exit
    (the Island works in every mode, including native modes with the video stream stopped);
    injected buttons/contacts are released when capture ends, a held button is detected, or Display Lock target changes/releases.
@@ -136,16 +140,9 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
     only hides it to the tray; stream/control sockets and global hotkeys stay active until Exit, Windows shutdown, or an
     explicit Stop Stream.
 
-18. **USB2 Auto Lite mode**: host DXGI adapter/output enumeration is read-only and used only to decide whether the
-    capture/VDD output is on a discrete GPU; the setting is a single per-user DWORD
-    `HKCU\Software\Limitless\autoLiteMode` (default ON). Switching modes uses the same documented
-    `ChangeDisplaySettingsEx` VDD control as Power Sync/Resolution (1920x1200@60 simple mode only); the VDD settings
-    config (`driver/limitless_vdd_settings.xml`, installed to `C:\VirtualDisplayDriver\vdd_settings.xml`) keeps the
-    1920x1200@60 mode under the existing signed-driver approval (no driver binary/signature, Secure Boot, HVCI or
-    Defender changes). Encoding uses the installed Intel Quick Sync Video H.264 Encoder MFT (hardware iGPU) via Media
-    Foundation; if it is unavailable, the Microsoft H.264 Encoder MFT software fallback is explicitly surfaced in
-    logs, host status/UI and telemetry (`SOFTWARE H264 FALLBACK`) - never silent. Streaming stays on the same
-    localhost/ADB-forward channels; no new listener or privilege.
+18. **Smooth and Light modes**: the choice is a per-user DWORD, `HKCU\Software\Limitless\streamMode`. Switching uses the
+    documented `ChangeDisplaySettingsEx` on the VDD only. Encoding uses the installed Intel Quick Sync encoders through
+    Media Foundation. There is no software fallback; a failure is shown. No new listener or privilege.
 
 19. **Immersive work-area expansion**: Immersive Mode uses documented Win32 APIs only (`ShowWindow` on the
     secondary taskbar, `SystemParametersInfoW(SPI_SETWORKAREA)` scoped to the Tablet/VDD monitor, and padding-preserving
@@ -172,8 +169,11 @@ It runs no cloud services, no accounts, no telemetry uploads, no internet depend
     UP/CANCEL/lock/display/mode/stream/Island changes release active injected contacts. Synthetic mouse right-clicks
     (500 ms long-press, two-finger tap) remain queued `SetCursorPos`+`SendInput` at the touch point with the existing
     settle/hold and Island-hook `LLMHF_INJECTED` bypass; custom 3/4-finger gestures send documented key combos
-    (`Win+Tab`, `Win+D`, `Alt+Tab`, `Win+S`, `Win+Ctrl+Right/Left`, `Win+N`). The fallback legacy wheel engine is used
-    only after a logged `CreateSyntheticPointerDevice` failure. `TCP_NODELAY` is set on the tablet's loopback control
+    (`Win+Tab`, `Win+D`, `Alt+Tab`, `Win+S`, `Win+Ctrl+Right/Left`, `Win+N`). If the touch device cannot be created, the
+    status shows it and setup is retried; there is no mouse fallback. During a fullscreen laptop app, or with the pointer
+    locked to the laptop, gestures that press laptop keys or mouse buttons are ignored, and the touched tablet window gets
+    `WS_EX_NOACTIVATE` for the length of the touch, or while the mouse is over it. A tap on a tablet taskbar button
+    during such a game shows, hides or starts only the app Windows itself lists for that button; the tablet sends no app name or path. `TCP_NODELAY` is set on the tablet's loopback control
     socket (and already on the host client) to avoid Nagle/delayed-ACK stalls; Android `requestUnbufferedDispatch`
     changes gesture batching only. No new listeners, privileges, hooks, package changes or system settings are
     introduced.

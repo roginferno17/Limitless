@@ -73,6 +73,7 @@ object AppState {
     @Volatile var displayLockTarget: String = ""
     /** Host tablet-audio FX state (SOUND FX card / audio_fx RPC). values are 0..100 = slider 0.0..10.0. */
     @Volatile var audioFxEnabled: Boolean = true
+    @Volatile var lightMode: Boolean = false // plain-screen mode is running
     @Volatile var audioFxProfile: Int = 0
     @Volatile var audioFxValues: IntArray = intArrayOf(45, 20, 35, 45, 40)
     @Volatile var audioFxKnown: Boolean = false

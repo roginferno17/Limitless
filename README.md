@@ -5,12 +5,12 @@
 A wired 120 Hz secondary display, Control Deck with FxSound-style tablet Sound FX profiles, and compact liquid-glass Limitless Island
 for the Xiaomi Pad 5 (Snapdragon 860) driven by an ASUS TUF F15 (i7-12700H + RTX 4060) over USB 2.0 / ADB.
 
-- **Windows host** runs DXGI capture, D3D11 NV12 conversion, and Intel Quick Sync on the Iris Xe virtual display. On AC, the default is 1920×1200 at 120 Hz with hardware HEVC. On battery, the host automatically switches to USB2 Lite at 1920×1200, 60 fps, and 10 Mbps using Intel hardware H.264. SDR stays on the D3D11 path when available. The tablet panel may stay at 120 Hz in this mode.
+- **Windows host** runs DXGI capture, D3D11 NV12 conversion, and Intel Quick Sync on the Iris Xe virtual display. On the charger, **Smooth** mode runs 1920×1200 at 120 Hz with hardware HEVC. On battery, or when chosen, **Light** mode runs 1920×1200 at 60 fps and 10 Mbps with hardware H.264. Intel is the only encoder.
 - **Android app**: Kotlin, zero-dependency custom Views + hardware-accelerated Canvas UI, MediaCodec hardware decode → SurfaceTexture → GLSurfaceView RGB quad (real 120 Hz presentation at 2560x1600; median 8.33 ms frame latch).
 - **Virtual display**: release-signed IddCx Virtual Display Driver (MIT) — genuine Windows extended display.
 - **Design (Session 39, Obsidian / Burgundy)**: near-black obsidian surfaces, deep burgundy washes, signature `#EE0039` crimson accents and clean white typography; layered dark instrument cards with hairline borders, white capsules/pills, bundled Geist + Geist Mono type, expanded custom line icon set, infinity-ring app icon (Windows `.ico` + Android adaptive/legacy launcher icon). The host Direct2D console is recolored to match; Hybrid and the Performance tab are removed (only DISPLAY / DECK).
-- **Manual stream profiles** are in the tablet's **Void / Control Deck → Stream Profile** card. Normal follows the saved host settings. Fluidity Preferred encodes 1600×1000 at 120 fps with a 25 Mbps ceiling. Quality Preferred keeps the saved desktop resolution at 60 fps with a 40 Mbps ceiling. On AC, tap a profile to open **Display** with that profile. The tablet shows the active format after video arrives. On battery, a tap saves the plugged-in choice for later. The AC profiles keep the Windows monitor layout stable, and USB2 Lite takes precedence on battery.
-- **Resolution** choices are 1920×1200 (balanced), 2560×1600 (native), and 1600×1000 (gaming). The selection persists across launches and applies in landscape or portrait outside USB2 Lite.
+- **Smooth and Light** are buttons in the Limitless window and in the tablet Control Deck. Light is a plain second screen: picture, touch and mouse, without Island, music visuals or stats. Battery always uses Light.
+- **Resolution** choices are 1920×1200 (balanced), 2560×1600 (native), and 1600×1000 (gaming). The selection persists across launches and applies in landscape or portrait in Smooth mode.
 - **Transport**: `adb forward` loopback tunnels (video 44001, control 44002, telemetry 44003, audio 44004, camera 44005), protocol in `protocol/protocol.md`.
 
 Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `PROGRESS.md`, `SECURITY.md`,
@@ -18,11 +18,11 @@ Docs: `ARCHITECTURE.md`, `HARDWARE_REPORT.md`, `PIPELINE.md`, `BENCHMARKS.md`, `
 
 ## Run — single-file Windows exe
 
-`dist\Limitless.exe` (~14.6 MB, Windows x64, static CRT, no installer/dependencies) is the complete Limitless host, and a **`Limitless`** shortcut is placed on the Desktop. Double-click it (no arguments) and it does the rest automatically:
+`dist\Limitless.exe` (~17.4 MB, Windows x64, static CRT, no installer/dependencies) is the complete Limitless host, and a **`Limitless`** shortcut is placed on the Desktop. Double-click it (no arguments) and it does the rest automatically:
 
 1. Extracts its embedded payload (Geist fonts, Android platform-tools `adb.exe` + DLLs, tablet APK, camera helper/DLL, licenses) to `%LOCALAPPDATA%\Limitless\runtime` on first launch (stamp-checked, reused afterwards).
-2. Verifies the guarded tablet `dd5697a0` (serial + `nabu` / `21051182G`), auto-installs or updates the bundled `dev.limitless.app` APK if missing/older (current versionCode 23 / 0.4.11), sets ADB forwards, launches the tablet app with a session token, connects control/telemetry and starts streaming using the saved resolution / Power Sync settings.
-3. Keeps retrying every ~4 s while the tablet is unplugged/unauthorized, and automatically reconnects/relaunches if the tablet app dies or USB drops.
+2. Verifies the guarded tablet `dd5697a0` (serial + `nabu` / `21051182G`), auto-installs or updates the bundled `dev.limitless.app` APK if missing/older (current versionCode 30 / 0.4.18), sets ADB forwards, launches the tablet app with a session token, connects control/telemetry and starts streaming using the saved mode and resolution.
+3. Keeps retrying (every 4 s at first, then more slowly) while the tablet is unplugged/unauthorized, and automatically reconnects/relaunches if the tablet app dies or USB drops.
 4. Pressing **STOP STREAM** stops auto-retry until **LAUNCH** is clicked again. `--no-autolaunch` disables automatic launch for debugging.
 5. Closing the Limitless window (**X**) hides it to the **system tray** (streaming and global hotkeys keep running). Left-click the tray icon (or launch Limitless again) to reopen the console; right-click it for **Open Limitless**, **Launch / Stop Stream**, **Display**, **Deck**, **Settings...**, **Start on startup** and **Exit** (`Start on startup` toggles the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Limitless` entry; off by default).
 

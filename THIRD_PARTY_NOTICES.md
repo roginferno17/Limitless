@@ -5,8 +5,8 @@ Limitless itself is the original work of this project. It uses/integrates the fo
 | Component | Version / Source | License | How used |
 |---|---|---|---|
 | Virtual-Display-Driver (VirtualDrivers/Virtual-Display-Driver, MikeTheTech et al.) | 26.12.x, github.com/VirtualDrivers/Virtual-Display-Driver | MIT | External **release-signed** IddCx virtual display driver, installed by user-approved setup; not modified |
-| FFmpeg nv-codec-headers (`nvEncodeAPI.h`, `dynlink_cuda.h`) | github.com/FFmpeg/nv-codec-headers | MIT | NVENC / CUDA driver API headers, dynamically loaded at runtime |
-| NVIDIA Video Codec SDK (API definitions via nv-codec-headers) | developer.nvidia.com/video-codec-sdk | NVIDIA SDK License (headers) | NVENC API definitions; runtime `nvEncodeAPI64.dll` from the installed NVIDIA driver |
+| FFmpeg nv-codec-headers (`nvEncodeAPI.h`, `dynlink_cuda.h`) | github.com/FFmpeg/nv-codec-headers | MIT | NVENC / CUDA driver API headers; since 2026-12-25 used only by the `limitless_pattern_host` test tool, not by `Limitless.exe` |
+| NVIDIA Video Codec SDK (API definitions via nv-codec-headers) | developer.nvidia.com/video-codec-sdk | NVIDIA SDK License (headers) | Test tool only: NVENC API definitions; runtime `nvEncodeAPI64.dll` from the installed NVIDIA driver |
 | Intel oneVPL / libvpl | github.com/intel/libvpl | MIT | Intel Quick Sync encoder API (dispatcher + headers) |
 | PresentMon (Intel) | github.com/GameTechDev/PresentMon | MIT | ETW-based FPS/frametime telemetry (helper/service where elevation is required) |
 | Android platform-tools (`adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`) | developer.android.com/tools/releases/platform-tools | Apache-2.0 | Device management / tunnel; embedded into packaged `dist\Limitless.exe` and extracted to `%LOCALAPPDATA%\Limitless\runtime` with its `NOTICE.txt` (source copy at `C:\Users\Vishu\platform-tools`) |

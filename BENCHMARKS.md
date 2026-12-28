@@ -7,6 +7,53 @@ band + per-frame noise patch) streamed over the Limitless v1 protocol via `adb f
 device clock + PING/PONG offset − host `captureUs` (EMA), measured at decode-complete. External glass-to-glass
 (240 fps camera) not yet measured. No fabricated numbers.
 
+## 2026-12-25 — Fix pipeline measurements (stand-in tablet)
+
+The first two tables were measured with a stand-in tablet program receiving the stream over loopback. The real tablet, its
+decoder and the USB cable were **not** involved in those. The "game" is a test program, not a real game.
+
+| What | Before | After |
+|---|---|---|
+| Smooth, free link | 119-120 fps | 119-120 fps |
+| Smooth, link limited to 60 Mbps | 56 fps | 103-119 fps |
+| Smooth, link limited to 30 Mbps | 28 fps | 115-118 fps |
+| Bitrate back to 80-120 Mbps after the link recovers | - | about 25-45 s |
+| Longest mouse freeze, Island open, switching to Light | 194.5 ms | 33 ms |
+| Longest mouse freeze, Island open, switching to Smooth | 206 ms | 28.5 ms |
+| Longest mouse freeze, Island open, reconnecting | 82.7 ms | 1.7 ms |
+| Host processor use, still picture | 7.9% of one core | 2.5% of one core |
+| Pointer thread | 1.2% of one core | 0.35% of one core |
+
+| Test game on | Limitless closed | Limitless streaming |
+|---|---|---|
+| Laptop screen, graphics-heavy | 91.9 fps | 92.1 fps |
+| Laptop screen, processor-heavy | 33.5 fps | 33.2 fps |
+| Tablet screen, graphics-heavy | - | about 69-71 fps |
+
+### Same day, real tablet over USB
+
+Full-screen moving noise, the worst case, 1920x1200 Smooth, 7 s averages:
+
+| Fixed bitrate | Frames shown per second | Skipped per second | Delay |
+|---|---|---|---|
+| 10 Mbps | 101 | 12 | 45 ms |
+| 25 Mbps | 96 | 5 | 39 ms |
+| 40 Mbps | 95 | 18 | 51 ms |
+| 60 Mbps | 92 | 15 | 55 ms |
+| 80 Mbps | 89 | 18 | 60 ms |
+| 120 Mbps | 84 | 30 | 66 ms |
+
+- Wallpaper Engine playing: 62-78 new frames a second reached capture. Paused: 85-103. It used 70% of the Intel GPU.
+- After the governor change, a 30 Mbps link (stand-in) gave 105-116 fps.
+- Light mode: 58-61 fps, about 30 ms delay.
+
+### Notes
+
+- Light mode runs at 60 fps. On a pure-noise test picture it measured about 20-21 Mbps against the 10 Mbps target.
+- Host use with a fully moving picture is unchanged: about 40% of one core at 120 fps and over 100 Mbps.
+- Windows adds one mouse pause of up to 66 ms when the display changes between 120 and 60 Hz.
+- NVENC and software-encoder results further down describe code removed on 2026-12-25.
+
 ## 2026-12-20 — PC mouse profile switching
 
 With Fluidity active, a PC mouse click at the visible Quality control failed on the previous build. The Deck treated VDD pixel coordinates as 1600×1000 stream coordinates. After the input fix, PC mouse clicks at the same tablet control positions selected Quality Preferred and Fluidity Preferred. The tablet acknowledged 1920×1200 at 60 fps / 40 Mbps and 1600×1000 at 120 fps / 25 Mbps respectively. The Fluidity test reopened the Island before clicking the Deck control. Fluidity was left active. This was an input and profile verification, with no new performance benchmark.
@@ -761,3 +808,7 @@ Method: same machine/tablet/desktop scene; host CPU = sum of `ProcessThread.Tota
 - **Package/build**: clean RelWithDebInfo host, Android `assembleDebug`, full `windows\package.ps1`; `dist\Limitless.exe` **15,243,264 bytes (14.54 MB)** SHA-256 `CAE4A6912A4D27B008C3AFA95F8122D88B0D8AB5F14A68146D5E78D218B4DE48`; APK **3,432,446 bytes** (versionCode 23 / 0.4.11) SHA-256 `cc43b43b558df5fa5cc0933ba530c45f41c0cf183938d2eaeb11829e416b7459`; runtime extracted 12 files; device `base.apk`, runtime `limitless.apk`, and built APK hashes match; `dumpsys` versionCode=23 / versionName=0.4.11; packaged host PID 17988 running.
 - **Streaming**: final packaged host Display 1920x1200@120 NVENC HEVC `sentFps 119.7-119.9`, `devFps 119.9-120.1`, **0 drops**, inflight 5, E2E ~35.8-42.4 ms at sampled stats; no errors/exceptions.
 - **Final state**: packaged `dist\Limitless.exe` (PID 17988) running, tablet 0.4.11/versionCode 23, Display streaming ~120 fps / 0 drops; temp test artifacts removed; cursor `3200,900`, clip `0,0-3840,1200`; registry unchanged; OpenCode foreground.
+
+### Fix pipeline step 7: tablet taps beside the real Genshin Impact (2026-12-26)
+- Final build, `adb` taps: 7 of 7 kept focus and stayed open (Explorer start/hide/restore, Brave restore, Spotify restore, tap inside Spotify, desktop).
+- Restoring a window that is still active in its own thread: focus lost with every method tried except hiding it first (2 of 2 kept).

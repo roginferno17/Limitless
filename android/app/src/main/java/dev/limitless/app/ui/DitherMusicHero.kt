@@ -39,7 +39,6 @@ internal class DitherMusicHero {
         const val CARD_W = 819.0f
         const val CARD_H = 334.28f
         private const val PAD_X = 32.0f
-        private const val INNER_W = CARD_W - PAD_X * 2f // 755.0
 
         private const val THUMB_L = 32.0f
         private const val THUMB_T = 26.0f
@@ -75,7 +74,6 @@ internal class DitherMusicHero {
         private const val PLAY_SIZE = 72.0f
         private const val PLAY_RAD = 24.0f
         private const val SKIP_SIZE = 56.0f
-        private const val SKIP_RAD = 18.0f
         private const val PREV_CX = PLAY_CX - 92.0f // 317.5
         private const val NEXT_CX = PLAY_CX + 92.0f // 501.5
 
@@ -125,83 +123,6 @@ internal class DitherMusicHero {
             out.lineTo(l, t + p)
             out.cubicTo(l, t + k, l + k, t, l + p, t)
             out.close()
-        }
-
-        private fun linChan(v: Int): Float {
-            val x = v / 255f
-            return if (x <= 0.04045f) x / 12.92f else ((x + 0.055f) / 1.055f).toDouble().pow(2.4).toFloat()
-        }
-
-        fun relLuminance(argb: Int): Float {
-            return 0.2126f * linChan((argb ushr 16) and 0xFF) +
-                   0.7152f * linChan((argb ushr 8) and 0xFF) +
-                   0.0722f * linChan(argb and 0xFF)
-        }
-
-        private fun hue2rgb(p: Float, q: Float, tIn: Float): Float {
-            var t = tIn
-            if (t < 0f) t += 1f
-            if (t > 1f) t -= 1f
-            return when {
-                t < 1f / 6f -> p + (q - p) * 6f * t
-                t < 0.5f -> q
-                t < 2f / 3f -> p + (q - p) * (2f / 3f - t) * 6f
-                else -> p
-            }
-        }
-
-        private fun hslToArgb(h: Float, s: Float, l: Float): Int {
-            val r: Float; val g: Float; val b: Float
-            if (s <= 0.001f) {
-                r = l; g = l; b = l
-            } else {
-                val q = if (l < 0.5f) l * (1f + s) else l + s - l * s
-                val p = 2f * l - q
-                r = hue2rgb(p, q, h + 1f / 3f)
-                g = hue2rgb(p, q, h)
-                b = hue2rgb(p, q, h - 1f / 3f)
-            }
-            return Color.argb(
-                255,
-                (r * 255f).roundToInt().coerceIn(0, 255),
-                (g * 255f).roundToInt().coerceIn(0, 255),
-                (b * 255f).roundToInt().coerceIn(0, 255)
-            )
-        }
-
-        /**
-         * Derives a vivid, non-black Hero Card bubble gradient stop from album colors while
-         * keeping WCAG relative luminance capped cleanly so white text & dots never wash out.
-         */
-        fun shapeBubbleColor(baseRgb: Int, minY: Float, maxY: Float, chromaBoost: Float): Int {
-            val r = ((baseRgb ushr 16) and 0xFF) / 255f
-            val g = ((baseRgb ushr 8) and 0xFF) / 255f
-            val b = (baseRgb and 0xFF) / 255f
-            val mx = max(r, max(g, b))
-            val mn = min(r, min(g, b))
-            val d = mx - mn
-            var l = (mx + mn) * 0.5f
-            var s = 0f
-            var h = 0f
-            if (d > 1e-4f) {
-                s = if (l > 0.5f) d / (2f - mx - mn) else d / (mx + mn)
-                h = when (mx) {
-                    r -> (g - b) / d + (if (g < b) 6f else 0f)
-                    g -> (b - r) / d + 2f
-                    else -> (r - g) / d + 4f
-                } / 6f
-            }
-            val boostedS = if (s > 0.08f) (s * chromaBoost).coerceIn(0.42f, 0.88f) else s * 0.55f
-            val curY = relLuminance(hslToArgb(h, boostedS, l))
-            if (curY in minY..maxY) return hslToArgb(h, boostedS, l)
-            val targetY = curY.coerceIn(minY, maxY)
-            var lo = 0.04f
-            var hi = 0.72f
-            repeat(10) {
-                val mid = (lo + hi) * 0.5f
-                if (relLuminance(hslToArgb(h, boostedS, mid)) < targetY) lo = mid else hi = mid
-            }
-            return hslToArgb(h, boostedS, (lo + hi) * 0.5f)
         }
     }
 
@@ -450,6 +371,18 @@ internal class DitherMusicHero {
     fun isPlayingVisual(): Boolean {
         val now = SystemClock.uptimeMillis()
         return if (now < optimisticPlayHoldUntilMs) optimisticPlaying else isPlaying
+    }
+
+    /** True while something on the music card moves and needs the full frame rate. */
+    fun isMoving(): Boolean {
+        if (scrubbing || playPressed || isPlayingVisual()) return true
+        if (mediaFade != (if (mediaActive) 1f else 0f)) return true
+        if (mediaActive && titleMeasuredW > TEXT_MAX_W) return true // scrolling title
+        val latest = maxOf(
+            maxOf(shockStartMs, prevClickMs, nextClickMs, rippleStartMs),
+            maxOf(dissolveStartMs, thumbFadeStartMs, wordRevealStartMs, optimisticPlayHoldUntilMs)
+        )
+        return SystemClock.uptimeMillis() - latest < 3000L
     }
 
     fun onHostCollapsed() {
@@ -1341,37 +1274,7 @@ internal class DitherMusicHero {
         c.restore()
     }
 
-    // ------------------------------------------------------------------ Idle 6-Section Grid (CPU Temp, GPU Temp, Weather / Screen Off, Touch Lock, Mixer)
-    private fun weatherIconForCode(code: Int?): Int {
-        if (code == null) return Icons.WEATHER_CLOUD
-        return when (code) {
-            113 -> Icons.WEATHER_SUN
-            116 -> Icons.WEATHER_PARTLY
-            119, 122 -> Icons.WEATHER_CLOUD
-            143, 248, 260 -> Icons.WEATHER_FOG
-            200, 386, 389, 392, 395 -> Icons.WEATHER_STORM
-            179, 182, 185, 227, 230, 323, 326, 329, 332, 335, 338, 368, 371, 374, 377 -> Icons.WEATHER_SNOW
-            else -> if (code >= 176) Icons.WEATHER_RAIN else Icons.WEATHER_CLOUD
-        }
-    }
-
-    private fun shortWeatherLabel(desc: String?): String {
-        val raw = desc?.trim().orEmpty()
-        if (raw.isEmpty()) return "WEATHER"
-        val up = raw.uppercase(Locale.US)
-        return when {
-            up.contains("THUNDER") || up.contains("STORM") -> "STORM"
-            up.contains("RAIN") || up.contains("DRIZZLE") || up.contains("SHOWER") -> "RAIN"
-            up.contains("SNOW") || up.contains("SLEET") -> "SNOW"
-            up.contains("MIST") || up.contains("FOG") || up.contains("HAZE") -> "MIST"
-            up.contains("PARTLY") -> "PARTLY"
-            up.contains("OVERCAST") -> "OVERCAST"
-            up.contains("CLOUD") -> "CLOUDY"
-            up.contains("CLEAR") || up.contains("SUN") -> "CLEAR"
-            else -> up.substringBefore(' ').take(8)
-        }
-    }
-
+    // ------------------------------------------------------------------ Idle buttons (Screen Off, Touch Lock, Mixer)
     private fun drawIdleGrid(c: Canvas, alpha: Float, mixerOpen: Boolean, activeMixerCount: Int) {
         val cornerSmooth = 0.6f
 
